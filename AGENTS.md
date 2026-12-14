@@ -45,7 +45,7 @@ ontology/indexer.py     本体同步编排：平台接口拉取 → 变更检测
 
 - **对外检索只走 MCP 门面**（`mcp_server.py`，7 工具）：文档库 4 个（`search_knowledge` / `list_documents` / `get_document_status` / `health`）+ 本体元数据 3 个（`search_ontology` / `list_ontology_elements` / `get_ontology_element`）。Dify `/retrieval` 外部知识库协议层已于 2026-08-27 撤除，连带清理了 `[app] port/api_key` 与 `RAG_API_KEY`。
 - 三个入口进程：`mcp_server.py`（stdio/sse/streamable-http）、`api/admin.py`（知识库/文档运维 + 本体元数据运维，鉴权密钥 `RAG_ADMIN_API_KEY`，为空 fail-closed；信封与鉴权判定在 `api/envelope.py`）、`core/sync_service.py`（30s 轮询 + admin 触发式同步）。本体元数据没有轮询同步，只经 `POST /api/ontology/sync` 触发。
-- 测试：`uv run pytest`（当前 385 项全绿；全部用替身，不连真实服务）。
+- 测试：`uv run pytest`（当前 384 项全绿；全部用替身，不连真实服务）。
 
 ## 3. 已确定的关键技术决策
 
