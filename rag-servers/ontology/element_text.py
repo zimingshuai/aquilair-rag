@@ -13,13 +13,14 @@ MetadataRule / MetadataAction / MetadataAlgorithm / MetadataFunction）、
 - ``ontology.element_text_action``：动作（含步骤渲染）；
 - ``ontology.element_text_logic``：算法 / 函数与四类分派。
 
-渲染总原则（与工作令一致）：
+渲染总原则：
 - 首行 ``# <类型中文名>：<名称>``，字段行 ``- <中文字段名>：<值>``，
   子节标题 ``## <小节名>``，嵌套项缩进两个空格；
 - 值为 None / 空串 / 空列表 / 空字典的字段不输出；``position`` 与键名以
   ``EditorMode`` 结尾的界面状态字段不输出；
 - 定义里未被专门渲染的其余键（含平台日后新增字段）统一落入末尾
-  ``## 其他字段`` 小节，任何定义字段都不会丢。
+  ``## 其他字段`` 小节；嵌套结构（步骤配置、各类映射项、条件树等）里
+  已知键之外的键以「其余：」行保真输出，任何定义字段都不会丢。
 """
 
 from ontology.model import MISSING_NAME, ModelIndex

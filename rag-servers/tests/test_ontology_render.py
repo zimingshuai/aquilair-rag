@@ -380,7 +380,10 @@ def test_render_condition_group_explicit_or() -> None:
     Returns:
         None；断言失败说明显式连接词被改写。
     """
-    group = {"logic": "or", "items": [{"operator": ">", "rightExpression": "1"}, {"operator": "<", "rightExpression": "9"}]}
+    group = {
+        "logic": "or",
+        "items": [{"operator": ">", "rightExpression": "1"}, {"operator": "<", "rightExpression": "9"}],
+    }
     assert render_condition_group(group, None) == "> 1 or < 9"
 
 
@@ -394,7 +397,13 @@ def test_render_condition_group_nested() -> None:
         "logic": "or",
         "items": [
             {"operator": ">", "rightExpression": "1"},
-            {"logic": "and", "items": [{"operator": "<", "rightExpression": "2"}, {"operator": "!=", "rightExpression": "3"}]},
+            {
+                "logic": "and",
+                "items": [
+                    {"operator": "<", "rightExpression": "2"},
+                    {"operator": "!=", "rightExpression": "3"},
+                ],
+            },
         ],
     }
     assert render_condition_group(group, None) == "> 1 or (< 2 and != 3)"

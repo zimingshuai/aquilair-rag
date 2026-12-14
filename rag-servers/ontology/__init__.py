@@ -1,12 +1,27 @@
 """本体元数据检索包：从本体管理平台拉取工作区模型，向量化后供 Agent 检索。
 
-主要 Input：config.ini 的 ``[ontology]`` 段配置与环境变量
-``RAG_METADATA_API_TOKEN``（平台接口令牌）。
-主要 Output：本体平台工作区模型（实体、关系、规则、动作、算法、函数）
-的检索能力所依赖的配置与接口客户端。
+主要 Input：config.ini 的 ``[ontology]`` 段配置、环境变量
+``RAG_METADATA_API_TOKEN``（平台接口令牌）与本体平台的工作区模型接口。
+主要 Output：本体平台工作区模型（实体、属性、关系、规则、动作、算法、
+函数七类元素）在 Milvus 集合与 PostgreSQL 账本中的检索单元，以及语义
+检索、精确列举与精确取元素三类查询能力。
 
-本包当前仅包含两块基础能力：
+模块一览（按依赖方向自底向上）：
 - ``config``：读取并校验 ``[ontology]`` 段配置（fail-fast）；
-- ``metadata_client``：调用本体平台接口拉取工作区模型。
-其余模块（模型索引与校验、单元化、存储、同步与检索）逐步补充。
+- ``metadata_client``：调用本体平台接口拉取工作区模型，区分鉴权、请求与
+  业务三类失败；
+- ``model`` / ``operands``：工作区模型索引（正向与反向引用索引）与动作
+  步骤的引用扫描；
+- ``validate``：引用完整性校验，产出拒绝入库的错误与知会的警告；
+- ``render``：操作数、条件、表达式与语法树的可读文本渲染；
+- ``element_text`` / ``element_text_entity`` / ``element_text_rule`` /
+  ``element_text_action`` / ``element_text_logic``：七类元素的可读全文与
+  编码文本渲染；
+- ``schema`` / ``store``：Milvus 本体集合的字段定义与存储层（字段、索引
+  一致性校验）；
+- ``element_payload`` / ``elements``：检索单元构建（标识、载荷、哈希、
+  按字节长度校验）；
+- ``indexer``：同步编排（拉取 → 变更检测 → 校验 → 单元化 → 分批编码 →
+  写 Milvus → 写账本）；
+- ``retriever``：检索编排（语义检索、精确列举、精确取元素）。
 """

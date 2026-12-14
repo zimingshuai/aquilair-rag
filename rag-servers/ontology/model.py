@@ -4,7 +4,7 @@
 ``data`` 字段，WorkspaceData 结构）与模型标识 model_id。
 主要 Output：带六类元素正向索引（refCode -> 元素 dict）、属性归属索引与六个
 反向索引的 :class:`ModelIndex`，以及展示辅助 display / property_display / counts，
-供引用完整性校验（ontology.validate）与后续单元化使用。
+供引用完整性校验（ontology.validate）与单元化（ontology.elements）使用。
 """
 
 # ===========一、协议常量==========
@@ -111,11 +111,11 @@ class ModelIndex:
     """工作区模型的引用索引视图。
 
     用途：把平台原始工作区模型 dict 整理成可直接查询的索引结构，作为引用
-    完整性校验与后续单元化的统一输入。
+    完整性校验与单元化的统一输入。
     Input:
         data: 工作区模型 dict（WorkspaceData）；data 不是 dict 时各段按空模型
             整理（revision 0、索引为空），原始值仍保留在 ``self.data`` 供校验报错。
-        model_id: 本体项目 / 模型标识，用于后续入库定位。
+        model_id: 本体项目 / 模型标识，用于入库定位。
     Return:
         正向索引（六个 ``*_by_ref`` 字典与 ``property_by_ref``）、反向索引
         （relations_from / relations_to / rules_using_action / actions_using_function /
@@ -364,6 +364,15 @@ if __name__ == "__main__":
     print("display(未知引用):", index.display("OBJ_NOPE"))
     print("property_display(PROP_SKU):", index.property_display("PROP_SKU"))
     print("relations_from:", {ref: [rel["name"] for rel in rels] for ref, rels in index.relations_from.items()})
-    print("rules_using_action:", {ref: [rule["name"] for rule in rules] for ref, rules in index.rules_using_action.items()})
-    print("actions_using_function:", {ref: [act["name"] for act in acts] for ref, acts in index.actions_using_function.items()})
-    print("rules_output_property:", {ref: [rule["name"] for rule in rules] for ref, rules in index.rules_output_property.items()})
+    print(
+        "rules_using_action:",
+        {ref: [rule["name"] for rule in rules] for ref, rules in index.rules_using_action.items()},
+    )
+    print(
+        "actions_using_function:",
+        {ref: [act["name"] for act in acts] for ref, acts in index.actions_using_function.items()},
+    )
+    print(
+        "rules_output_property:",
+        {ref: [rule["name"] for rule in rules] for ref, rules in index.rules_output_property.items()},
+    )
