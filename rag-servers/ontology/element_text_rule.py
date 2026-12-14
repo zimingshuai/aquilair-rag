@@ -33,7 +33,7 @@ from ontology.model import ModelIndex, iter_rule_bindings
 from ontology.render import (
     json_compact,
     render_condition_group,
-    render_expression,
+    render_expression_lines,
     render_operand,
 )
 
@@ -135,9 +135,8 @@ def _branch_lines(branches: object, index: ModelIndex | None) -> list[str]:
         if branch_extra:
             lines.append(branch_extra)  # 分支条件树的未知键保真（四空格缩进）
         branch_then = branch.get("then")
-        expression = render_expression(branch_then, index)
-        if expression:
-            lines.append(f"  - 结果表达式：{expression}")
+        # 结果表达式：公式行与引用明细行各占一行（AST 引用码与关系路径不丢）
+        lines.extend(f"  {line}" for line in render_expression_lines(branch_then, index))
         lines.extend(_binding_lines(branch_then, index, prefix="  "))
         # 分支 then 与分支项本身的其余未知键保真
         then_rest = _then_rest_line(branch_then, "  ")
@@ -197,10 +196,10 @@ def _rule_config_lines(rule: dict, index: ModelIndex | None) -> list[str]:
             lines.append(conditions_text)
         if extra_line:
             lines.append(extra_line)  # 条件树未知键（说明 / 标签等）保真
-    expression = render_expression(config, index)
-    if expression:
+    expression_lines = render_expression_lines(config, index)
+    if expression_lines:
         lines.append("## 表达式")
-        lines.append(expression)
+        lines.extend(expression_lines)  # 公式行与引用明细行（各自有则输出）
     branch_lines = _branch_lines(config.get("branches"), index)
     if branch_lines:
         lines.append("## 分支")
@@ -210,9 +209,7 @@ def _rule_config_lines(rule: dict, index: ModelIndex | None) -> list[str]:
         lines.append(json_compact(config["decision"]))
     then = config.get("then")
     then_lines = []
-    then_expression = render_expression(then, index)
-    if then_expression:
-        then_lines.append(f"- 表达式：{then_expression}")
+    then_lines.extend(render_expression_lines(then, index))  # 公式行 + 引用明细行
     then_lines.extend(_binding_lines(then, index))
     then_rest = _then_rest_line(then, "  ")
     if then_rest:

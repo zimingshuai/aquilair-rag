@@ -200,11 +200,11 @@ def test_rule_content_renders_config_sections() -> None:
     assert '"path":"root","rest":{"tag":"高危"}' in content  # 条件组未知键（带节点路径）
     assert '"path":"root.items[0]","rest":{"label":"条件一"}' in content  # Condition 节点未知键
     assert "## 表达式" in content
-    assert "qty * price" in content
+    assert "- 公式：qty * price" in content  # 字符串公式渲染为公式行
     assert "## 分支" in content
     assert "- 高额分支（类型：if，序号：1）" in content
     assert "  - 条件：amount > 100" in content
-    assert "  - 结果表达式：amount * 0.9" in content
+    assert "  - 公式：amount * 0.9" in content  # 分支结果表达式为公式行
     assert "  - 动作「动作A」（ACT_A）：参数映射 $qty ← 3" in content  # 分支动作含参数映射
     assert '    - 其余：{"weight":2}' in content  # 映射项未知键（绑定行下两格缩进）
     assert '    - 其余：{"priority":"高"}' in content  # 绑定项自身未知键保真
@@ -241,7 +241,7 @@ def test_rule_then_expression_and_mapping() -> None:
         entities=[make_entity("OBJ_A", "实体A")], relations=[], rules=[rule], actions=[make_action("ACT_A", "动作A")]
     )
     content = render_element_text("rule", rule, _index(data))
-    assert "- 表达式：qty > 0" in content
+    assert "- 公式：qty > 0" in content  # 执行结果 then 的公式行
     assert "- 动作「动作A」（ACT_A）：参数映射 $a ← 常量，$b ← $qty" in content
     # 干净模型不产生任何保真行（无未知键即无「其余」与「条件附加字段」）
     assert "其余：" not in content

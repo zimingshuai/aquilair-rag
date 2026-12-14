@@ -2,10 +2,11 @@
 
 主要 Input：本体平台工作区模型内的操作数（ConditionOperand）、条件
 （Condition）、条件组（ConditionGroup）、表达式语法树（ExpressionAst）
-与表达式配置（RuleConfig / RuleThen）等结构 dict，以及可选的
-:class:`ModelIndex`（引用码 -> 展示名索引）。
-主要 Output：各结构的可读文本渲染结果，供单元化模块拼装七类元素
-（实体、属性、关系、规则、动作、算法、函数）的可读全文。
+与表达式配置（RuleConfig / RuleThen / 决策表表达式）等结构 dict，以及
+可选的 :class:`ModelIndex`（引用码 -> 展示名索引）。
+主要 Output：各结构的可读文本渲染结果（含「公式 / 引用明细」两行形态的
+``render_expression_lines``），供单元化模块拼装七类元素（实体、属性、
+关系、规则、动作、算法、函数）的可读全文。
 
 渲染总原则：
 - 优先使用平台已生成的字符串表达式，其次渲染 AST，最后按字段拼装；
@@ -288,35 +289,74 @@ def render_ast(node: dict, index: ModelIndex | None = None) -> str:
 
 
 # ===========四、条件与条件组渲染==========
+def _render_binary_condition(condition: dict, index: ModelIndex | None) -> str:
+    """渲染二元条件项：left 操作数 + 算子 [+ right 操作数]。
+
+    Args:
+        condition: 含 left / operator / right 的条件 dict（left 必为 dict）。
+        index: 模型索引；None 时操作数引用码原样输出。
+    Returns:
+        二元条件项文本：operator 缺失时左右操作数以逗号连接（与二元 AST
+        的缺省连接写法一致，无右操作数时不产生尾随连接符）；operator 非
+        None 时输出「left 算子 [right]」；condition 的 expression /
+        expressionAst 非空时（真实数据两者为 null）在文本后追加
+        「；表达式：<render_expression 结果>」段保真。
+    """
+    operator = condition.get("operator")
+    right = condition.get("right")
+    if operator is None:
+        # 缺省连接：与二元 AST 的写法一致
+        parts = [render_operand(condition.get("left"), index)]
+        if isinstance(right, dict):
+            parts.append(render_operand(right, index))
+        text = " , ".join(parts)
+    else:
+        text = f"{render_operand(condition.get('left'), index)} {operator}"
+        if isinstance(right, dict):
+            text += f" {render_operand(right, index)}"
+    extra = render_expression(condition, index)  # 字符串公式 > AST 渲染
+    if extra:
+        text += f"；表达式：{extra}"
+    return text
+
+
 def render_condition(condition: dict, index: ModelIndex | None = None) -> str:
     """渲染单个条件（Condition）为可读文本。
 
-    按顺序首个匹配：字符串表达式 -> expressionAst -> 算子拼装右侧。
+    按顺序首个匹配：二元条件项（left 操作数） -> 字符串表达式 ->
+    expressionAst -> 算子拼装右侧。
     *EditorMode 字段是界面编辑器状态，不参与渲染。
 
     Args:
         condition: 条件 dict；不是 dict 时空字符串输出空串、其他走 json_compact。
         index: 模型索引；None 时引用码原样输出。
     Returns:
-        可读文本；算子缺失时整体保真输出完整 JSON。
+        可读文本；无 left 操作数且算子缺失时整体保真输出完整 JSON。
     """
     if not isinstance(condition, dict):
         return "" if condition == "" else json_compact(condition)
-    #   1. 平台已生成的字符串表达式优先
+    #   1. 二元条件项：left 为操作数 dict（真实条件项形态）
+    if isinstance(condition.get("left"), dict):
+        return _render_binary_condition(condition, index)
+    #   2. 平台已生成的字符串表达式优先
     expression = condition.get("expression")
     if isinstance(expression, str) and expression.strip():
         return expression
-    #   2. 表达式语法树次之
+    #   3. 表达式语法树次之
     ast_node = condition.get("expressionAst")
     if isinstance(ast_node, dict):
         return render_ast(ast_node, index)
-    #   3. 算子 + 右侧拼装；算子缺失时无法构成该形态，整体保真
+    #   4. 算子 + 右侧拼装（按列条件单元）；算子缺失时无法构成该形态，整体保真
     operator = condition.get("operator")
     if operator is None:
         return json_compact(condition)
     right_expression = condition.get("rightExpression")
     if isinstance(right_expression, str) and right_expression.strip():
         return f"{operator} {right_expression}"
+    #   5. 右侧语法树再次之（按列条件单元可能只带 rightExpressionAst）
+    right_ast = condition.get("rightExpressionAst")
+    if isinstance(right_ast, dict):
+        return f"{operator} {render_ast(right_ast, index)}"
     values = condition.get("values")
     if isinstance(values, list) and values:
         rendered = [value if isinstance(value, str) else json_compact(value) for value in values]
@@ -382,6 +422,33 @@ def render_expression(config: dict, index: ModelIndex | None = None) -> str:
     return ""
 
 
+def render_expression_lines(config: object, index: ModelIndex | None = None) -> list[str]:
+    """把表达式配置渲染为「公式」与「引用明细」两行（各自有则输出）。
+
+    与 :func:`render_expression` 的区别：字符串公式与 AST 引用明细分行
+    输出，AST 携带的属性引用码、实体引用码与关系路径不丢。
+
+    Args:
+        config: 含 expression / expressionAst 的配置 dict（如 RuleConfig /
+            RuleThen）；不是 dict 时返回空列表。
+        index: 模型索引；None 时引用码原样输出。
+    Returns:
+        行列表：expression 为非空字符串时产出「- 公式：…」；expressionAst
+        为 dict 时产出「- 引用明细：…」；两者都有则两行都有，只有其一则
+        只出一行，都没有则空列表。
+    """
+    if not isinstance(config, dict):
+        return []
+    lines = []
+    expression = config.get("expression")
+    if isinstance(expression, str) and expression.strip():
+        lines.append(f"- 公式：{expression}")
+    ast_node = config.get("expressionAst")
+    if isinstance(ast_node, dict):
+        lines.append(f"- 引用明细：{render_ast(ast_node, index)}")
+    return lines
+
+
 # ===========六、模块调试入口==========
 if __name__ == "__main__":
     # demo_model：最小示例模型（商品实体含 2 属性 + 一条存于关系），供渲染演示。
@@ -428,6 +495,15 @@ if __name__ == "__main__":
     # demo_condition：算子 + 右侧的条件（*EditorMode 不参与渲染）。
     demo_condition = {"operator": ">", "rightExpression": "100", "rightEditorMode": "advanced"}
     print("条件       :", render_condition(demo_condition, demo_index))
+    # demo_binary_condition：真实二元条件项形态（左操作数 + 算子 + 右操作数）。
+    demo_binary_condition = {
+        "left": {"type": "property", "objectRefCode": "OBJ_PRODUCT", "propertyRefCode": "PROP_PRICE"},
+        "operator": "eq",
+        "right": {"type": "constant", "value": 10, "valueType": "integer"},
+        "expression": None,
+        "expressionAst": None,
+    }
+    print("二元条件   :", render_condition(demo_binary_condition, demo_index))
     # demo_group：条件组（显式 or + 嵌套 and 子组）。
     demo_group = {
         "logic": "or",
@@ -439,5 +515,11 @@ if __name__ == "__main__":
     print("条件组     :", render_condition_group(demo_group, demo_index))
     # demo_config：含平台字符串表达式的配置对象（expression 优先）。
     print("配置表达式 :", render_expression({"expression": "stock_qty * unit_price"}, demo_index))
+    # demo_lines：表达式两行形态（公式行 + AST 引用明细行）。
+    demo_lines = render_expression_lines(
+        {"expression": "a * b", "expressionAst": {"left": {"value": 1}, "operator": "*", "right": {"value": 2}}},
+        demo_index,
+    )
+    print("表达式两行 :", *demo_lines, sep="\n  ")
     # index 为 None 时引用码原样输出。
     print("无索引引用 :", render_operand(demo_refs, None))

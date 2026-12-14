@@ -268,10 +268,13 @@ def package_lines(package_ref: object, prefix: str = "") -> list[str]:
 
 
 # _CONDITION_KNOWN_KEYS：条件树（ConditionGroup / Condition）节点的已知键；
+# left / right 是二元条件项的操作数节点（收集未知键时改用操作数已知键递归）；
 # *EditorMode 与 position 由 is_skipped_key 统一排除。
 _CONDITION_KNOWN_KEYS = (
     "logic",
     "items",
+    "left",
+    "right",
     "operator",
     "rightExpression",
     "rightExpressionAst",
@@ -280,12 +283,26 @@ _CONDITION_KNOWN_KEYS = (
     "values",
 )
 
+# _OPERAND_KNOWN_KEYS：条件项操作数（ConditionOperand）节点的已知键；
+# 操作数上出现这些之外的未知非空键时仍以「条件附加字段」保真输出。
+_OPERAND_KNOWN_KEYS = (
+    "type",
+    "objectRefCode",
+    "propertyRefCode",
+    "name",
+    "value",
+    "valueType",
+    "relationPath",
+)
+
 
 def collect_unknown_keys(node: object, known_keys: tuple[str, ...], path: str = "root") -> list[dict]:
     """递归收集嵌套结构各节点的未知非空键，返回带节点路径的条目列表。
 
     条件树节点（ConditionGroup / Condition）里表达式语义之外的键（说明、
     标签等平台扩展字段）经本函数收集，避免渲染表达式时静默丢失。
+    二元条件项的 left / right 操作数节点改用操作数已知键递归
+    （路径形如 ``root.items[0].left``）。
 
     Args:
         node: 待收集的嵌套结构（dict 节点 / list 容器 / 标量）。
@@ -308,6 +325,11 @@ def collect_unknown_keys(node: object, known_keys: tuple[str, ...], path: str = 
         if isinstance(items, list):
             for index, item in enumerate(items):
                 entries.extend(collect_unknown_keys(item, known_keys, f"{path}.items[{index}]"))
+        # left / right 为操作数 dict 时改用操作数已知键递归（操作数未知键保真）
+        for operand_key in ("left", "right"):
+            operand = node.get(operand_key)
+            if isinstance(operand, dict):
+                entries.extend(collect_unknown_keys(operand, _OPERAND_KNOWN_KEYS, f"{path}.{operand_key}"))
     elif isinstance(node, list):
         for index, item in enumerate(node):
             entries.extend(collect_unknown_keys(item, known_keys, f"{path}[{index}]"))
