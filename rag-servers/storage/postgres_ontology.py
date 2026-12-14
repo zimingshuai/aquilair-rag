@@ -67,15 +67,19 @@ class OntologyLedger:
             elements: 元素列表；每项键为 ``id``（元素 ID）、``model_id``（所属项目）、
                 ``element_type``（元素类型）、``ref_code``（平台引用标识）、
                 ``name``（元素名称）、``enabled``（是否启用）、``parent_id``（父元素 ID）、
+                ``search_text``（送编码的检索文本，原样入库）、
+                ``content``（返回与重排用的可读全文，原样入库）、
                 ``payload``（结构化载荷字典）、``content_hash``（载荷哈希）。
         Returns:
             None。
         Raises:
+            KeyError: 元素缺少必需键时原样抛出（调用方契约，不做兜底默认值）。
             psycopg2.Error: 任一写入步骤失败时回滚并原样抛出。
         """
         # snapshot_json：JSONB 列所需的快照序列化文本。
         snapshot_json = json.dumps(model["snapshot"], ensure_ascii=False)
-        # element_rows：按 INSERT 列顺序整理的元素参数行（payload 先序列化）。
+        # element_rows：按 INSERT 列顺序整理的元素参数行
+        # （search_text/content 为纯文本列原样入库；仅 payload 需序列化）。
         element_rows = [
             (
                 element["id"],                # 元素 ID（与 Milvus 主键一致）
@@ -85,6 +89,8 @@ class OntologyLedger:
                 element["name"],              # 元素名称
                 element["enabled"],           # 是否启用
                 element["parent_id"],         # 父元素 ID
+                element["search_text"],       # 送编码的检索文本
+                element["content"],           # 返回与重排用的可读全文
                 json.dumps(element["payload"], ensure_ascii=False),  # 结构化载荷
                 element["content_hash"],      # 载荷哈希
             )

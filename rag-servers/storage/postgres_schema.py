@@ -162,6 +162,8 @@ CREATE_ONTOLOGY_TABLES_SQL = """
         name          VARCHAR NOT NULL,                    -- 元素名称
         enabled       BOOLEAN NOT NULL,                    -- 是否启用
         parent_id     VARCHAR NOT NULL,                    -- 父元素 ID
+        search_text   TEXT NOT NULL,                       -- 送编码的检索文本
+        content       TEXT NOT NULL,                       -- 返回与重排用的可读全文
         payload       JSONB NOT NULL,                      -- 结构化载荷
         content_hash  VARCHAR NOT NULL,                    -- 载荷哈希
         created_at    TIMESTAMPTZ DEFAULT now()            -- 创建时间
@@ -205,11 +207,12 @@ GET_ONTOLOGY_MODEL_SQL = "SELECT * FROM ontology_model WHERE id=%s"
 # DELETE_ONTOLOGY_ELEMENTS_SQL：整库替换元素前清空该项目的旧元素行。
 DELETE_ONTOLOGY_ELEMENTS_SQL = "DELETE FROM ontology_element WHERE model_id=%s"
 
-# INSERT_ONTOLOGY_ELEMENTS_SQL：execute_values 批量写入元素行（行占位由 %s 承载）。
+# INSERT_ONTOLOGY_ELEMENTS_SQL：execute_values 批量写入元素行（行占位由 %s 承载；
+# 列清单与 ontology_element 建表列顺序一一对应）。
 INSERT_ONTOLOGY_ELEMENTS_SQL = """
     INSERT INTO ontology_element (
         id, model_id, element_type, ref_code, name,
-        enabled, parent_id, payload, content_hash
+        enabled, parent_id, search_text, content, payload, content_hash
     ) VALUES %s
 """
 
