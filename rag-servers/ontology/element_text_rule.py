@@ -276,8 +276,67 @@ def render_rule_text(rule: dict, index: ModelIndex | None = None) -> str:
 
 
 # ===========四、规则检索文本==========
+def _branch_search_line(branches: object, index: ModelIndex | None) -> str:
+    """渲染检索文本的「分支」行：分支名（条件）。
+
+    Args:
+        branches: ruleConfig.branches 列表；非 list 或无有效分支时返回空串。
+        index: 模型索引；None 时引用码原样输出。
+    Returns:
+        「分支：…」行文本，各分支以「；」连接；分支无条件时只写分支名。
+    """
+    if not isinstance(branches, list):
+        return ""
+    parts = []  # 各分支的文本段
+    for branch in branches:
+        if not isinstance(branch, dict):
+            continue
+        conditions_text = render_condition_group(branch.get("conditions"), index)
+        if conditions_text:
+            parts.append(f"{name_text(branch)}（{conditions_text}）")
+        else:
+            parts.append(name_text(branch))
+    return f"分支：{'；'.join(parts)}" if parts else ""
+
+
+def _decision_search_line(decision: object) -> str:
+    """渲染检索文本的「决策表」行：节点名与输入 / 输出列名。
+
+    Args:
+        decision: ruleConfig.decision；非 dict 时返回空串。
+    Returns:
+        单节点形态「决策表：节点 <名>；输入：…；输出：…」；多节点形态
+        「决策表：节点 <名>（输入：…；输出：…）；节点 <名>（…）」；无
+        有效节点时为空串。
+    """
+    if not isinstance(decision, dict):
+        return ""
+    node_texts = []  # 各节点的 (节点名, 输入/输出段列表)
+    for node in decision.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        inputs_text = "、".join(name_text(item) for item in node.get("inputs") or [] if isinstance(item, dict))
+        outputs_text = "、".join(name_text(item) for item in node.get("outputs") or [] if isinstance(item, dict))
+        segments = []  # 节点段内的输入 / 输出小段（空列表不输出该段）
+        if inputs_text:
+            segments.append(f"输入：{inputs_text}")
+        if outputs_text:
+            segments.append(f"输出：{outputs_text}")
+        node_texts.append((name_text(node), segments))
+    if not node_texts:
+        return ""
+    if len(node_texts) == 1:
+        # 单节点：节点名后直接接输入 / 输出段（无括号）
+        node_name, segments = node_texts[0]
+        return f"决策表：{'；'.join([f'节点 {node_name}', *segments])}"
+    # 多节点：各节点段括号包输入 / 输出，段间用「；」连接
+    rendered = [f"节点 {node_name}（{'；'.join(segments)}）" if segments else f"节点 {node_name}" for node_name, segments in node_texts]
+    return f"决策表：{'；'.join(rendered)}"
+
+
 def rule_search_text(rule: dict, index: ModelIndex | None = None) -> str:
-    """渲染规则检索文本：首行 + 描述 + 规则类型 + 输出 + 绑定动作。"""
+    """渲染规则检索文本：首行 + 描述 + 规则类型 + 输出 + 绑定动作
+    + 结构信号行（条件 / 分支 / 决策表，各自有则输出）。"""
     lines = [search_text_header(TYPE_LABELS["rule"], rule)]
     if not is_blank(rule.get("description")):
         lines.append(f"描述：{render_value(rule['description'])}")
@@ -302,4 +361,16 @@ def rule_search_text(rule: dict, index: ModelIndex | None = None) -> str:
             action_names.append(ref_name(index.action_by_ref, ref))
     if action_names:
         lines.append(f"绑定动作：{'、'.join(action_names)}")
+    # 结构信号行：条件 / 分支 / 决策表（各自有则输出，供 Agent 检索命中）
+    config = rule.get("ruleConfig")
+    if isinstance(config, dict):
+        conditions_text = render_condition_group(config.get("conditions"), index)
+        if conditions_text:
+            lines.append(f"条件：{conditions_text}")
+        branch_line = _branch_search_line(config.get("branches"), index)
+        if branch_line:
+            lines.append(branch_line)
+        decision_line = _decision_search_line(config.get("decision"))
+        if decision_line:
+            lines.append(decision_line)
     return "\n".join(lines)

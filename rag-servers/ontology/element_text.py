@@ -18,6 +18,8 @@ MetadataRule / MetadataAction / MetadataAlgorithm / MetadataFunction）、
   子节标题 ``## <小节名>``，嵌套项缩进两个空格；
 - 值为 None / 空串 / 空列表 / 空字典的字段不输出；``position`` 与键名以
   ``EditorMode`` 结尾的界面状态字段不输出；
+- 元素顶层的平台内部主键 ``id`` 不输出（载荷保真），嵌套结构里的
+  ``id``（如决策表节点与输入输出列标识）照常输出；
 - 定义里未被专门渲染的其余键（含平台日后新增字段）统一落入末尾
   ``## 其他字段`` 小节；嵌套结构（步骤配置、各类映射项、条件树等）里
   已知键之外的键以「其余：」行保真输出，任何定义字段都不会丢。
@@ -207,6 +209,10 @@ def element_header(kind_cn: str, definition: dict) -> list[str]:
 def render_other_fields(definition: dict, specialized_keys: frozenset[str]) -> list[str]:
     """渲染「## 其他字段」兜底小节：未专门渲染且非空的键按出现顺序逐行输出。
 
+    键名 ``id``（平台内部主键）跳过不输出，完整定义仍保存在单元载荷
+    payload 里；嵌套结构里的 ``id``（决策表节点与输入输出列标识等业务
+    标识）不受此影响，照常输出。
+
     Args:
         definition: 元素定义 dict。
         specialized_keys: 该元素类型已专门渲染的原始键集合。
@@ -215,7 +221,7 @@ def render_other_fields(definition: dict, specialized_keys: frozenset[str]) -> l
     """
     lines = []
     for key, value in definition.items():
-        if key in specialized_keys or is_skipped_key(key) or is_blank(value):
+        if key == "id" or key in specialized_keys or is_skipped_key(key) or is_blank(value):
             continue
         lines.append(f"- {key}：{render_value(value)}")
     return ["## 其他字段", *lines] if lines else []

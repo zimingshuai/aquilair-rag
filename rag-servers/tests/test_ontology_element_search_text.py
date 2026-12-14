@@ -136,8 +136,8 @@ def test_function_search_text_format() -> None:
     assert "入参：skuThreshold" in text
 
 
-def test_search_text_without_expression_details() -> None:
-    """规则的检索文本不渲染条件与步骤细节（只保留结构关键词）。"""
+def test_rule_search_text_includes_condition_line() -> None:
+    """规则的检索文本输出条件行（条件渲染文本进检索文本，供检索命中）。"""
     rule = make_rule(
         "RULE_C", "条件规则",
         ruleConfig={
@@ -149,5 +149,5 @@ def test_search_text_without_expression_details() -> None:
         entities=[make_entity("OBJ_A", "实体A")], relations=[], rules=[rule], actions=[make_action("ACT_A", "动作A")]
     )
     text = render_element_search_text("rule", rule, _index(data))
-    assert "a > 1" not in text  # 条件表达式不进检索文本
+    assert "条件：a > 1" in text  # 条件渲染文本进检索文本
     assert "绑定动作：动作A" in text
