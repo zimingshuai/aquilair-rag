@@ -16,7 +16,7 @@
 - ``render``：操作数、条件、表达式与语法树的可读文本渲染；
 - ``element_text`` / ``element_text_entity`` / ``element_text_rule`` /
   ``element_text_action`` / ``element_text_logic``：七类元素的可读全文与
-  编码文本渲染；
+  编码文本渲染（``element_text_decision`` 为规则决策表的可读行渲染）；
 - ``schema`` / ``store``：Milvus 本体集合的字段定义与存储层（字段、索引
   一致性校验）；
 - ``element_payload`` / ``elements``：检索单元构建（标识、载荷、哈希、

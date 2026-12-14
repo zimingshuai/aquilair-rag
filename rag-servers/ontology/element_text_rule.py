@@ -7,7 +7,8 @@
 
 ruleConfig 的六个已知形态（conditions / expression / expressionAst /
 branches / decision / then）全部渲染；条件、表达式与操作数一律走
-``ontology.render``，不臆造算子取值枚举。
+``ontology.render``，决策表可读行渲染走 ``ontology.element_text_decision``，
+不臆造算子取值枚举。
 """
 
 from ontology.element_text import (
@@ -29,6 +30,7 @@ from ontology.element_text import (
     rest_json_line,
     search_text_header,
 )
+from ontology.element_text_decision import render_decision_lines
 from ontology.model import ModelIndex, iter_rule_bindings
 from ontology.render import (
     json_compact,
@@ -206,7 +208,7 @@ def _rule_config_lines(rule: dict, index: ModelIndex | None) -> list[str]:
         lines.extend(branch_lines)
     if not is_blank(config.get("decision")):
         lines.append("## 决策表")
-        lines.append(json_compact(config["decision"]))
+        lines.extend(render_decision_lines(config["decision"], index))
     then = config.get("then")
     then_lines = []
     then_lines.extend(render_expression_lines(then, index))  # 公式行 + 引用明细行

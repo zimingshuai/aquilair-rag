@@ -212,7 +212,8 @@ def test_rule_content_renders_config_sections() -> None:
     assert '  - 其余：{"customMark":"分支标记"}' in content  # 分支项未知键保真
     assert '- 其余：{"customRule":"规则级"}' in content  # ruleConfig 顶层未知键保真
     assert "## 决策表" in content
-    assert '{"nodes":[{"id":1}],"objectRefCode":"OBJ_X"}' in content  # 决策表 JSON 保真
+    assert "- 决策对象：OBJ_X" in content  # 决策表可读渲染（未收录引用码原样展示）
+    assert "- 节点：<缺失>（1）" in content  # 节点名缺失占位，非字符串 ID 保真
     assert "## 执行结果" in content
     assert "- 动作「动作A」（ACT_A）" in content
     assert "## 绑定的动作" in content
