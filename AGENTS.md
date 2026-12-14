@@ -49,7 +49,7 @@ ontology/indexer.py     本体同步编排：平台接口拉取 → 变更检测
 
 ## 3. 已确定的关键技术决策
 
-- **向量库**：Milvus（`192.168.1.150:19530`，库 `rag`，collection `rag_chunks`）；混合检索（稠密+稀疏）直接用 `pymilvus.hybrid_search`，框架无关；LlamaIndex 只做节点编排、不碰混合检索 collection（单一事实源原则）。
+- **向量库**：Milvus standalone v3.0.7（`192.168.1.150:19530`，库 `rag`，collection `rag_chunks`；2026-12-14 由 v2.4.17 全新替换），配套 SDK pymilvus 3.0.4（`pyproject.toml` 锁 `>=3.0.4,<3.1`）；混合检索（稠密+稀疏）直接用 `pymilvus.hybrid_search`，框架无关；LlamaIndex 只做节点编排、不碰混合检索 collection（单一事实源原则）。
 - **原始文件存储**：MinIO（`192.168.1.150:19000`，桶 `rag-docs`，对象键 `{knowledge_id}/{doc_id}/{文件名}`）。
 - **元数据库**：PostgreSQL（`192.168.1.150:5432`，库 `rag_meta`，账本表 knowledge_base / document / chunk_map）；账本走 `ThreadedConnectionPool`（1~10）连接池，chunk_map 经 `execute_values` 批量回填。
 - **Embedding / 重排**：BGE-M3 混合双向量服务 `192.168.1.91:8090`（dense 1024 + sparse）；BGE-Reranker-Large `192.168.1.91:8082`（TEI，输出即 0~1）。
@@ -70,6 +70,7 @@ ontology/indexer.py     本体同步编排：平台接口拉取 → 变更检测
 
 - **本体元数据检索尚未联调**（2026-12-14：开发完成、替身测试全绿，真实链路未验证）。阻塞项见 README「已知问题」首条：向量服务不可用（下一条）、平台令牌未配置、真实库结构变更待确认、若干按接口文档结构定义实现的假设待真实响应校准（其中 `refCode` 在接口定义里不是必填字段，而校验规则是「缺 `refCode` 即拒绝入库」）。拿到真实响应后先校准再联调；`ontology/validate.py` 行数已贴近单文件上限，改它之前先拆分。
 - **向量与重排服务当前不可用**（2026-12-14 核实）：模型机 `192.168.1.91` 上 BGE 三个容器已不存在，`config.ini` 指向的 8090 / 8081 / 8082 连接被拒；该机现跑的是 qwen 系服务（4096 维稠密、无稀疏、无重排，与本项目不兼容）。**文档库检索与本体检索都受影响**。恢复 BGE 的镜像、权重与服务代码仍在该机上；恢复还是改接由负责人决策，在其上动容器前先征得确认。`References/embedding、rerank模型部署记录.md` 因此已过时。
+- **Milvus 调用全部走 pymilvus 的 ORM 风格接口**（`connections` / `Collection` / `utility`，涉及 `core/vector_store.py`、`core/hybrid_search.py`、`ontology/store.py`）：pymilvus 3.0.4 对这些调用逐个给出弃用警告，**接口在 pymilvus 3.1 移除**，`pyproject.toml` 因此锁了上界 `<3.1`。升级 SDK 前必须先整体迁到 `MilvusClient`，不要为了升级去放宽上界。
 - 过程溯源（策略/改写文本/两路召回明细/重排名次）仅有汇总日志，尚不可查——评估与改造方案见 `References/检索链路可溯源性评估.md`；本体检索同样只有汇总日志。
 
 ## 5. 关键文档索引
