@@ -8,9 +8,11 @@
 
 职责边界：本模块只做鉴权、参数校验、信封组装与编排委托——入库与重建
 的唯一写入链路仍是 ``core/sync_service``（含 §5.4 入库前幂等清理与单
-文档失败隔离），账本读写归 ``storage/postgres_client``，对象存储归
-``storage/minio_client``，向量清理归 ``core/vector_store``。管理接口不
-复制任何入库逻辑，只把变更意图投递到既有链路。
+文档失败隔离），本体元数据同步的唯一写入链路是 ``ontology/indexer.py``
+（拉取→校验→编码→写 Milvus→写账本），账本读写归 ``storage/postgres_client``
+与 ``storage/postgres_ontology``，对象存储归 ``storage/minio_client``，
+向量清理归 ``core/vector_store``。管理接口不复制任何写入逻辑，只把变更
+意图投递到既有链路。
 
 端点一览（§8.2 + 运维补充）：
 - ``POST /api/kb``                            登记知识库（upsert 语义）
@@ -22,6 +24,10 @@
 - ``POST /api/kb/{kb_id}/sync``               手动触发一轮增量同步
 - ``POST /api/eval``                          触发 RAGAS 评估（后台执行，返回 report_id）
 - ``GET  /api/eval/{report_id}``              轮询评估作业状态 / 获取报告
+- ``POST /api/ontology/sync``                 触发本体元数据同步（后台执行）
+- ``GET  /api/ontology/model``                查询本体模型同步状态
+- ``GET  /api/ontology/elements``             列举本体元素（类型/关键字过滤）
+- ``GET  /api/ontology/elements/{ref_code}``  查询单个本体元素全量账本行
 - ``GET  /healthz``                           管理服务健康检查（公开，免鉴权）
 
 鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
@@ -37,7 +43,6 @@
 """
 
 import asyncio
-import hmac
 import os
 import shutil
 import tempfile
@@ -59,6 +64,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from typing import Annotated
 
+from api.envelope import (
+    AdminAuthError,
+    admin_auth_error_handler,
+    auth_failure,
+    error,
+    ok,
+)
+from api.ontology import create_ontology_router
 from base.config import Config
 from base.create_logger import logger
 from core.sync_service import sync_service
@@ -110,104 +123,26 @@ class KnowledgeBaseCreate(BaseModel):
         return raw
 
 
-# ===========三、信封与鉴权辅助==========
-def _ok(data: object = None, message: str = "ok") -> dict:
-    """构造 §8.3 成功信封。
-
-    Args:
-        data: 业务数据（FastAPI 自动完成 datetime 等类型的 JSON 编码）。
-        message: 面向调用方的结果说明。
-    Returns:
-        ``{"code": 0, "message", "data"}`` 字典。
-    """
-    return {"code": 0, "message": message, "data": data}
-
-
-def _error(status_code: int, message: str) -> JSONResponse:
-    """构造 §8.3 失败信封（code 取 HTTP 状态码，便于脚本统一判断）。
-
-    Args:
-        status_code: HTTP 状态码，同时作为业务错误码。
-        message: 面向调用方的错误说明（内部细节只进日志）。
-    Returns:
-        已写入信封结构的 JSONResponse。
-    """
-    return JSONResponse(
-        status_code=status_code,
-        content={"code": status_code, "message": message, "data": None},
-    )
-
-
-def _auth_failure(authorization: str | None) -> JSONResponse | None:
-    """校验管理 Bearer 密钥；通过返回 ``None``，否则返回错误响应。
-
-    服务端未配置 ``RAG_ADMIN_API_KEY`` 时 fail-closed：全部请求 401，
-    并在日志提示补配。密钥比较走 ``hmac.compare_digest`` 恒时路径。
-
-    Args:
-        authorization: 请求的 Authorization 头原文。
-    Returns:
-        放行 ``None``；头格式非法或密钥不符/未配置返回 401 信封。
-    """
-    if not authorization:
-        return _error(401, "缺少 Authorization 头")
-    scheme, _, token = authorization.strip().partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        return _error(401, 'Authorization 头必须为 "Bearer <ADMIN_API_KEY>" 格式')
-    if not ADMIN_API_KEY:
-        logger.warning(
-            "====管理鉴权拒绝==: 服务端未配置 RAG_ADMIN_API_KEY（fail-closed）"
-        )
-        return _error(401, "服务端未配置 RAG_ADMIN_API_KEY，请在 .env 补配后重启")
-    if not hmac.compare_digest(token.encode("utf-8"), ADMIN_API_KEY.encode("utf-8")):
-        return _error(401, "鉴权失败")
-    return None
-
-
-class _AdminAuthError(Exception):
-    """管理鉴权失败信号：携带已构造好的 §8.3 信封响应。"""
-
-    def __init__(self, response: JSONResponse) -> None:
-        """记录待返回的信封响应。
-
-        Args:
-            response: ``_auth_failure`` 构造的 401 信封。
-        Returns:
-            None。
-        """
-        self.response = response
-
-
+# ===========三、鉴权依赖与投递辅助==========
 def _require_admin(
     authorization: Annotated[str | None, Header()] = None,
 ) -> None:
-    """FastAPI 依赖：校验管理 Bearer 密钥，失败抛 ``_AdminAuthError``。
+    """FastAPI 依赖：校验管理 Bearer 密钥，失败抛 ``AdminAuthError``。
 
-    由 ``secure_router`` 统一挂载，``/api/*`` 各端点无需重复鉴权样板。
+    判定逻辑委托 ``api.envelope.auth_failure``（信封与鉴权辅助已抽到共用
+    模块供本体路由复用）；密钥在调用时读取本模块全局 ``ADMIN_API_KEY``
+    ——测试替换该变量即改变鉴权行为。
 
     Args:
         authorization: 请求的 Authorization 头原文。
     Returns:
         None（放行）。
     Raises:
-        _AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
+        AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
     """
-    failure = _auth_failure(authorization)
+    failure = auth_failure(authorization, ADMIN_API_KEY)
     if failure is not None:
-        raise _AdminAuthError(failure)
-
-
-def _admin_auth_error_handler(request: Request, exc: _AdminAuthError) -> JSONResponse:
-    """把鉴权失败信号还原为信封响应（应用级异常处理器）。
-
-    Args:
-        request: 触发鉴权失败的请求（未使用，签名占位）。
-        exc: 携带信封响应的鉴权失败异常。
-    Returns:
-        已构造的 401 信封 JSONResponse。
-    """
-    return exc.response
+        raise AdminAuthError(failure)
 
 
 def _find_document(kb_id: str, doc_id: str) -> dict | None:
@@ -279,8 +214,8 @@ def create_knowledge_base(payload: KnowledgeBaseCreate) -> dict | JSONResponse:
         )
     except Exception:
         logger.exception("====知识库登记失败==: %s", payload.kb_id)
-        return _error(500, "知识库登记失败，请检查 PostgreSQL 可用性")
-    return _ok(
+        return error(500, "知识库登记失败，请检查 PostgreSQL 可用性")
+    return ok(
         {
             "kb_id": payload.kb_id,
             "name": payload.name,
@@ -308,11 +243,11 @@ def upload_document(
         缺失 422，对象上传或账本登记失败 500。
     """
     if "/" in kb_id or "\\" in kb_id:
-        return _error(400, "kb_id 不可包含路径分隔符")
+        return error(400, "kb_id 不可包含路径分隔符")
     # filename：归一化文件名（剥目录、统一分隔符），作为标题与对象键尾段。
     filename = os.path.basename((file.filename or "").replace("\\", "/")).strip()
     if not filename:
-        return _error(400, "缺少有效的文件名")
+        return error(400, "缺少有效的文件名")
     doc_id = stable_doc_id(kb_id, filename)
     object_key = f"{kb_id}/{doc_id}/{filename}"
     # suffix：保留扩展名——临时文件与账本 file_type 都依赖它选加载器。
@@ -329,7 +264,7 @@ def upload_document(
         minio_client.put_object(tmp.name, object_key)
     except Exception:
         logger.exception("====文档对象上传失败==: %s", object_key)
-        return _error(500, "对象上传失败，请检查 MinIO 可用性")
+        return error(500, "对象上传失败，请检查 MinIO 可用性")
     finally:
         try:
             os.remove(tmp.name)
@@ -354,10 +289,10 @@ def upload_document(
         postgres_client.mark_document_status(doc_id, "pending")
     except Exception:
         logger.exception("====文档账本登记失败==: %s", object_key)
-        return _error(500, "对象已上传但账本登记失败，请检查 PostgreSQL 后重试上传")
+        return error(500, "对象已上传但账本登记失败，请检查 PostgreSQL 后重试上传")
 
     sync_triggered = _trigger_sync(kb_id)
-    return _ok(
+    return ok(
         {
             "doc_id": doc_id,
             "file_name": filename,
@@ -382,8 +317,8 @@ def list_documents(kb_id: str) -> dict | JSONResponse:
         documents = postgres_client.get_documents_by_kb(kb_id)
     except Exception:
         logger.exception("====文档列表查询失败==: %s", kb_id)
-        return _error(500, "文档列表查询失败，请检查 PostgreSQL 可用性")
-    return _ok({"kb_id": kb_id, "total": len(documents), "documents": documents})
+        return error(500, "文档列表查询失败，请检查 PostgreSQL 可用性")
+    return ok({"kb_id": kb_id, "total": len(documents), "documents": documents})
 
 
 @secure_router.get("/api/kb/{kb_id}/documents/{doc_id}", response_model=None)
@@ -400,10 +335,10 @@ def get_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====文档状态查询失败==: %s/%s", kb_id, doc_id)
-        return _error(500, "文档状态查询失败，请检查 PostgreSQL 可用性")
+        return error(500, "文档状态查询失败，请检查 PostgreSQL 可用性")
     if document is None:
-        return _error(404, f"文档不存在: {doc_id}")
-    return _ok(document)
+        return error(404, f"文档不存在: {doc_id}")
+    return ok(document)
 
 
 @secure_router.delete("/api/kb/{kb_id}/documents/{doc_id}", response_model=None)
@@ -424,9 +359,9 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====删除前文档定位失败==: %s/%s", kb_id, doc_id)
-        return _error(500, "删除失败，请检查 PostgreSQL 可用性")
+        return error(500, "删除失败，请检查 PostgreSQL 可用性")
     if document is None or document.get("status") == "deleted":
-        return _error(404, f"文档不存在或已删除: {doc_id}")
+        return error(404, f"文档不存在或已删除: {doc_id}")
     object_key = document["object_key"]
     try:
         minio_client.remove_object(object_key)
@@ -434,8 +369,8 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         postgres_client.delete_document_rows(doc_id)
     except Exception:
         logger.exception("====文档删除未完全执行==: %s/%s（可幂等重试）", kb_id, doc_id)
-        return _error(500, "删除未完全执行，请检查服务日志后重试")
-    return _ok({"doc_id": doc_id, "object_key": object_key, "deleted": True})
+        return error(500, "删除未完全执行，请检查服务日志后重试")
+    return ok({"doc_id": doc_id, "object_key": object_key, "deleted": True})
 
 
 @secure_router.post("/api/kb/{kb_id}/reindex", response_model=None)
@@ -463,9 +398,9 @@ def reindex_knowledge_base(kb_id: str) -> dict | JSONResponse:
             scheduled += 1
     except Exception:
         logger.exception("====重建计划生成失败==: %s", kb_id)
-        return _error(500, "重建计划生成失败，请检查 PostgreSQL 可用性")
+        return error(500, "重建计划生成失败，请检查 PostgreSQL 可用性")
     sync_triggered = _trigger_sync(kb_id)
-    return _ok(
+    return ok(
         {
             "kb_id": kb_id,
             "scheduled": scheduled,
@@ -486,8 +421,8 @@ def trigger_sync(kb_id: str) -> dict | JSONResponse:
         触发成功信封；已有一轮触发式同步在执行返回 409。
     """
     if not _trigger_sync(kb_id):
-        return _error(409, "已有一轮同步在执行，请稍后再触发")
-    return _ok({"kb_id": kb_id, "triggered": True}, message="同步已在后台启动")
+        return error(409, "已有一轮同步在执行，请稍后再触发")
+    return ok({"kb_id": kb_id, "triggered": True}, message="同步已在后台启动")
 
 
 @secure_router.post("/api/eval", response_model=None)
@@ -507,8 +442,8 @@ def trigger_evaluation(payload: EvalRequest) -> dict | JSONResponse:
     """
     job = start_evaluation(payload)
     if job is None:
-        return _error(409, "已有一轮评估在执行，请稍后再触发")
-    return _ok(job, message="评估已在后台启动，可用 report_id 轮询状态端点获取报告")
+        return error(409, "已有一轮评估在执行，请稍后再触发")
+    return ok(job, message="评估已在后台启动，可用 report_id 轮询状态端点获取报告")
 
 
 @secure_router.get("/api/eval/{report_id}", response_model=None)
@@ -523,14 +458,14 @@ def get_evaluation_status(report_id: str) -> dict | JSONResponse:
     """
     job = get_evaluation(report_id)
     if job is None:
-        return _error(404, f"评估作业不存在: {report_id}")
-    return _ok(job)
+        return error(404, f"评估作业不存在: {report_id}")
+    return ok(job)
 
 
 @router.get("/healthz")
 def healthz() -> dict:
     """管理服务健康检查：进程存活即 200（公开，免鉴权）。"""
-    return _ok({"status": "ok"})
+    return ok({"status": "ok"})
 
 
 # ===========五、应用装配==========
@@ -605,7 +540,9 @@ def create_admin_app() -> FastAPI:
     )
     application.include_router(router)
     application.include_router(secure_router)
-    application.add_exception_handler(_AdminAuthError, _admin_auth_error_handler)
+    # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
+    application.include_router(create_ontology_router(_require_admin))
+    application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application
 
