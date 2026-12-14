@@ -21,21 +21,23 @@ from ontology.model import ELEMENT_TYPES
 
 
 # ===========一、字段长度常量==========
-# ID_MAX_LENGTH：主键 id 与父元素 parent_id 的 VARCHAR 长度上限。
+# 注意：Milvus 的 VARCHAR 长度上限按 UTF-8 字节计（中文每字 3 字节），各常量均为字节口径。
+# ID_MAX_LENGTH：主键 id 与父元素 parent_id 的 VARCHAR 长度上限（UTF-8 字节）。
 # id 形如 "<项目ID>:<元素类型>:<引用码>"，由三段拼接而成。
-ID_MAX_LENGTH = 160
-# REF_CODE_MAX_LENGTH：平台稳定引用标识 ref_code 的长度上限。
-REF_CODE_MAX_LENGTH = 128
-# NAME_MAX_LENGTH：元素名称 name 的长度上限。
-NAME_MAX_LENGTH = 256
+ID_MAX_LENGTH = 512
+# REF_CODE_MAX_LENGTH：平台稳定引用标识 ref_code 的长度上限（UTF-8 字节）。
+REF_CODE_MAX_LENGTH = 256
+# NAME_MAX_LENGTH：元素名称 name 的长度上限（UTF-8 字节）。
+NAME_MAX_LENGTH = 512
 # ELEMENT_TYPE_MAX_LENGTH：元素类型 element_type 的长度上限（ELEMENT_TYPES 之一）。
 ELEMENT_TYPE_MAX_LENGTH = 16
 # MODEL_ID_MAX_LENGTH：所属本体项目 ID model_id 的长度上限。
 MODEL_ID_MAX_LENGTH = 64
-# SEARCH_TEXT_MAX_LENGTH：送编码检索文本 search_text 的长度上限。
-SEARCH_TEXT_MAX_LENGTH = 8192
-# CONTENT_MAX_LENGTH：返回与重排用可读全文 content 的长度上限。
-CONTENT_MAX_LENGTH = 16384
+# SEARCH_TEXT_MAX_LENGTH：送编码检索文本 search_text 的长度上限（UTF-8 字节）。
+SEARCH_TEXT_MAX_LENGTH = 32768
+# CONTENT_MAX_LENGTH：返回与重排用可读全文 content 的长度上限
+# （UTF-8 字节；65535 为 Milvus VARCHAR 的上限）。
+CONTENT_MAX_LENGTH = 65535
 # HASH_MAX_LENGTH：载荷哈希 content_hash 的长度上限（十六进制摘要文本）。
 HASH_MAX_LENGTH = 64
 
