@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# 敏感凭据（本地录入，禁止提交）
+rag-servers/.env
+
+# 日志与临时文件
+rag-servers/logs/
+rag-servers/_smoke_*.py
+rag-servers/_e2e_*.py
+rag-servers/_e2e_*.txt
+
+# 编辑器与工具生成目录
+.vscode/
+.spec-workflow/
+.playwright-mcp/
+
+# 语义切分模型目录（权重单文件约 388MB，超出托管平台单文件上限；按 README 安装步骤从 ModelScope 下载）
+rag-servers/nlp_bert_document-segmentation_chinese-base/

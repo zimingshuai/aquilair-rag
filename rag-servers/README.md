@@ -1,0 +1,268 @@
+# rag-servers
+
+供应链知识库 RAG 检索服务，通过 MCP 协议作为工具供 Dify Agent（1.6+）/ Cursor / Claude Desktop 接入。
+
+> 项目：Aquilair-dify-RAG（配套设计文档见 `../References/RAG设计文档.md`）
+
+## 技术定位
+
+| 关注点 | 选型 |
+| --- | --- |
+| 编排框架 | LlamaIndex（结构化索引/图编排）+ 底层 pymilvus（混合检索，框架无关） |
+| 向量库 | Milvus（稠密 + 稀疏混合检索） |
+| Embedding | BGE-M3（稠密 1024 维 + 稀疏），由自建 FlagEmbedding 服务产出 |
+| 重排序 | BGE-Reranker-Large |
+| 对外接口 | MCP 门面（`mcp_server.py`，stdio/SSE 双传输，Dify 1.6+「工具 → MCP」接入） |
+
+**核心边界（重要）**：
+
+- **混合检索（稠密+稀疏）** 直接用底层 `pymilvus.hybrid_search`，**框架无关**（绕开 LlamaIndex 对 Milvus 稀疏向量支持弱的问题）。
+- **结构化索引/图**（术语、引用关系、摘要树，见设计文档 §12）用 LlamaIndex。
+- **单一事实源**：chunk + 稠密/稀疏向量只存一份在 Milvus，由 pymilvus 统一读写；LlamaIndex 不碰混合检索 collection。
+
+## 目录结构
+
+```
+rag-servers/
+├── config.ini                  # 配置（Milvus / 双向量服务 / 检索参数）
+├── pyproject.toml              # 依赖定义（uv 管理，2026-08-31 收编 requirements.txt）
+├── uv.lock                     # 依赖锁定（155 包闭包；uv sync 按此复现环境）
+├── .python-version             # 解释器版本锚（3.12，实测锁定组合的前提）
+├── base/
+│   ├── config.py               # 配置管理
+│   └── create_logger.py        # 日志
+├── core/
+│   ├── embedding_client.py     # 【完成】封装 8090 双向量服务（dense+sparse）
+│   ├── document_processor.py   # 【完成】LangChain 加载器 + LlamaIndex 父子节点编排
+│   ├── vector_store.py         # 【完成】Milvus 存储层：连接/建表/索引维护/写入删除（检索已移出）
+│   ├── sync_service.py         # 【完成】MinIO 到 Milvus 增量同步（ETag 指纹比对，临时文件即用即删）
+│   ├── searcher.py             # 【完成】检索力学门面：混合检索(WeightedRanker)+查询期IVF+父块去重+TEI重排
+│   ├── llm_client.py           # 【完成】查询改写用 OpenAI 兼容 LLM 客户端（requests 直连，[llm] 配置）
+│   ├── prompts.py              # 【完成】检索编排层提示词（策略选择/HyDE/子查询/回溯）
+│   ├── strategy_selector.py    # 【完成】LLM 检索策略选择，失败回退直接检索
+│   ├── filters.py              # 【完成】metadata_condition → Milvus 表达式翻译（含否定路径）
+│   └── rag_system.py           # 【完成】检索编排（策略改写调度 + 过滤契约 + records 组装）
+├── api/
+│   └── admin.py                # 【完成】内部管理接口（§8.2 知识库/文档运维 + 触发式同步 + §8.3 统一信封）
+├── mcp_server.py                # 【完成】MCP 门面（4 工具，Dify 1.6+/Cursor/Claude Desktop 接入，调研 §4）
+├── edu_document_loaders/       # PDF/Word/PPT/图片加载器 + Markdown/TXT/XLSX/HTML；OCR 统一走豆包视觉（edu_vlm_ocr.py）
+├── edu_text_spliter/           # 【已复用】中文递归切分器 + 模型切分器（语义切分 pipeline 进程内单例）
+├── nlp_bert_document-segmentation_chinese-base/  # 【已复用】达摩院文档分割模型（本地 CPU 推理，约 400MB）
+├── storage/                    # 【完成】MinIO / PostgreSQL
+└── rag_evaluate/               # 【完成】RAGAS 离线评估闭环（§9）
+    ├── eval_records.py         #   评估请求契约：记录模型 + 指标白名单 + 字段覆盖校验
+    ├── langchain_bridge.py     #   项目 LLM/Embedding 客户端 → Langchain 适配（不引入 openai SDK）
+    ├── ragas_evaluator.py      #   自动补全上下文 + ragas 执行 + 报告组装
+    └── eval_jobs.py            #   后台作业生命周期 + 报告 JSON 存取（重启后回读）
+```
+
+## 已知问题与处理记录
+
+- **代码规模口径澄清**（2026-08-26）：「单文件不超过 300 行」按**纯代码行**统计（非空、非注释、不计 docstring；中文说明与分段注释不受限）。按此口径全项目合规（最大 `document_processor.py` 纯代码 277 行），无需拆分模块。已新增 `tests/test_code_standards.py` 固化该口径并检查文件头说明。
+- **DRM 毒化文本层 PDF**（2026-08-26）：本批国标 PDF 经书生阅读器 DRM 处理，`get_text()` 提取的是被 ToUnicode 投毒的乱码（变体一：拉丁字母→康熙部首字如"犌犅/犜"；变体二：全文散布格拉哥里文/卡纳达文等生僻码点；变体三：仅吞标点的干净来源文件不判毒走快速路径）。渲染像素层完好。`OCRPDFLoader` 已内置双规则毒化检测（部首区计数 + 有效字符占比）+ 整页渲染 OCR 兜底路径。
+- **豆包视觉 OCR 引擎**（2026-08-26，当日升级为唯一 OCR 引擎）：`config.ini [ocr]`（火山方舟接入点）+ `.env RAG_ARK_API_KEY`。PDF 毒化页整页转写、Word 段落与表格内嵌图、PPT 图片、独立图片**全部走豆包视觉**，RapidOCR 及 onnxruntime 依赖已移除；整页版面还原优于本地 OCR（标准号空格、Markdown 层级、图题识别），单页约 11s。识别失败不回退：抛 `RuntimeError` → 同步链路标记文档 failed → 下一轮自动重试。注意：Seed 系列默认开启深度思考，必须带 `thinking: {"type": "disabled"}`，否则单页延迟恶化到分钟级超时。
+- **递归切分器字符级兜底**（2026-08-26）：OCR 文本可能完全无标点无换行，分隔符全部落空时原实现会把整篇当一个块输出（曾撞穿 Milvus `text` VARCHAR(8192) 上限导致入库失败），已在默认分隔符表尾补 `""` 字符级兜底，保证任何输入都能切成 `chunk_size` 内的块。
+- **术语类文档语义段偏碎**：术语定义列表体裁下语义模型会逐行切段（数千段），相邻合并步骤负责把父块尺寸拉回 `parent_chunk_size`，块长合规但语义边界价值有限——属预期行为。
+- **账本连接池耗尽是立即报错而非排队**（2026-08-31，随连接池引入的已知边界）：`ThreadedConnectionPool.getconn()` 在 10 个连接全部借出时直接抛 `PoolError`，不排队等待。连接按单次操作借还（毫秒级占用），内部工具并发下几乎不可能触发；真触发时的表现是个别请求 500，且下一请求自愈（连接均在 `finally` 归还，无泄漏、无状态损坏）。处置：日志若出现 `connection pool exhausted`，把 `storage/postgres_client.py` 的 `POSTGRES_POOL_MAX_CONNECTIONS` 调大（20~30；每条连接是真实 PG 后端，距 PG 默认 `max_connections=100` 余量充足），或在 `_connection()` 借出处加一次短暂重试。
+- **跨进程并发同步可能重复入库同一 pending 文档**（2026-08-31，随「pending 纳入重试」放宽的已知窗口）：独立轮询进程与 admin 触发式同步（另一进程）同时运行时，正在处理中的 pending 文档（OCR 分钟级窗口）会被另一进程再入库一遍——代价是重复 OCR/编码（豆包 VLM 费用 + CPU）与 Milvus 短暂的同主键重复行（检索侧按 `parent_id` 去重掩盖，下次该文档重建时被 §5.4 入库前清理）。账本一致性不受影响：chunk_id 确定性生成 + chunk_map `ON CONFLICT DO NOTHING` + document 行同值写赢。处置：生产环境只跑一个同步入口（单进程内已有 `_SYNC_LOCK` 与单循环，此问题不存在）；确需双进程时，在 `sync_once` 开头用 PG advisory lock 互斥（`pg_try_advisory_lock(hashtext(knowledge_id))`，抢不到跳过本轮）。
+
+## 关键服务端点（部署记录见 `../References/embedding、rerank模型部署记录.md`）
+
+| 服务 | 端点 | 说明 |
+| --- | --- | --- |
+| BGE-M3 混合双向量 | `http://192.168.1.91:8090/embed` | 一次返回 dense(1024) + sparse |
+| BGE-M3 纯稠密（TEI） | `http://192.168.1.91:8081/embed` | 兜底 |
+| BGE-Reranker-Large | `http://192.168.1.91:8082/rerank` | 精排 |
+
+## 配置速查表（改哪个文件、哪个字段）
+
+**总规则**：运行参数只改 `rag-servers/config.ini`；密钥只改 `.env`（模板见 `.env.example`）。`base/config.py` 只在**新增字段**时改动（读取 config.ini 并暴露为 `Config.XXX` 属性）。代码内仅保留两类常量：字段白名单（如 `FILTERABLE_FIELDS`）与 Milvus 事实性约束（如 `vector_schema` 的合法枚举与参数区间），其余调参项已全部配置化。
+
+**配置 fail-fast**：`Config` 初始化即校验枚举与数值（拼错 `fusion_strategy = weigthed` 会直接抛 `ValueError`，不再静默回退 weighted 导致调参实验结论错误）；索引类型/度量/PQ/HNSW 的合法性由 `vector_schema.validate_dense_params` 在 `VectorStore` 构造时校验。
+
+### 1) 检索链路（`core/searcher.py` + `core/rag_system.py`）
+
+| 参数 | 改哪里（文件 → 字段/常量） | 说明 |
+| --- | --- | --- |
+| 默认 top_k | `config.ini` → `[retrieval] retrieval_k` | 调用方未传条数时的返回数量 |
+| 召回放大倍数 | `config.ini` → `[retrieval] recall_ratio` | 粗排候选量 = top_k × 该值 |
+| **粗排融合策略** | `config.ini` → `[retrieval] fusion_strategy`（`weighted` 加权分数 / `rrf` 倒数排名融合） | weighted→`WeightedRanker(w1,w2)`；rrf→`RRFRanker(k)`；跨模型分数不可比时 rrf 更稳 |
+| 融合权重（weighted 专用） | `config.ini` → `[retrieval] dense_weight / sparse_weight` | 仅 `fusion_strategy=weighted` 生效 |
+| RRF 平滑常数（rrf 专用） | `config.ini` → `[retrieval] rrf_k` | 越大越偏多路共同命中，经典值 60 |
+| 查询期搜索簇数 nprobe | `ivf_auto=true`：自动 ≈`nprobe_ratio`×nlist；`ivf_auto=false`：`config.ini` → `[retrieval] nprobe` | 仅 IVF 族生效 |
+| nprobe 缓存时长 | `config.ini` → `[retrieval] nprobe_cache_seconds` | 0 = 每次查询都按实体数重算 |
+| HNSW 查询候选队列 ef | `config.ini` → `[retrieval] hnsw_ef` | 仅 HNSW 生效，自动抬到 ≥ 召回量 |
+| 召回量上限/分数阈值 | 无本地字段——由调用方传入（MCP 工具参数 / 直接调用），经 `rag_system.retrieve(...)` 生效 | 参数不入 config.ini；阈值**逐条过滤**（不在首个低分处截断） |
+| 元数据过滤白名单 | `core/filters.py` → 常量 `FILTERABLE_FIELDS`（`rag_system` 兼容再导出） | 允许出现在 metadata_condition 的标量字段；比较符全集见同文件 `COMPARISON_OPERATORS` |
+| 查询改写策略开关 | `config.ini` → `[retrieval] query_rewrite_strategy` | false 时恒走直接检索 |
+| 子查询最大条数 | `config.ini` → `[retrieval] max_sub_queries` | 每路召回预算 = ⌈召回量 ÷ 子问题数⌉，合并后按 chunk id 去重 |
+
+### 1b) 内部管理接口（`api/admin.py`）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 监听地址 / 端口 | `config.ini` → `[app] host / admin_port` | 独立管理服务：`python -m api.admin` 或 `uvicorn api.admin:admin_app`（默认 8001，与检索服务分开暴露） |
+| 管理鉴权密钥 | `.env` → `RAG_ADMIN_API_KEY` | Bearer 校验（`/api/*` 统一 router 级依赖）；为空时 fail-closed 全拒；与 Dify 检索密钥分离，避免对外密钥获得管理权限 |
+| 强制重建哨兵 | `api/admin.py` → 常量 `REINDEX_ETAG` | `POST /api/kb/{kb_id}/reindex` 写入 document.etag 的哨兵值，同步链路按「指纹不符 → §5.4 清库重建」完成整库重切分/重编码 |
+| 触发式同步并发 | `api/admin.py` → 常量 `_SYNC_LOCK` | 本进程同一时刻至多一轮触发式 `sync_once`；与独立轮询进程并发由 §5.4 入库前幂等清理兜底 |
+
+> 端点契约见设计文档 §8.2/§8.3：统一信封 `{"code", "message", "data"}`（成功 code=0，失败 code=HTTP 状态码）；上传与重建为异步触发（OCR 分钟级，端点立即返回），进度轮询 `GET /api/kb/{kb_id}/documents/{doc_id}`；`POST /api/eval` 后台执行 RAGAS 评估（返回 report_id，轮询 `GET /api/eval/{report_id}` 取状态/报告，同进程同时至多一轮，重复触发 409）。删除顺序：MinIO 源对象 → Milvus 向量 → 账本（含 chunk_map），各步幂等可重试。
+
+### 1c) MCP 门面（`mcp_server.py`）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 传输方式 | `config.ini` → `[mcp] transport`（`stdio` / `sse` / `streamable-http`） | stdio=本地 IDE/Cursor（无端口）；sse=Dify「工具 → MCP」（端点 `/sse`）；streamable-http=新协议（端点 `/mcp`） |
+| 监听地址 / 端口 | `config.ini` → `[mcp] host / port` | SSE/HTTP 传输用（默认 8800，避开检索 8000 / 管理 8001）；stdio 忽略 |
+| 工具面 | `mcp_server.py` → `@mcp.tool` 注册区 | `search_knowledge`（检索四元组，`doc_id` 可限定单文档）/ `list_documents` / `get_document_status` / `health`；说明文字即 LLM 可见的工具描述 |
+| 依赖 | `pyproject.toml` → `mcp[cli]>=2.1,<3` | mcp 2.0 起 FastMCP 更名 `MCPServer`（`mcp.server.mcpserver`） |
+
+> 无传输层鉴权（与 Milvus/MinIO 同一信任域）：仅限可信内网使用，公网暴露必须前置网关鉴权。工具内异常统一转 `{"error": ...}` 结构化返回（MCP 抛异常会打断整次调用，LLM 读不到原因），与 HTTP 层错误码规范互不影响。
+
+### 1d) RAGAS 评估（`rag_evaluate/`，设计文档 §9）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 报告输出目录 | `config.ini` → `[eval] report_dir` | 报告 JSON 落盘位置（默认 `logs/eval`）；重启后 `GET /api/eval/{id}` 也从这里回读 |
+| 评估集上限 | `config.ini` → `[eval] max_records` | LLM 裁判按「记录 × 指标」次数调用，防御性上限（默认 200，超限 422） |
+| ragas RunConfig | `config.ini` → `[eval] max_workers / max_retries / max_wait / timeout` | 并发协程（过高触发方舟限流）、指标任务失败重试次数、重试退避上限（秒）、整体任务超时（秒） |
+| LLM 裁判 / 语义向量 | `config.ini` → `[eval] llm_base_url / llm_model / api_key`；语义向量复用 `[embedding] hybrid_url` | 裁判与 `[llm]` 查询改写模型解耦（当前方舟 GLM-5.2 `ep-20260831174701-9mmz8`）；base_url/api_key 留空回退复用 `[llm]` 已解析值（含 `RAG_LLM_API_KEY`/`RAG_ARK_API_KEY` 回退链）；经 `langchain_bridge.py` 适配 ragas，不引入 langchain-openai / openai SDK 调用路径 |
+| 指标选择 | 请求体 `metrics`（缺省全四项） | 白名单：`faithfulness` / `answer_relevancy` / `context_precision` / `context_recall`；字段覆盖不全的指标整指标剔除（记入报告 meta.dropped_metrics） |
+| 检索回归评估 | 请求体 `autofill_contexts + knowledge_id + top_k` | 为缺 contexts 的记录走生产检索链路自动补全；切分/索引参数变更后重跑即可对比 context 类指标 |
+
+> 用法：`POST /api/eval` 提交 §9.2 格式评估集（`question/answer/contexts/ground_truth`；本服务只检索，回答由调用方随集提供或收集自 Dify 对话）→ 立即返回 `report_id` → 轮询 `GET /api/eval/{report_id}`（completed 时返回 aggregate + per_record 报告，JSON 同步落盘）。同进程同时至多一轮评估（409）；报告 id 形如 `eval-YYYYmmdd-HHMMSS-xxxxxx`。依赖约束：ragas 锁 0.2 线且经 `[tool.uv] constraint-dependencies` 把 langchain 家族约束在 0.3 线（ragas 0.2.15 源码 import 的模块在 langchain 1.x 已迁往 langchain-classic，实测 import 即碎），换版前先看 pyproject.toml 注释。
+
+### 2) 向量库与索引（`core/vector_store.py` + `core/vector_schema.py`）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| Milvus 连接 | `config.ini` → `[milvus] host / port / database_name / collection_name` | 地址、端口、库 `rag`、集合 `rag_chunks` |
+| **度量方法 metric_type** | `config.ini` → `[retrieval] metric_type`（`IP` 内积 / `COSINE` 余弦 / `L2` 欧氏距离） | BGE-M3 归一化向量建议 IP（与余弦等价）；改动后需重建索引才生效 |
+| **稠密索引类型** | `config.ini` → `[retrieval] dense_index_type`（`FLAT` 暴力精确 / `IVF_FLAT` / `IVF_SQ8` 当前线上 / `IVF_PQ` 极致省内存有损 / `HNSW` 图索引高召回低延迟） | 改动后**必须** `vector_store.rebuild_dense_index()`；未重建时按下一行策略处置 |
+| **存量索引错配处置** | `config.ini` → `[retrieval] index_mismatch_action`（`fail_fast` 默认 / `use_existing`） | `fail_fast`=启动抛 `DenseIndexMismatchError` 拒绝服务；`use_existing`=查询期按存量索引真实类型与度量构造参数，服务不中断 |
+| IVF_PQ 专属参数 | `config.ini` → `[retrieval] pq_m / pq_bits` | pq_m 必须整除 1024 维（默认 32）；pq_bits ∈ [1,16]。删旧索引前本地全量校验 |
+| HNSW 建图参数 | `config.ini` → `[retrieval] hnsw_m / hnsw_ef_construction` | M ∈ [2,2048]、efConstruction ∈ [8,4096]，越界启动即报错 |
+| 建索引 nlist（IVF 族） | `ivf_auto=true`（默认）：自动 ≈`ivf_list_scale`×√N；`ivf_auto=false`：`config.ini` → `[retrieval] nlist` | 规则系数见下一行；nlist ∈ [1,65536]，手动模式还校验 nprobe ≤ nlist |
+| IVF 动态规则系数 | `config.ini` → `[retrieval] ivf_list_scale / ivf_points_per_list / ivf_max_nlist / nprobe_ratio` | 原为 `vector_schema` 代码常量，现全部配置化（函数默认值仅作兜底） |
+| 索引过期告警阈值 | `config.ini` → `[retrieval] ivf_stale_factor` | 存量 nlist 与推荐值偏差超过该倍数时启动告警（≥2） |
+| 显式重建入口 | Python 调用 `vector_store.rebuild_dense_index()` | 改度量/索引类型/nlist 后统一走它：**先本地校验 → 再删旧索引 → 创建失败自动用旧参数回滚**；稀疏索引不动（固定 `SPARSE_INVERTED_INDEX + IP`，Milvus 稀疏仅支持内积） |
+| 分块 Schema 字段 | `core/vector_schema.py` → `build_chunk_fields()` | 加字段需同步改 document_processor 输出并全量重建 |
+
+### 3) 向量与重排服务客户端
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| BGE-M3 双向量服务 | `config.ini` → `[embedding] hybrid_url` | `embedding_client` 唯一消费 |
+| TEI 纯稠密兜底 | `config.ini` → `[embedding] tei_dense_url` | ⚠️ 预留字段，当前无代码消费 |
+| 重排服务地址 | `config.ini` → `[rerank] rerank_url` | `searcher.rerank_scores` 消费 |
+| 重排超时 | `config.ini` → `[rerank] timeout_seconds` | 单次 HTTP 超时（秒） |
+
+### 4) 入库切分（`core/document_processor.py`）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 父/子块大小与重叠 | `config.ini` → `[retrieval] parent_chunk_size / child_chunk_size / parent_overlap / child_overlap` | 改后需重建知识库才生效到存量 |
+| 父块切分策略 | `config.ini` → `[retrieval] parent_split_strategy`（semantic / recursive） | semantic 失败自动回退 recursive |
+| Markdown 结构切分扩展名 | `core/document_processor.py` → 常量 `STRUCTURAL_EXTENSIONS` | 目前 .md/.markdown |
+| 递归切分分隔符 | `edu_text_spliter/edu_chinese_recursive_text_splitter.py` 内部分隔符表 | 尾部保留 `""` 字符级兜底勿删 |
+
+### 5) 查询改写 LLM（`core/llm_client.py`）
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 服务地址 / 模型 / 温度 / 超时 | `config.ini` → `[llm] base_url / model / temperature / timeout_seconds` | OpenAI 兼容 Chat Completions |
+| API Key | `.env` → `RAG_LLM_API_KEY` | 缺失时策略选择降级直接检索（401 回退已验证） |
+| 策略选择提示词 | `core/prompts.py` → `RAGPrompts.strategy_prompt()` | HyDE/子查询/回溯模板同文件 |
+
+### 6) 同步与 OCR
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 同步开关 / 轮询间隔 | `config.ini` → `[sync] enabled / poll_interval` | sync_service 消费 |
+| OCR 接入点 / 超时 | `config.ini` → `[ocr] ark_endpoint / ark_base_url / timeout_seconds` | Key 在 `.env → RAG_ARK_API_KEY` |
+
+### 7) 凭据与应用（`.env` 一览）
+
+| 变量 | 消费方 |
+| --- | --- |
+| `RAG_MINIO_ACCESS_KEY` / `RAG_MINIO_SECRET_KEY` | storage/minio_client |
+| `RAG_PG_PASSWORD` | storage/postgres_client |
+| `RAG_ARK_API_KEY` | edu_document_loaders/edu_vlm_ocr |
+| `RAG_LLM_API_KEY` | core/llm_client |
+| `RAG_ADMIN_API_KEY` | api/admin（内部管理接口 Bearer 校验；为空时 fail-closed 全拒 /api/*） |
+
+> 遗留字段：`[embedding] tei_dense_url` 为预留兜底地址，当前无代码消费。参考项目口径残留的 `candidate_m` 已于 2026-08-27 从 `config.ini` 与 `base/config.py` 一并清除（最终条数由调用方传入的 top_k 决定）。
+
+### 8) 溯源字段（检索 `records[].metadata`）
+
+| 字段 | 含义 | 反查路径 |
+| --- | --- | --- |
+| `chunk_id` | 触发该父块入选的**子块主键** | PG `chunk_map.chunk_id` → `doc_id`/`parent_id` |
+| `parent_id` | 返回内容所属父块 | PG `chunk_map.parent_id` 可拉出同父块全部子块 |
+| `doc_id` / `object_key` / `title` | 来源文档标识、MinIO 对象键、文档标题 | PG `document` → MinIO `{knowledge_id}/{doc_id}/{文件名}` |
+| `content_hash` | 命中子块文本哈希 | 校验返回文本与账本记录是否同一版本（重建后有用） |
+| `knowledge_id` / `source` | 知识库隔离标识 | — |
+| `score_source` | 分数体系标记，见下节 | — |
+
+> 过程溯源（策略/改写文本/两路召回明细/重排名次变化/阈值淘汰名单）目前仅有汇总日志，**尚不可查**；评估与改造方案见 `../References/检索链路可溯源性评估.md`。
+
+### 9) 分数体系（检索 `records[].score`）
+
+| 路径 | score 含义 | `metadata.score_source` |
+| --- | --- | --- |
+| 重排成功（默认） | BGE-Reranker 绝对相关度，TEI 内置 sigmoid 已落在 0~1，跨请求可比 | `rerank` |
+| 重排服务失败/响应异常 | 混合检索融合分**按本批最高分归一化**到 0~1 的相对分，仅本次请求内可比 | `fusion_normalized` |
+
+> 融合分原始尺度不满足调用方的 0~1 契约（weighted 权重和可 >1，RRF 约 1/(k+rank)），因此降级路径必须归一化；同时降级前会先按融合分重新排序（多路子查询拼接的候选不保证全局降序）。调 `score_threshold` 时注意两套分数体系的阈值语义不同，可用 `score_source` 区分。
+
+## 当前进度
+
+- ✅ 目录骨架 + 基础层（config / logger / embedding_client）
+- ✅ 复用加载器、切分器
+- ✅ `document_processor.py`、`vector_store.py`、`sync_service.py`
+- ✅ **父块语义切分上线**（2026-08-25）：`parent_split_strategy=semantic`（config.ini 可切回 `recursive`）。语义段→相邻贪心合并至 `parent_chunk_size`→超长段递归兜底；模型/依赖不可用自动回退纯递归，入库链路不中断
+- ✅ **混合检索层修复与动态 IVF**（2026-08-26）：`WeightedRanker` 接通 config 权重（原硬编码）；IVF 参数 `ivf_auto=true` 动态计算——nlist≈4√N（每簇≥10点保护、4096 硬顶），nprobe≈15%nlist 查询期动态取（60s 缓存）；存量索引偏差 >3× 告警，`rebuild_ivf_index()` 显式重建（现库已从 nlist=10 重建至 93）；兼容 pymilvus 新版 `hybrid_search(rerank=...)` 参数改名。真实查询冒烟通过
+- ✅ **Markdown 结构切分路由**（2026-08-26）：`.md/.markdown` 父块优先按 ATX 标题层级切段（代码围栏内 `#` 不误判，标题归属所在段），相邻段贪心合并至 `parent_chunk_size`，超长段递归兜底，无标题回退语义路径——修复相对参考项目丢失的 MarkdownTextSplitter 路由。HTML 因加载器剥离标签暂不支持结构切分（已知限制）
+- ✅ **DRM 毒化文本层治理 + 全量重建**（2026-08-26）：10 份国标 PDF 以「渲染 OCR + 语义切分」重新入库 → 账本 10/10 ingested，chunk_map 与 Milvus 均为 **898** 分块。干净文本使语义段粒度恢复正常（如物流术语 22310 碎段→1444 正常段）
+- ✅ **端到端联调通过**（2026-08-25）：首轮 10 份国标 PDF 入库验证同步闭环（该批语料后于 2026-08-26 因毒化治理全量重建）
+- ✅ **rag_system.py 检索编排上线**（2026-08-26）：对齐设计文档 §6.1/§7.2——策略选择（`query_rewrite_strategy` 开关，LLM 401/超时自动回退直接检索）→ BGE-M3 编码 → Milvus 混合检索（knowledge_id 隔离 + metadata_condition 白名单过滤）→ 子块按 parent_id 去重父块 → TEI 重排（失败回退融合分序）→ top_k 截断 + score_threshold 过滤，输出 Dify records 结构。与参考项目差异：答案生成归 Dify（本服务只检索），新增 `llm_client/prompts/strategy_selector` 三模块；真实链路冒烟通过（9 候选→5 父块→top3，0.90s）
+- ✅ **检索力学抽离 searcher.py**（2026-08-27）：编码+混合检索胶水、父块去重、重排打分从 rag_system 移入 `searcher.py` 门面（单例），分层变为 `api → rag_system(策略/契约) → searcher(检索力学) → {embedding_client, vector_store}`；api 层与 RAGAS 评估可复用「无策略纯检索」。Milvus 连接/建表仍归 vector_store 独占。行为回归一致（9 候选→5 父块→top3，0.40s）
+- ✅ **hybrid_search 迁入 searcher + 配置速查表**（2026-08-27）：`vector_store.py` 收敛为纯存储层（连接/建表/索引维护/写入删除，删去查询期参数与 WeightedRanker），`hybrid_search` 连同查询期 nprobe 动态计算与 60s 缓存移入 `searcher.py`，融合权重/IVF 开关由 searcher 自读 Config；度量方法当时提为代码常量 `vector_schema.METRIC_TYPE`（同日随「检索调参全量配置化」改为 `config.ini [retrieval] metric_type`，该常量已不存在）。新增 README「配置速查表」章节：逐参数给出 config.ini 字段 / .env 变量 / 代码常量的修改位置，标注 candidate_m、tei_dense_url 为无消费方的遗留预留字段。真实链路回归一致（9 候选→5 父块→top3）
+- ✅ **检索调参全量配置化**（2026-08-27）：索引类型（FLAT/IVF_FLAT/IVF_SQ8/IVF_PQ/HNSW）、度量方法（IP/COSINE/L2）、粗排融合策略（weighted/RRF+rrf_k）、PQ 与 HNSW 专属参数全部进 `config.ini [retrieval]`，代码零硬编码（`vector_schema.build_dense_index/build_dense_search_param` 按配置分家族构造建索引与查询期参数；`searcher._fusion_ranker` 双策略）；`rebuild_ivf_index()` 更名 `rebuild_dense_index()` 并扩展「现存索引类型/度量 vs 配置」一致性告警。调参流程：改 config.ini → 重启（新库直接生效）或调 rebuild_dense_index()（存量生效）→ 冒烟对比。真实链路回归一致
+- ✅ **查询改写 LLM 切换火山方舟 DeepSeek-V4-Flash**（2026-08-27）：`[llm]` 从 DashScope qwen-plus 迁移至方舟接入点 `ep-20260819103820-n5lwr`（北京 region，OpenAI 兼容 `/chat/completions`）。API Key 复用方舟账号级 Key：`RAG_LLM_API_KEY` 缺省时回退 `RAG_ARK_API_KEY`（与豆包 OCR 同账号），`.env` 无需新增条目
+- ✅ **调参链路健壮性加固**（2026-08-27，修复调参流程审查发现的 8 项问题）：
+  1. **索引错配不再"暂走存量索引"却发新参数**——新增 `[retrieval] index_mismatch_action`：`fail_fast`（默认）启动抛 `DenseIndexMismatchError` 拒绝服务，`use_existing` 则由 `searcher._query_index()` 读 `vector_store.effective_dense_index()` 按**存量索引真实类型/度量**构造查询参数（60s 缓存），杜绝向旧 IVF 索引发送 `ef` + `COSINE` 触发 Milvus mismatch；
+  2. **重建先校验、失败回滚**——`vector_schema.validate_dense_params` 全量校验 metric 枚举、`pq_m` 整除 1024、`pq_bits`/`hnsw_m`/`efConstruction`/`nlist` 区间与 `nprobe ≤ nlist`，非法配置在删旧索引**之前**报错；新索引创建失败自动用旧参数原样回滚并重新 `load()`；
+  3. **降级分数满足 Dify 0~1 契约**——重排失败时融合分先重新排序再按最高分归一化，`metadata.score_source` 区分 `rerank`/`fusion_normalized`；`score_threshold` 改为逐条过滤（不再首个低分即 break 丢掉后续合格片段）；
+  4. **重排响应格式异常也降级**——`index`/`score` 解析移入 `_parse_rerank_items`，返回字典/缺字段/类型不符统一回退融合分，不再打断检索；
+  5. **子查询召回预算生效**——每路 `⌈limit ÷ 子问题数⌉`，合并按 chunk id 去重取最高分并恢复全局降序（原每路固定 1 条，导致 `recall_ratio` 失效且 `top_k=5` 拿不满）；
+  6. **硬编码调参项全部配置化**——`ivf_list_scale`/`ivf_points_per_list`/`ivf_max_nlist`/`nprobe_ratio`/`ivf_stale_factor`/`nprobe_cache_seconds`/`max_sub_queries`/`[rerank] timeout_seconds`；
+  7. **Config fail-fast**——枚举拼错与数值越界初始化即报错；
+  8. **残留清理**——`candidate_m` 从 config.py 删除，`vector_store`/`searcher` 文件头与 README 中已不存在的 `vector_schema.METRIC_TYPE` 说法修正；手动 IVF 模式重建返回的 nprobe 改与查询期口径一致。
+  测试从 3 项扩到 44 项（新增索引构造/metric/参数校验、错配阻断与重建回滚、重排异常降级、分数归一化与阈值过滤、子查询预算、Config 校验）；真实链路回归一致（9 候选→5 父块→top3），错配阻断与重排降级已在真实 Milvus/服务上冒烟验证
+- ✅ **api/retrieval.py Dify 协议层上线**（2026-08-27）：`POST /retrieval` + `GET /healthz`（设计文档 §3/§8.1）——Bearer 鉴权（`.env RAG_API_KEY`，未配置 fail-closed 全拒；错误码 1001 头格式 / 1002 鉴权失败 / 2001 知识库不存在，内部异常兜底 1000 且不泄露细节）；请求体 pydantic 全校验（top_k 1~100、score_threshold 0~1、metadata_condition 比较符与取值形状配对校验，非法即 422）；响应硬约束组装（content/score/title/metadata 四元组必在、score 含 NaN/Inf/越界钳制到 0~1、metadata 绝不为 null、无结果精确 `{"records": []}`）；检索端点同步 `def` 走线程池（LLM 策略选择与重排为秒级阻塞调用），启动 lifespan 连接 Milvus 并确保集合就绪（fail-fast）。**过滤契约下沉**：metadata_condition → Milvus 表达式翻译独立为 `core/filters.py`（支持 Dify 结构化条件 and/or 分组括号防越界 + 平坦字典兼容；比较符全集 `= != > >= < <= in not in`，否定路径经真实 Milvus 验证），`rag_system.FILTERABLE_FIELDS` 兼容再导出。真实链路冒烟通过（0.99/0.98/0.97 rerank 分、溯源四元组完整、`doc_id !=` 剔除整档）
+- ✅ **api/admin.py 内部管理接口上线**（2026-08-27）：设计文档 §8.2/§8.3 全量落地——知识库登记（upsert）、文档上传（落 MinIO `{kb_id}/{doc_id}/{文件名}` + 账本登记 pending + 自动登记知识库行满足外键）、状态查询（列表/单档）、删除（先删 MinIO 源对象再清账本后删向量，堵住「源头还在却被清账」的复活窗口，各步幂等可重试）、整库重建（改写 etag 为 `__reindex__` 哨兵，复用同步链路「指纹不符→§5.4 清库重建」路径，零新增管线）、手动触发同步（`_SYNC_LOCK` 防本进程双跑）；`POST /api/eval` 占位 501（rag_evaluate 未迁移）。统一信封 `{"code","message","data"}`（成功 0/失败=HTTP 码），pydantic 校验错误经处理器转信封；鉴权走独立 `RAG_ADMIN_API_KEY`（router 级依赖，fail-closed，与检索密钥分离）；上传/重建投递 `sync_once` 后台线程后立即返回，进度轮询状态端点。新增 `[app] admin_port / admin_api_key` 配置与 `.env RAG_ADMIN_API_KEY` 模板；依赖新增 `python-multipart`。测试 15 项（鉴权 fail-closed/信封结构/上传投递与对象键规范/删除顺序/重建范围/409 冲突/501 占位/lifespan 接线），全套 85 项通过
+- ✅ **rag_evaluate RAGAS 评估闭环上线**（2026-08-31，设计文档 §9）：`rag_evaluate` 四模块落地——`eval_records`（§9.2 评估集契约：pydantic 记录模型 + 指标白名单 + 字段覆盖校验）、`langchain_bridge`（项目 `LLMClient`/`EmbeddingClient` 适配为 ragas 可消费的 Langchain `BaseChatModel`/`Embeddings`，HTTP 栈仍走项目统一 requests，不新增 openai SDK 调用路径）、`ragas_evaluator`（`autofill_contexts` 经生产检索链路自动补全上下文、ragas 四指标执行、报告组装——NaN→null、aggregate 均值 + per_record 对齐、被剔除指标与降级说明入 meta.notes）、`eval_jobs`（后台线程 + `_EVAL_SLOT` 单飞互斥 + 报告原子落盘 `[eval] report_dir`，重启后回读）。admin `POST /api/eval`（提交即返回 report_id，重复触发 409）+ `GET /api/eval/{report_id}`（轮询状态/报告，id 正则校验防路径穿越）替换占位 501。新增 `[eval]` 配置段（report_dir / max_records / RunConfig 透传四项）；依赖新增 `ragas`（锁 0.2 线；其 langchain 家族传递依赖无上界而源码 import langchain-community 0.3.x 专属模块，langchain 1.x 下 import 即碎——实测后经 `[tool.uv] constraint-dependencies` 锁 0.3 线组合，websockets 随 langsmith 降至 16.1.1）。兼容性验证：真实 ragas + 桥接层假 LLM 跑通 faithfulness 端到端（裁判 JSON 正确解析得分 1.0）。测试 19 项（契约/覆盖降级/桥接/报告组装/NaN/autofill/作业生命周期/落盘回读/穿越拒绝/admin 三端点），全套 107 项通过
+- ✅ **storage（MinIO / PostgreSQL）**
+- ✅ **mcp_server.py MCP 门面上线**（2026-08-27，调研文档 §4 行动项）：官方 SDK `mcp[cli]` 2.1（FastMCP 已更名 `MCPServer`，requirements 锁 `>=2.1,<3`），stdio / sse / streamable-http 三传输按 `config.ini [mcp]` 启动（默认 sse:8800，端点 `/sse`）。工具面 4 个：`search_knowledge`（完整四元组输出——不学火山砍掉 score/title/metadata；`doc_id` 可限定单文档）、`list_documents`（账本最小字段集）、`get_document_status`（按 doc_id，新增 `postgres_client.get_document_by_id`）、`health`。工具内 catch-all 转结构化 `{"error": ...}` 让模型自我纠正（MCP 层特有，HTTP 层不受影响）；同步工具由 SDK 自动入线程池，Milvus 首用懒连接幂等。无传输层鉴权（可信内网定位，公网需前置网关）。真实协议冒烟通过：SSE 握手 + list_tools 4 工具 + 真库检索（0.99/0.98 rerank 分、溯源完整）+ list_documents 10/10 ingested。测试 9 项，全套 94 项通过
+- ✅ **撤除 Dify 外部知识库 /retrieval 协议层**（2026-08-27 产品决策：仅走 MCP 门面）：删除 `api/retrieval.py` 及其 13 项协议测试；连带清理其专属配置——`[app] port / api_key`（`RAG_API_KEY` 进出 `.env`）与 `valid_knowledge_ids` 白名单（`Config.VALID_KNOWLEDGE_IDS` / `_parse_list`，唯一消费方即协议层）；检索核心与 `core/filters` 过滤契约不受影响（MCP `search_knowledge` 的 `doc_id` 过滤仍走它），admin / MCP 正常。检索对外能力从此只经 `mcp_server.py`
+- ✅ **迁移为完整 uv 项目**（2026-08-31）：`requirements.txt` 收编进 `pyproject.toml`（约束语义不变，注释里的踩坑记录随迁），生成 `uv.lock`（151 包闭包）与 `.python-version`（3.12 锚）；`[tool.uv] package=false` 应用模式 + `link-mode=copy`（缓存与 venv 跨盘）。torch 走 PyTorch 官方 CPU 源（`[[tool.uv.index]] pytorch-cpu` 显式源）锁 `2.5.1+cpu` 与现役构建一致；`requires-python` 锁 `>=3.12,<3.13`（实测组合前提）。pytest 进 `[dependency-groups] dev`。**顺带修正两处历史遗留**：`langchain-community` 全代码库无 import（装上反牵入未验证的 langchain-classic 链）予以移除，加载器/切分器实际只需 `langchain-core` + `langchain-text-splitters`；sympy 回落到 torch 2.5.1 官方 pin 的 `1.13.1`（旧环境 1.14.0 属越权安装）。日常命令全部 `uv run` 化（见快速开始）；迁移范围 68 项单测全绿
+- ✅ **账本连接池 + 批量回填与同步 pending 恢复**（2026-08-31）：`postgres_client` 改 `ThreadedConnectionPool`（1~10）懒初始化连接池（`_connection` 上下文借还，`putconn` 自动回滚残留事务），chunk_map 回填改 `execute_values` 单事务批量（`CHUNK_MAP_BATCH_SIZE=1000`，每文档 N 次建连/事务收敛为 1 次）；`sync_once` 重试分支扩为 `pending`/`failed`——`pending` 覆盖进程硬退出遗留的未完成入库（upsert 落账后、标记 ingested 前被硬杀的文档下一轮自动清旧重建），admin 上传路径随之少一次哈希比对下载。已知边界两条记录于「已知问题与处理记录」（池耗尽即报错、跨进程并发可能重复入库）。新增 `tests/test_postgres_client.py` 与 pending 重试用例，全套 88 项通过
+
+## 快速开始（骨架验证）
+
+```bash
+# 1. 设置敏感连接参数：复制 .env.example 为 .env 并填入真实值
+#    （.env 已被 .gitignore 忽略；同名环境变量可临时覆盖 .env 值）
+
+# 2. 安装依赖（按 uv.lock 精确复现；升级用 uv lock --upgrade）
+uv sync
+
+# 3. 验证双向量服务连通（需 192.168.1.91:8090 可达）
+uv run -m core.embedding_client
+
+# 4. 启动服务
+uv run mcp_server.py                       # MCP 检索门面（默认 sse:8800，端点 /sse）
+uv run -m api.admin                        # 内部管理接口（8001）
+uv run -m core.sync_service --forever      # MinIO→Milvus 同步轮询
+```

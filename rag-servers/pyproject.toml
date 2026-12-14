@@ -1,0 +1,115 @@
+# ============================================================
+# rag-servers 项目定义（uv 管理）
+#   安装依赖：uv sync        运行：uv run <cmd>        升级：uv lock --upgrade
+# 2026-08-31 由 requirements.txt 收编而来，约束语义保持一致：
+#   - 锁定组合（torch / modelscope / transformers / datasets / setuptools）
+#     是 Windows / Python 3.12 的实测结论，升级前先看注释里的踩坑记录
+#   - 其余依赖用范围约束，可复现性由 uv.lock 负责（应用项目，直接依赖
+#     范围 + lock 精确锁定）
+# ============================================================
+
+[project]
+name = "rag-servers"
+version = "0.1.0"
+description = "供应链知识库 RAG 检索服务（MCP 检索门面 + FastAPI 管理接口，供 Dify Agent / Cursor 等接入）"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # ---- Web 框架 ----
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "python-multipart>=0.0.9",  # api/admin.py 文档上传 multipart/form-data 解析
+    "httpx>=0.27",              # tests：starlette TestClient 传输层（运行时非必需）
+
+    # ---- MCP 门面（mcp_server.py，Dify 1.6+/Cursor 等 Agent 工具接入）----
+    # mcp 2.0 起 FastMCP 更名 MCPServer（mcp.server.mcpserver）
+    "mcp[cli]>=2.1,<3",
+
+    # ---- HTTP 客户端（embedding / rerank / 方舟 LLM 调用）----
+    "requests>=2.31",
+
+    # ---- 向量库 / 对象存储 / 元数据库 ----
+    "pymilvus>=2.4.0",          # 混合检索（稠密+稀疏）直连
+    "minio>=7.2.0",             # MinIO S3 客户端（原始文件存储）
+    "psycopg2-binary>=2.9",     # PostgreSQL 客户端（rag_meta 账本）
+
+    # ---- 复用模块依赖（加载器 / 切分器复用 langchain 生态）----
+    # 仅需 core（Document/BaseLoader）与 text-splitters（Recursive/Character）；
+    # langchain-community 为参考项目需求遗留，全代码库无 import，2026-08-27
+    # 迁移 uv 时移除（装上反而牵入从未验证过的 langchain-classic 链）
+    "langchain-core>=0.2.0",
+    "langchain-text-splitters>=0.2.0",
+
+    # ---- 语义切分（达摩院 nlp_bert_document-segmentation_chinese-base）----
+    # 父块语义切分走本地 CPU 推理；模型目录已随项目分发。
+    # 版本组合经实测锁定（Windows / Python 3.12）：
+    #   - modelscope 1.39 的 pipeline 会向预处理器多传 trust_remote_code，不兼容
+    #   - datasets>=5.0 缺 modelscope 1.23 所需的 get_metadata_patterns
+    #   - torch 2.13 在本机报 c10.dll WinError 1114，2.5.1 实测可用；
+    #     走下方 pytorch-cpu 显式源取 +cpu 构建（与本机现役版本一致）
+    #   - setuptools>=81 移除 pkg_resources（modelscope 1.23 仍依赖）
+    "modelscope==1.23.0",
+    "transformers==4.45.0",
+    "datasets==3.0.1",
+    "torch==2.5.1",
+    "addict",
+    "simplejson",
+    "sortedcontainers",
+    "multiprocess",
+    "dill",
+    "pyarrow",
+    "xxhash",
+    "setuptools<81",
+
+    # ---- 编排框架（入库节点编排 / 结构化索引，设计文档 §1.3、§2.2）----
+    # 仅需核心包：Document/TextNode 节点模型 + Index/Retriever 编排；
+    # 混合检索 collection 仍只由 pymilvus 读写（单一事实源原则）
+    "llama-index-core>=0.10,<0.14",
+
+    # ---- 评估（rag_evaluate，RAGAS 离线评估闭环，设计文档 §9）----
+    # LLM 裁判 + 语义相似度量化检索/生成质量；其 langchain* / openai 传递
+    # 依赖仅为 ragas 自身所需，业务代码不 import（HTTP 栈仍走 requests）。
+    # 锁 0.2 线：经典四指标（faithfulness / answer_relevancy /
+    # context_precision / context_recall）+ LangchainLLMWrapper 的成熟组合；
+    # 0.3 会牵入 langchain 1.x（发布时间晚于 ragas 0.3.2，兼容性未经上游验证）
+    "ragas>=0.2,<0.3",
+
+    # ---- 文档解析（PDF/Word/PPT/图片 OCR）----
+    "pymupdf>=1.24",            # fitz，PDF 解析
+    "python-docx>=1.1",         # Word 解析
+    "python-pptx>=0.6.23",      # PPT 解析
+    "pillow>=10.0",             # 图像
+    "opencv-python>=4.9",       # cv2，图片旋转等
+    "numpy>=1.26",
+    "openpyxl>=3.1",            # Excel（.xlsx）解析
+    "beautifulsoup4>=4.12",     # HTML 解析
+    "python-dotenv>=1.0",       # .env 凭据加载
+]
+
+# OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，edu_document_loaders/
+# edu_vlm_ocr.py），本地不依赖 rapidocr / paddle / onnxruntime。
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.uv]
+# 纯应用（不发布包）：uv 只管理依赖与锁文件，不把本项目安装进环境；
+# 模块导入依赖「从项目根目录运行」（pytest.ini 的 pythonpath=. 同理）
+package = false
+# ragas 0.2.15 未对 langchain 家族依赖声明上界，但其源码 import 了
+# langchain-community 0.3.x 才有的模块（chat_models.vertexai）与 langchain
+# 0.3.x 的 legacy 链；langchain 1.x（legacy 已迁往 langchain-classic）下
+# import ragas 即碎（实测 ModuleNotFoundError）。锁 0.3 线组合。
+constraint-dependencies = ["langchain<0.4", "langchain-community<0.4"]
+# 缓存（C:）与项目盘（D:）跨文件系统，硬链接不可用，固定走复制消除告警
+link-mode = "copy"
+
+# torch 走 PyTorch 官方 CPU 源，锁定 +cpu 构建（本机无 GPU 推理需求）
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

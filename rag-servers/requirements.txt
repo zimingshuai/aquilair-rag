@@ -1,0 +1,74 @@
+# ============================================================
+# rag-servers 依赖（按需安装，骨架阶段仅需基础 + 复用模块依赖）
+# ============================================================
+
+# ---- Web 框架 ----
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9  # api/admin.py 文档上传 multipart/form-data 解析
+httpx>=0.27            # tests: starlette TestClient 传输层（运行时非必需）
+
+# ---- HTTP 客户端（embedding / rerank 服务调用）----
+requests>=2.31
+
+# ---- MCP 门面（mcp_server.py，Dify/Cursor 等 Agent 工具接入）----
+# 2026-08-27 实测锁 2.x：mcp 2.0 起 FastMCP 更名 MCPServer（mcp.server.mcpserver）
+mcp[cli]>=2.1,<3
+
+# ---- 向量库 ----
+pymilvus>=2.4.0
+
+# ---- 对象存储 / 元数据库（MinIO / PostgreSQL 账本）----
+minio>=7.2.0            # MinIO S3 客户端（原始文件存储）
+psycopg2-binary>=2.9    # PostgreSQL 客户端（rag_meta 账本）
+
+# ---- 复用模块依赖（加载器 / 切分器）----
+# 原项目 loader/splitter 复用了 langchain 的相关类
+langchain-core>=0.2.0
+langchain-text-splitters>=0.2.0
+langchain-community>=0.2.0
+
+# ---- 语义切分（达摩院 nlp_bert_document-segmentation_chinese-base）----
+# 父块语义切分走本地 CPU 推理；模型目录已随项目分发，仅需推理框架。
+# 版本组合经实测锁定（Windows / Python 3.12）：
+#   - modelscope 1.39 的 pipeline 会向预处理器多传 trust_remote_code，不兼容
+#   - datasets>=5.0 缺 modelscope 1.23 所需的 get_metadata_patterns
+#   - torch CPU：2.13 在本机报 c10.dll WinError 1114（与 onnxruntime 锁 1.19.2 同类问题），2.5.1 实测可用
+#   - setuptools>=81 移除 pkg_resources（modelscope 1.23 仍依赖）
+modelscope==1.23.0
+transformers==4.45.0
+datasets==3.0.1
+torch==2.5.1
+addict
+simplejson
+sortedcontainers
+multiprocess
+dill
+pyarrow
+xxhash
+setuptools<81
+
+# ---- 编排框架（入库节点编排 / 结构化索引，设计文档 §1.3、§2.2）----
+# 仅需核心包：Document/TextNode 节点模型 + 后续 Index/Retriever 编排；
+# 混合检索 collection 仍只由 pymilvus 读写（单一事实源原则）
+llama-index-core>=0.10,<0.14
+
+# ---- 文档解析（PDF/Word/PPT/图片 OCR）----
+pymupdf>=1.24        # fitz，PDF 解析
+python-docx>=1.1     # Word 解析
+python-pptx>=0.6.23  # PPT 解析
+pillow>=10.0         # 图像
+opencv-python>=4.9   # cv2，图片旋转等
+numpy>=1.26
+openpyxl>=3.1        # Excel（.xlsx）解析
+beautifulsoup4>=4.12 # HTML 解析
+python-dotenv>=1.0   # .env 凭据加载
+
+# ---- OCR（豆包视觉模型，火山方舟 API）----
+# 2026-08-26 起 OCR 全部走火山方舟豆包视觉（edu_document_loaders/edu_vlm_ocr.py，
+# 接入点在 config.ini [ocr]，API Key 在 .env RAG_ARK_API_KEY），本地不再依赖
+# rapidocr / paddle / onnxruntime；HTTP 调用复用上方 requests。
+
+# ---- 重排序（可选：若 rerank 走 8082 服务则无需本地模型）----
+# sentence-transformers>=2.7
+# torch>=2.2
