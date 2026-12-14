@@ -28,7 +28,9 @@ dependencies = [
     "requests>=2.31",
 
     # ---- 向量库 / 对象存储 / 元数据库 ----
-    "pymilvus>=2.4.0",          # 混合检索（稠密+稀疏）直连
+    "pymilvus>=3.0.4,<3.1",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
+                                # 上界锁 3.1：项目在用的 ORM 接口（connections / Collection /
+                                # AnnSearchRequest 等）自 3.1 起移除，升级前须先迁到 MilvusClient
     "minio>=7.2.0",             # MinIO S3 客户端（原始文件存储）
     "psycopg2-binary>=2.9",     # PostgreSQL 客户端（rag_meta 账本）
 
