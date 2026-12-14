@@ -1,9 +1,14 @@
-"""RAG 知识库 MCP 门面：把检索与文档状态暴露为 MCP 工具。
+"""RAG MCP 门面：把文档库检索与本体元数据检索暴露为 MCP 工具。
 
 主要 Input：MCP 客户端的工具调用（Dify 1.6+「工具 → MCP」、Cursor、
 Claude Desktop 等）。
 主要 Output：JSON 序列化的工具结果——检索记录四元组、文档状态、文档
-清单与进程健康信息。
+清单、本体元素检索/列举/详情与进程健康信息。
+
+门面同时暴露两类能力：供应链国标文档库（search_knowledge 等工具，
+共用 ``rag_system`` 检索底座）与本体管理平台工作区模型的元数据检索
+（search_ontology 等三工具，委托 ``ontology.retriever`` 编排层，检索
+范围限定 ``[ontology] project_id`` 指定的本体项目）。
 
 依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``api/retrieval``
 共用同一检索底座（``rag_system``）与账本（``postgres_client``），同一
@@ -29,16 +34,28 @@ from base.config import Config
 from base.create_logger import logger
 from core.rag_system import rag_system
 from core.vector_store import vector_store
+from ontology.config import OntologyConfig
+from ontology.retriever import OntologyRetriever
+from ontology.schema import ELEMENT_TYPES
 from storage.postgres_client import postgres_client
 
 
 # ===========一、模块常量==========
 # config：应用配置单例（导入期 fail-fast 校验 config.ini）。
 config = Config()
+# ontology_config：本体元数据检索配置单例（导入期即校验 config.ini
+# ``[ontology]`` 段，fail-fast 写法对齐 config = Config()；仅读配置，
+# 导入期不连接任何服务）。
+ontology_config = OntologyConfig()
 # DEFAULT_KNOWLEDGE_ID：当前单库部署的默认知识库（工具不暴露该参数，
 # 多库化后再扩展）；MAX_TOP_K：单次返回条数防御上限。
 DEFAULT_KNOWLEDGE_ID = config.DEFAULT_KNOWLEDGE_ID
 MAX_TOP_K = 20
+# MAX_ONTOLOGY_LIST_LIMIT：单次列举本体元素的防御上限（防止一次性
+# 拉全量拖挂 LLM 上下文）；DEFAULT_ONTOLOGY_LIST_LIMIT：列举工具的
+# 默认返回条数。
+MAX_ONTOLOGY_LIST_LIMIT = 200
+DEFAULT_ONTOLOGY_LIST_LIMIT = 50
 # LIST_DOC_FIELDS：list_documents 输出字段白名单——对 LLM 有用的最小集，
 # etag/content_hash/object_key 等内部字段不进工具结果。
 LIST_DOC_FIELDS = (
@@ -49,6 +66,17 @@ LIST_DOC_FIELDS = (
     "chunk_count",
     "error_msg",
     "updated_at",
+)
+# TOOL_NAMES：MCP 门面暴露的全部工具名——health 回显与启动日志共用，
+# 避免多处硬编码工具清单与数量。
+TOOL_NAMES = (
+    "search_knowledge",
+    "list_documents",
+    "get_document_status",
+    "health",
+    "search_ontology",
+    "list_ontology_elements",
+    "get_ontology_element",
 )
 
 # mcp：MCP 服务实例；instructions 是面向客户端 LLM 的全局说明，
@@ -61,11 +89,20 @@ mcp = MCPServer(
         "追溯规范类问题。search_knowledge 返回带 0~1 相关度与来源"
         "溯源的原文片段；list_documents/get_document_status 用于"
         "了解库内文档与入库状态。"
+        "另收录本体管理平台工作区模型：实体与属性、关系、规则、动作、"
+        "算法、函数七类元素，适用于「有哪些动作/函数、它们做什么、"
+        "入参与调用关系是什么、某实体的属性结构」类问题。"
+        "search_ontology 语义检索模型定义（带相关度与可读全文）；"
+        "list_ontology_elements 按类型精确列举库内元素；"
+        "get_ontology_element 按引用码取单个元素的完整定义。"
     ),
 )
 
 # _milvus_ready：懒连接标记（首用连接，幂等；进程内共享）。
 _milvus_ready = False
+# _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、
+# 不连接任何服务，首次经 _get_ontology_retriever 构建后进程内复用。
+_ontology_retriever = None
 
 
 # ===========二、公共辅助==========
@@ -123,6 +160,36 @@ def _safe_call(tool_name: str, impl, **kwargs) -> dict:
         return {"error": f"{type(exc).__name__}: {exc}"}
     logger.info("====MCP 工具完成==: %s 耗时 %.2fs", tool_name, time.time() - started)
     return _jsonable(result)
+
+
+def _get_ontology_retriever():
+    """取本体元数据检索器单例（首次调用构造并缓存，懒就绪）。
+
+    与 ``_milvus_ready`` 同思路：import 期不构造检索器，避免导入本
+    模块就触发依赖装配；测试通过替换本函数注入替身。
+
+    Returns:
+        ``OntologyRetriever`` 单例（以模块级 ``ontology_config`` 构造）。
+    """
+    global _ontology_retriever
+    if _ontology_retriever is None:
+        _ontology_retriever = OntologyRetriever(ontology_config)
+    return _ontology_retriever
+
+
+def _element_type_error(element_type: str | None) -> str | None:
+    """校验单个本体元素类型参数，非法时返回错误消息文本。
+
+    Args:
+        element_type: 工具入参的元素类型；None 表示不做类型过滤。
+    Returns:
+        非法时的错误消息（列出合法取值）；合法或未传返回 None。
+    """
+    if element_type is None:
+        return None
+    if element_type not in ELEMENT_TYPES:
+        return f"element_type={element_type!r} 非法，可选：{ELEMENT_TYPES}"
+    return None
 
 
 # ===========三、工具实现（独立于注册，便于单测）==========
@@ -193,23 +260,114 @@ def _document_status_impl(doc_id: str) -> dict:
     return row
 
 
+def _search_ontology_impl(
+    query: str,
+    top_k: int = ontology_config.RETRIEVAL_K,
+    element_type: str | None = None,
+    score_threshold: float = 0.0,
+    include_disabled: bool = False,
+) -> dict:
+    """本体检索实现：校验与钳制参数 → 委托本体检索编排层。
+
+    Args:
+        query: 检索查询文本（去空白后送检索器）。
+        top_k: 返回条数（钳制 1~MAX_TOP_K）。
+        element_type: 可选元素类型过滤（单值，转单元素列表透传）。
+        score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
+        include_disabled: 是否包含已停用元素。
+    Returns:
+        ``{model_id, query, count, elements}``；elements 为本体元素
+        records（含 score/score_source/content/payload）。
+    """
+    if not query or not query.strip():
+        return {"error": "query 不能为空"}
+    error = _element_type_error(element_type)
+    if error:
+        return {"error": error}
+    top_k = min(max(int(top_k), 1), MAX_TOP_K)
+    threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
+    records = _get_ontology_retriever().search(
+        query.strip(),
+        top_k=top_k,
+        element_types=[element_type] if element_type else None,
+        include_disabled=include_disabled,
+        score_threshold=threshold if threshold > 0 else None,
+    )
+    return {
+        "model_id": ontology_config.PROJECT_ID,
+        "query": query,
+        "count": len(records),
+        "elements": records,
+    }
+
+
+def _list_ontology_elements_impl(
+    element_type: str | None = None,
+    keyword: str | None = None,
+    include_disabled: bool = False,
+    limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
+) -> dict:
+    """本体元素列举实现：校验与钳制参数 → 委托账本精确列举。
+
+    Args:
+        element_type: 可选元素类型过滤（单值）。
+        keyword: 可选关键字，按名称或引用码包含匹配（不区分大小写）。
+        include_disabled: 是否包含已停用元素。
+        limit: 返回条数上限（钳制 1~MAX_ONTOLOGY_LIST_LIMIT）。
+    Returns:
+        ``{model_id, count, elements}``；count 为 0 时追加 hint 提示
+        本体元数据可能尚未同步。
+    """
+    error = _element_type_error(element_type)
+    if error:
+        return {"error": error}
+    limit = min(max(int(limit), 1), MAX_ONTOLOGY_LIST_LIMIT)
+    elements = _get_ontology_retriever().list_elements(
+        element_type=element_type,
+        include_disabled=include_disabled,
+        keyword=keyword,
+        limit=limit,
+    )
+    result = {
+        "model_id": ontology_config.PROJECT_ID,
+        "count": len(elements),
+        "elements": elements,
+    }
+    if not elements:
+        result["hint"] = "未找到匹配元素；若本体元数据尚未同步，请先通过管理接口触发同步"
+    return result
+
+
+def _get_ontology_element_impl(ref_code: str) -> dict:
+    """本体单元素详情实现：按引用码查账本，未命中返回结构化 error。
+
+    Args:
+        ref_code: 平台稳定引用标识（去空白后查询）。
+    Returns:
+        账本元素行字典（含 content/search_text/payload）；未知引用码
+        返回结构化 error。
+    """
+    if not ref_code or not str(ref_code).strip():
+        return {"error": "ref_code 不能为空"}
+    element = _get_ontology_retriever().get_element(str(ref_code).strip())
+    if element is None:
+        return {"error": f"元素不存在: {ref_code}"}
+    return element
+
+
 def _health_impl() -> dict:
     """健康信息实现：进程存活即返回静态配置回显。
 
     Returns:
-        服务名、默认知识库与 Milvus 目标（不做网络探测，避免拖挂调用方）。
+        服务名、默认知识库、本体项目、Milvus 目标与工具清单（不做网络
+        探测，避免拖挂调用方）。
     """
     return {
         "status": "ok",
         "service": "rag-servers-mcp",
         "knowledge_id": DEFAULT_KNOWLEDGE_ID,
         "milvus": f"{config.MILVUS_HOST}:{config.MILVUS_PORT}/{config.MILVUS_COLLECTION_NAME}",
-        "tools": [
-            "search_knowledge",
-            "list_documents",
-            "get_document_status",
-            "health",
-        ],
+        "tools": list(TOOL_NAMES),
     }
 
 
@@ -262,6 +420,84 @@ def get_document_status(doc_id: str) -> dict:
 
 
 @mcp.tool(structured_output=False)
+def search_ontology(
+    query: str,
+    top_k: int = ontology_config.RETRIEVAL_K,
+    element_type: str | None = None,
+    score_threshold: float = 0.0,
+    include_disabled: bool = False,
+) -> dict:
+    """在本体元数据中语义检索本体平台的模型定义（动作、函数等七类元素）。
+
+    收录本体管理平台工作区模型定义：实体与属性、关系、规则、动作、
+    算法、函数。当需要了解「有哪些动作 / 函数、它们做什么、入参是
+    什么、调用了什么」或「某实体的属性结构」时调用；返回带 0~1 相关
+    度与可读全文的元素。score_threshold 过高会过滤掉全部结果，默认
+    0 即可。
+
+    Args:
+        query: 检索查询，可用完整问题或关键词组合。
+        top_k: 返回条数，默认取配置值，最大 20。
+        element_type: 可选，按单个元素类型过滤，取值 entity/property/
+            relation/rule/action/algorithm/function 之一。
+        score_threshold: 相关度阈值 0~1，低于阈值的元素被丢弃。
+        include_disabled: 是否包含已停用元素，默认仅返回启用元素。
+    """
+    return _safe_call(
+        "search_ontology",
+        _search_ontology_impl,
+        query=query,
+        top_k=top_k,
+        element_type=element_type,
+        score_threshold=score_threshold,
+        include_disabled=include_disabled,
+    )
+
+
+@mcp.tool(structured_output=False)
+def list_ontology_elements(
+    element_type: str | None = None,
+    keyword: str | None = None,
+    include_disabled: bool = False,
+    limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
+) -> dict:
+    """按类型精确列举本体元素（不走向量检索），用于摸清库内定义清单。
+
+    列出本体项目中各类型元素的名称与引用码（如全部动作、全部函数），
+    用于了解平台有哪些定义；拿到引用码后配合 get_ontology_element 取
+    完整定义。count 为 0 时附带 hint，提示元数据可能尚未同步。
+
+    Args:
+        element_type: 可选，按单个元素类型过滤，取值 entity/property/
+            relation/rule/action/algorithm/function 之一。
+        keyword: 可选，按名称或引用码包含匹配（不区分大小写）。
+        include_disabled: 是否包含已停用元素，默认仅返回启用元素。
+        limit: 返回条数上限，默认 50，最大 200。
+    """
+    return _safe_call(
+        "list_ontology_elements",
+        _list_ontology_elements_impl,
+        element_type=element_type,
+        keyword=keyword,
+        include_disabled=include_disabled,
+        limit=limit,
+    )
+
+
+@mcp.tool(structured_output=False)
+def get_ontology_element(ref_code: str) -> dict:
+    """按引用码精确取单个本体元素的完整信息（含可读全文与结构化定义）。
+
+    Args:
+        ref_code: 平台稳定引用标识（由 list_ontology_elements 或
+            search_ontology 结果中的 ref_code 获得）。
+    """
+    return _safe_call(
+        "get_ontology_element", _get_ontology_element_impl, ref_code=ref_code
+    )
+
+
+@mcp.tool(structured_output=False)
 def health() -> dict:
     """服务健康检查：返回进程存活状态与服务配置回显。"""
     return _safe_call("health", _health_impl)
@@ -275,9 +511,11 @@ def main() -> None:
         None。
     """
     logger.info(
-        "====MCP 服务启动==: transport=%s 默认知识库=%s 工具=4",
+        "====MCP 服务启动==: transport=%s 默认知识库=%s 本体项目=%s 工具=%s",
         config.MCP_TRANSPORT,
         DEFAULT_KNOWLEDGE_ID,
+        ontology_config.PROJECT_ID,
+        len(TOOL_NAMES),
     )
     if config.MCP_TRANSPORT in (
         "sse",
