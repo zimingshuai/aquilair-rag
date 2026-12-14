@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from base.create_logger import logger
 from core.embedding_client import EmbeddingClient, embedding_client
 from ontology.config import OntologyConfig
+from ontology.elements import build_elements
 from ontology.metadata_client import MetadataClient
 from ontology.model import ModelIndex
 from ontology.schema import ELEMENT_TYPES
@@ -211,13 +212,6 @@ class OntologyIndexer:
     ) -> None:
         """装配配置与协作组件（缺省取既有单例与统一构造入口）。
 
-        ``builder`` 缺省值在本构造函数内部延迟导入
-        ``ontology.elements.build_elements``，而不是模块顶层导入：单元化
-        模块可能在本模块之后才完成实现（并行开发），顶层导入会让
-        ``ontology.elements`` 尚不存在时 ``import ontology.indexer`` 直接
-        失败；构造函数内导入把依赖推迟到真正构造缺省编排器的时刻，且
-        注入替身的调用方（如测试）完全不触发该导入。
-
         Args:
             config: 本体配置（项目 ID、平台地址与编码批大小来源）。
             client: 平台客户端；缺省构造 ``MetadataClient(config)``。
@@ -225,8 +219,8 @@ class OntologyIndexer:
                 构造（与检索编排共用统一构造入口）。
             ledger: PostgreSQL 账本；缺省构造 ``OntologyLedger()``。
             embedder: 双向量编码客户端；缺省取项目包级单例。
-            builder: 单元化函数（``ModelIndex -> list[dict]``）；缺省延迟
-                导入 ``ontology.elements.build_elements``。
+            builder: 单元化函数（``ModelIndex -> list[dict]``）；缺省取
+                ``ontology.elements.build_elements``。
         Returns:
             None。
         """
@@ -240,14 +234,8 @@ class OntologyIndexer:
         self.store = store or OntologyStore.from_config(config)
         self.ledger = ledger or OntologyLedger()
         self.embedder = embedder or embedding_client
-        if builder is not None:
-            # builder：注入的单元化函数（替身路径不触发 elements 导入）。
-            self.builder = builder
-        else:
-            # 缺省 builder：构造函数内部延迟导入（原因见本方法 docstring）。
-            from ontology.elements import build_elements
-
-            self.builder = build_elements
+        # builder：单元化函数——注入则用注入值，缺省取单元化模块的构建入口。
+        self.builder = builder if builder is not None else build_elements
         # _sync_lock：同步互斥锁（非阻塞获取，保证同一实例串行同步）。
         self._sync_lock = threading.Lock()
         self.logger = logger

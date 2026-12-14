@@ -4,14 +4,13 @@
 与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID），模型数据来自
 ``ontology_fixtures.sample_model``。
 主要 Output：正常同步调用序列与参数、分批编码拼接、变更检测跳过分支、
-快照哈希剔除 position 与构造期延迟导入行为的断言结果。
+快照哈希剔除 position 的断言结果。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / PostgreSQL /
 本体平台；配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
 import copy
-import sys
 from datetime import datetime
 
 from ontology.indexer import compute_snapshot_hash
@@ -235,17 +234,3 @@ def test_snapshot_hash_rules() -> None:
     before = copy.deepcopy(plain)
     compute_snapshot_hash(plain)
     assert plain == before
-
-
-# ===========四、构造与延迟导入==========
-def test_builder_stub_does_not_trigger_elements_import(tmp_path) -> None:
-    """验证注入替身栈时构造不触发 ontology.elements 延迟导入。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；替身路径误触发缺省 builder 导入即失败。
-    """
-    before = set(sys.modules)
-    _make(tmp_path, FakeStack())
-    assert "ontology.elements" not in set(sys.modules) - before
