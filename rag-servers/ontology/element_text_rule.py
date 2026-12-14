@@ -330,7 +330,10 @@ def _decision_search_line(decision: object) -> str:
         node_name, segments = node_texts[0]
         return f"决策表：{'；'.join([f'节点 {node_name}', *segments])}"
     # 多节点：各节点段括号包输入 / 输出，段间用「；」连接
-    rendered = [f"节点 {node_name}（{'；'.join(segments)}）" if segments else f"节点 {node_name}" for node_name, segments in node_texts]
+    rendered = [
+        f"节点 {node_name}（{'；'.join(segments)}）" if segments else f"节点 {node_name}"
+        for node_name, segments in node_texts
+    ]
     return f"决策表：{'；'.join(rendered)}"
 
 

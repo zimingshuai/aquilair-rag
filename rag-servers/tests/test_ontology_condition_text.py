@@ -146,7 +146,11 @@ def test_nested_group_with_binary_condition() -> None:
             {
                 "logic": "or",
                 "items": [
-                    {"left": {"type": "property", "propertyRefCode": "PROP_AMT"}, "operator": "not_empty", "right": None},
+                    {
+                        "left": {"type": "property", "propertyRefCode": "PROP_AMT"},
+                        "operator": "not_empty",
+                        "right": None,
+                    },
                 ],
             },
         ],

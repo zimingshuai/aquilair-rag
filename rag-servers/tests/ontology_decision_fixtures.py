@@ -131,12 +131,18 @@ def sample_decision() -> dict:
             "INPUT_AMT": make_condition_unit("gt", rightExpression="100"),
             "INPUT_LEVEL": make_condition_unit("any"),
         },
-        "results": {"OUTPUT_STATUS": make_result_unit(expression="已确认", expressionAst={"type": "constant", "value": "已确认"})},
+        "results": {
+            "OUTPUT_STATUS": make_result_unit(
+                expression="已确认", expressionAst={"type": "constant", "value": "已确认"}
+            )
+        },
     }
     # row_eq：第二行（金额 eq 50 经 rightExpressionAst → 状态 = 已取消）。
     row_eq = {
         "conditions": {
-            "INPUT_AMT": make_condition_unit("eq", rightExpressionAst={"type": "constant", "value": 50, "valueType": "integer"})
+            "INPUT_AMT": make_condition_unit(
+                "eq", rightExpressionAst={"type": "constant", "value": 50, "valueType": "integer"}
+            )
         },
         "results": {"OUTPUT_STATUS": make_result_unit(expression="已取消")},
     }
@@ -147,5 +153,9 @@ def sample_decision() -> dict:
     }
     return {
         "objectRefCode": "OBJ_ORDER",  # 决策对象实体引用
-        "nodes": [make_decision_node("NODE_1", "订单分类", [amount_input, ref_input], [status_output], [row_any, row_eq, row_values])],
+        "nodes": [
+            make_decision_node(
+                "NODE_1", "订单分类", [amount_input, ref_input], [status_output], [row_any, row_eq, row_values]
+            )
+        ],
     }

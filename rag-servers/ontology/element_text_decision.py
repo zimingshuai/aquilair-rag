@@ -311,8 +311,16 @@ if __name__ == "__main__":
                 }],
                 "outputs": [{"id": "OUTPUT_LEVEL", "name": "等级", "dataType": "string", "enumOptions": ["高", "低"]}],
                 "rows": [{
-                    "conditions": {"INPUT_AMT": {"operator": "gt", "rightExpression": "100", "rightEditorMode": "value"}},
-                    "results": {"OUTPUT_LEVEL": {"expression": "高", "expressionAst": {"value": "高"}, "editorMode": "value"}},
+                    "conditions": {
+                        "INPUT_AMT": {"operator": "gt", "rightExpression": "100", "rightEditorMode": "value"}
+                    },
+                    "results": {
+                        "OUTPUT_LEVEL": {
+                            "expression": "高",
+                            "expressionAst": {"value": "高"},
+                            "editorMode": "value",
+                        }
+                    },
                 }],
             }
         ],

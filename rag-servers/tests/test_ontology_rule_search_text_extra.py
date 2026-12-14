@@ -34,7 +34,19 @@ def test_rule_search_text_condition_line() -> None:
     """ruleConfig 带条件时输出「条件：」行（经索引解析引用）。"""
     rule = make_rule(
         "RULE_SC", "信号条件规则",
-        ruleConfig={"conditions": {"items": [{"left": {"objectRefCode": "OBJ_ORDER", "propertyRefCode": "PROP_AMT"}, "operator": "gt", "right": {"value": 0}, "expression": None, "expressionAst": None}]}},
+        ruleConfig={
+            "conditions": {
+                "items": [
+                    {
+                        "left": {"objectRefCode": "OBJ_ORDER", "propertyRefCode": "PROP_AMT"},
+                        "operator": "gt",
+                        "right": {"value": 0},
+                        "expression": None,
+                        "expressionAst": None,
+                    }
+                ]
+            }
+        },
     )
     text = _search(rule, _index())
     assert "条件：订单（OBJ_ORDER）.金额（PROP_AMT） gt 0" in text
@@ -89,7 +101,9 @@ def test_rule_search_text_decision_line_multi_node() -> None:
 # ===========二、三行无则不输出==========
 def test_rule_search_text_without_structure_signals() -> None:
     """ruleConfig 只有 then 时三行均不出现，既有行保持不变。"""
-    rule = make_rule("RULE_P", "纯动作规则", ruleType="trigger", ruleConfig={"then": {"actions": [{"actionRefCode": "ACT_A"}]}})
+    rule = make_rule(
+        "RULE_P", "纯动作规则", ruleType="trigger", ruleConfig={"then": {"actions": [{"actionRefCode": "ACT_A"}]}}
+    )
     text = _search(rule, None)
     assert "条件：" not in text
     assert "分支：" not in text
