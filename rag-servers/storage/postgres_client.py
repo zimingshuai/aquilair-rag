@@ -101,6 +101,20 @@ class PostgresClient:
         finally:
             pool.putconn(connection, close=bool(connection.closed))
 
+    @contextmanager
+    def connection(self, autocommit: bool = False) -> Iterator:
+        """借出账本连接的公开上下文管理器，供其他账本模块复用同一连接池。
+
+        Args:
+            autocommit: 是否为本次操作启用自动提交。
+        Yields:
+            可供调用方使用的 psycopg2 连接。
+        Raises:
+            psycopg2.Error: 借出连接或 SQL 操作失败时抛出。
+        """
+        # 委托私有实现，保持连接借出与归还逻辑单一来源
+        yield from self._connection(autocommit)
+
     def ensure_database(self) -> None:
         """确保配置的账本数据库存在。
 
@@ -112,7 +126,7 @@ class PostgresClient:
         ensure_database_exists(Config(), self.logger)
 
     def ensure_tables(self) -> None:
-        """幂等创建账本表和索引。
+        """幂等创建账本表和索引（含本体模型与本体元素两张本体账本表）。
 
         Returns:
             None。
@@ -123,6 +137,8 @@ class PostgresClient:
             with connection.cursor() as cursor:
                 cursor.execute(postgres_schema.CREATE_TABLES_SQL)
                 cursor.execute(postgres_schema.MIGRATE_DOCUMENT_ETAG_SQL)
+                # 本体模型与本体元素表随账本初始化一并建好
+                cursor.execute(postgres_schema.CREATE_ONTOLOGY_TABLES_SQL)
         self.logger.info("====PostgreSQL 账本表准备完成==")
 
     # ===========三、知识库账本==========
