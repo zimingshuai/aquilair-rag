@@ -13,7 +13,6 @@
 且链路不中断；编码与向量检索失败则原样抛出。
 """
 
-from base.config import Config
 from base.create_logger import logger
 from core.embedding_client import EmbeddingClient, embedding_client
 from core.filters import escape_expr
@@ -229,29 +228,17 @@ class OntologyRetriever:
     # ===========二 4、内部辅助==========
     @staticmethod
     def _build_store(config: OntologyConfig) -> OntologyStore:
-        """按本体配置与全局融合参数构造存储层（缺省构造路径）。
+        """按本体配置与全局融合参数构造存储层（委托统一构造入口）。
+
+        构造逻辑已上移到 ``OntologyStore.from_config``，与同步编排
+        （``ontology/indexer.py``）共用同一入口，保证融合参数口径一致。
 
         Args:
             config: 本体检索配置（集合名与索引参数）。
         Returns:
             注入全部参数的 ``OntologyStore`` 实例。
         """
-        # conf：全局配置；融合四参数（策略/权重/k）取自 [retrieval] 段。
-        conf = Config()
-        return OntologyStore(
-            collection_name=config.COLLECTION_NAME,
-            index_type=config.DENSE_INDEX_TYPE,
-            metric_type=config.METRIC_TYPE,
-            nlist=config.NLIST,
-            nprobe=config.NPROBE,
-            hnsw_m=config.HNSW_M,
-            hnsw_ef_construction=config.HNSW_EF_CONSTRUCTION,
-            hnsw_ef=config.HNSW_EF,
-            fusion_strategy=conf.FUSION_STRATEGY,
-            dense_weight=conf.DENSE_WEIGHT,
-            sparse_weight=conf.SPARSE_WEIGHT,
-            rrf_k=conf.RRF_K,
-        )
+        return OntologyStore.from_config(config)
 
     def _ensure_collection(self) -> None:
         """确保本体元数据集合已初始化（本进程只执行一次，失败透传）。

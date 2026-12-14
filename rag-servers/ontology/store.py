@@ -13,6 +13,7 @@
 
 from pymilvus import Collection, CollectionSchema, DataType, utility
 
+from base.config import Config
 from base.create_logger import logger
 from core.filters import escape_expr
 from core.hybrid_search import execute_hybrid_search
@@ -24,6 +25,7 @@ from core.vector_schema import (
     validate_dense_params,
 )
 from core.vector_store import vector_store
+from ontology.config import OntologyConfig
 from ontology.schema import (
     DEFINITION_FIELDS,
     ONTOLOGY_OUTPUT_FIELDS,
@@ -116,6 +118,39 @@ class OntologyStore:
         self.SPARSE_WEIGHT = sparse_weight
         self.RRF_K = rrf_k
         self.logger = logger
+
+    @classmethod
+    def from_config(cls, config: OntologyConfig) -> "OntologyStore":
+        """按本体配置与全局 ``[retrieval]`` 融合参数构造存储层（统一构造入口）。
+
+        集合名与索引参数取自 ``[ontology]`` 段，融合四参数（策略 / 权重 /
+        k）取自全局 ``Config()`` 的 ``[retrieval]`` 段；同步编排
+        （``ontology/indexer.py``）与检索编排（``ontology/retriever.py``）
+        共用本入口，保证两侧构造出的存储层参数口径一致。
+
+        Args:
+            config: 本体配置实例（集合名与索引参数来源）。
+        Returns:
+            注入全部参数的 ``OntologyStore`` 实例。
+        Raises:
+            ValueError: 索引类型、度量方式或家族专属参数非法时抛出。
+        """
+        # conf：全局配置实例（方法内实例化，融合参数取自 [retrieval] 段）。
+        conf = Config()
+        return cls(
+            collection_name=config.COLLECTION_NAME,
+            index_type=config.DENSE_INDEX_TYPE,
+            metric_type=config.METRIC_TYPE,
+            nlist=config.NLIST,
+            nprobe=config.NPROBE,
+            hnsw_m=config.HNSW_M,
+            hnsw_ef_construction=config.HNSW_EF_CONSTRUCTION,
+            hnsw_ef=config.HNSW_EF,
+            fusion_strategy=conf.FUSION_STRATEGY,
+            dense_weight=conf.DENSE_WEIGHT,
+            sparse_weight=conf.SPARSE_WEIGHT,
+            rrf_k=conf.RRF_K,
+        )
 
     def ensure_collection(self) -> Collection:
         """获取已加载的本体元数据集合；不存在则按定义创建并建索引。
