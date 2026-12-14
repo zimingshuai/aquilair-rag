@@ -35,8 +35,6 @@ docker compose，standalone 模式（单机单节点），服务端 **v3.0.7**�
 | `docker-compose.yml` | 编排文件（全文见下） |
 | `.env` | 内部对象存储的访问凭据（`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`，随机生成，权限 600；勿写入文档、勿提交） |
 | `volumes/` | 数据目录，含 `etcd` / `milvus` / `minio` 三个子目录 |
-| `volumes.bak-v2.4.17-20261214/` | 被替换的旧实例数据目录（只有空集合的元数据，约 520MB；确认不再需要后可删除） |
-| `docker-compose.yml.v2.4.17.bak` | 被替换的旧编排文件留档 |
 
 ### 组件与镜像
 
@@ -382,7 +380,6 @@ database = rag_meta
 | --- | --- |
 | `compose.yaml` | 编排文件（全文见下） |
 | `.env` | 引导管理员凭据（`ATTU_ADMIN_USER` / `ATTU_ADMIN_PASSWORD`，密码随机生成，权限 600；勿写入文档、勿提交） |
-| `compose.yaml.v2.4.12.bak` | 被替换的旧版编排文件留档 |
 | docker 命名卷 `attu_attu-data` | 挂载到容器内 `/data`，存放 Attu 的 SQLite 库 `attu.db`（连接、会话与偏好） |
 
 ### compose.yaml（`/data/midwaredockers/attu/compose.yaml`）
