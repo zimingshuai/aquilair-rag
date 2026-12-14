@@ -22,6 +22,7 @@ from base.config import Config
 from base.create_logger import logger
 from core.filters import FILTERABLE_FIELDS as _FILTERABLE_FIELDS
 from core.filters import build_expr as _build_filter_expr
+from core.hybrid_search import normalize_scores
 from core.llm_client import llm_client as llm_client_instance
 from core.prompts import RAGPrompts
 from core.searcher import searcher as searcher_instance
@@ -308,16 +309,15 @@ class RAGSystem:
         在候选数很少时（如 2 条）几乎必被 ``score_threshold`` 过滤掉。
         负分（L2 距离体系下可能出现）先截到 0。
 
+        逻辑下沉共享函数 ``core/hybrid_search.py``，本方法保留为薄委托，
+        维持既有内部引用（含测试直接调用）的签名不变。
+
         Args:
             values: 融合分列表（已按降序排列）。
         Returns:
             与输入等长、落在 0~1 的分数列表；全为非正数时返回全 0。
         """
-        clamped = [max(0.0, float(value)) for value in values]
-        highest = max(clamped, default=0.0)
-        if highest <= 0:
-            return [0.0] * len(clamped)
-        return [min(1.0, value / highest) for value in clamped]
+        return normalize_scores(values)
 
     # ===========五、过滤表达式构造==========
     def _build_expr(self, knowledge_id: str, metadata_condition: dict | None) -> str:

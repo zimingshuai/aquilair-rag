@@ -15,14 +15,13 @@ api 层与后续 RAGAS 评估可直接复用。
 import time
 
 import requests
-from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
 
 from base.config import Config
 from base.create_logger import logger
 from core.embedding_client import embedding_client
+from core.hybrid_search import execute_hybrid_search, make_fusion_ranker
 from core.vector_schema import (
     HYBRID_OUTPUT_FIELDS,
-    SPARSE_METRIC_TYPE,
     build_dense_search_param,
     compute_ivf_params,
 )
@@ -91,13 +90,14 @@ class Searcher:
 
     # ===========二 1、混合检索==========
     def _fusion_ranker(self):
-        """按配置 构造粗排融合器。
+        """按配置构造粗排融合器（委托共享函数 ``core/hybrid_search.py``）。
+
         Returns:
             ``RRFRanker(rrf_k)``（rrf 策略）或 WeightedRanker(稠密权重, 稀疏权重)``（weighted 策略，未知配置值亦回退此默认）。
         """
-        if self.fusion_strategy == "rrf":
-            return RRFRanker(k=self.rrf_k)
-        return WeightedRanker(self.dense_weight, self.sparse_weight)
+        return make_fusion_ranker(
+            self.fusion_strategy, self.dense_weight, self.sparse_weight, self.rrf_k
+        )
 
     def _query_nprobe(self, collection) -> int:
         """取当前生效的查询期 nprobe（60s 缓存）。
@@ -151,7 +151,7 @@ class Searcher:
         expr: str | None = None,
         recall_ratio: int = 3,
     ) -> list[dict]:
-        """执行 稠密与稀疏向量 混合检索
+        """执行 稠密与稀疏向量 混合检索（力学委托 ``core/hybrid_search.py``）。
 
         Args:
             dense_vec: 查询的 1024 维稠密向量。
@@ -166,7 +166,7 @@ class Searcher:
         """
         collection = self.vector_store.get_collection()
         limit = max(top_k * recall_ratio, top_k)
-      
+
         # 查询期参数按存量索引真实类型构造：IVF 族动态 nprobe，HNSW 用 ef，
         # FLAT 为空；度量方式同样取存量索引真实值。
         index_type, metric_type = self._query_index()
@@ -179,44 +179,22 @@ class Searcher:
             hnsw_ef=self.hnsw_ef if index_type == "HNSW" else None,
         )
 
-        dense_request = AnnSearchRequest(
-            data=[dense_vec],
-            anns_field="dense_vector",
-            param={"metric_type": metric_type, **dense_param},
-            limit=limit,
-            expr=expr,
+        # 请求构造、hybrid_search 调用与命中解析委托共享函数：
+        # 本体元数据集合等第二个 Milvus 集合复用同一套检索力学。
+        return execute_hybrid_search(
+            collection,
+            dense_vec,
+            sparse_dict,
+            limit,
+            expr,
+            HYBRID_OUTPUT_FIELDS,
+            metric_type,
+            dense_param,
+            self.fusion_strategy,
+            self.dense_weight,
+            self.sparse_weight,
+            self.rrf_k,
         )
-        sparse_request = AnnSearchRequest(
-            data=[sparse_dict],
-            anns_field="sparse_vector",
-            param={"metric_type": SPARSE_METRIC_TYPE},
-            limit=limit,
-            expr=expr,
-        )
-
-        ranker = self._fusion_ranker()
-        search_kwargs = {
-            "reqs": [dense_request, sparse_request],
-            "limit": limit,
-            "output_fields": HYBRID_OUTPUT_FIELDS,
-        }
-        try:
-            # 新版 pymilvus 将融合器参数更名为 rerank
-            search_results = collection.hybrid_search(rerank=ranker, **search_kwargs)
-        except TypeError:
-            # 兼容仍使用 ranker 参数名的旧版 pymilvus
-            search_results = collection.hybrid_search(ranker=ranker, **search_kwargs)
-        hits = []
-        # merged_result：hybrid_search 只返回一组融合后的检索结果。
-        merged_result = (
-            search_results[0] if isinstance(search_results, list) else search_results
-        )
-        for hit in merged_result:
-            entity = (
-                hit.entity.to_dict() if hasattr(hit.entity, "to_dict") else hit.entity
-            )
-            hits.append({"id": hit.id, "score": hit.score, "entity": entity})
-        return hits
 
     def search(self, query_text: str, expr: str, limit: int) -> list[dict]:
         """对任意[查询文本做 BGE-M3 编码后执行混合检索]。
