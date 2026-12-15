@@ -112,6 +112,6 @@ class RagasEmbeddings(Embeddings):
         Args:
             text: 待编码文本。
         Returns:
-            1024 维稠密向量。
+            归一化稠密向量。
         """
         return self.client.encode_dense([text])[0]
