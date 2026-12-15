@@ -328,6 +328,7 @@ def write_config(tmp_path, project_id: str = MOCK_PROJECT_ID) -> OntologyConfig:
     text = "[logger]\nlog_file = logs/app.log\n[ontology]\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
     text += f"project_id = {project_id}\n"
+    text += "indexed_element_types = rule,action,function\n"
     text += f"collection_name = {ELEMENT_COLLECTION}\n"
     text += f"ledger_collection_name = {LEDGER_COLLECTION}\n"
     path = tmp_path / "config.ini"

@@ -3,17 +3,20 @@
 主要 Input：``OntologyConfig`` 配置（``PROJECT_IDS`` 支持多个本体项目）
 与可注入的协作组件——平台客户端（``MetadataClient``）、Milvus 存储层
 （``OntologyStore``）、Milvus 账本（``OntologyLedger``）、双向量编码
-客户端与单元化函数（``ModelIndex -> list[dict]``）。
+客户端、单元化函数（``ModelIndex -> list[dict]``）与入库元素类型集合
+（缺省取配置 ``INDEXED_ELEMENT_TYPES``）。
 主要 Output：单轮同步的汇总字典——各项目独立统计（修订号、元素数、
 分类型计数、警告与同步时间）与失败项目清单；单项目部署失败时账本行
 标记 failed 并原样抛出异常，多项目部署下单项目失败只记账并继续其余项目。
 
 链路（每项目独立执行）：拉取 → 快照哈希变更检测（内容未变跳过，画布
-坐标 ``position`` 不参与哈希）→ 模型校验 → 单元化 → 契约校验 → 集合
-就绪 → 分批编码 → 写 Milvus（按项目先删旧再插新）→ 写账本（整行替换
-模型行）。任何环节失败都先按当前项目 ``mark_failed`` 再原样抛出，不降
-级、不吞异常、不在失败后继续写本项目；``mark_failed`` 自身失败只记
-日志，绝不覆盖原始异常。
+坐标 ``position`` 不参与哈希）→ 模型校验（对完整工作区模型做，引用
+完整性需要看全量）→ 单元化 → 按入库类型过滤（只保留
+``indexed_element_types`` 内的单元）→ 契约校验（仅对过滤后单元）→
+集合就绪 → 分批编码 → 写 Milvus（按项目先删旧再插新，旧的全类型行
+被删掉、只写入选中类型）→ 写账本（整行替换模型行）。任何环节失败都
+先按当前项目 ``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败
+后继续写本项目；``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。
 """
 
 import hashlib
@@ -31,7 +34,7 @@ from ontology.element_contract import validate_elements
 from ontology.elements import build_elements
 from ontology.ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from ontology.metadata_client import MetadataClient
-from ontology.model import ModelIndex
+from ontology.model import ELEMENT_TYPES, ModelIndex
 from ontology.store import OntologyStore
 from ontology.validate import validate_model
 
@@ -115,9 +118,10 @@ class OntologyIndexer:
 
     Input:
         ``OntologyConfig`` 配置（``PROJECT_IDS`` 为待同步项目列表），及
-        可注入的 project_ids（覆盖配置）、client（平台客户端）、store
-        （Milvus 存储层）、ledger（Milvus 账本）、embedder（双向量
-        编码客户端）与 builder（单元化函数）。
+        可注入的 project_ids（覆盖配置）、indexed_element_types（覆盖
+        入库元素类型）、client（平台客户端）、store（Milvus 存储层）、
+        ledger（Milvus 账本）、embedder（双向量编码客户端）与 builder
+        （单元化函数）。
     Return:
         ``sync(force)`` 返回多项目汇总字典（``projects``/``results``/
         ``failures`` 等，见方法说明）；单项目部署下失败时账本标记 failed
@@ -133,6 +137,7 @@ class OntologyIndexer:
         ledger: OntologyLedger | None = None,
         embedder: EmbeddingClient | None = None,
         builder: Callable[[ModelIndex], list[dict]] | None = None,
+        indexed_element_types: tuple[str, ...] | None = None,
     ) -> None:
         """装配配置与协作组件（缺省取既有单例与统一构造入口）。
 
@@ -147,6 +152,8 @@ class OntologyIndexer:
             embedder: 双向量编码客户端；缺省取项目包级单例。
             builder: 单元化函数（``ModelIndex -> list[dict]``）；缺省取
                 ``ontology.elements.build_elements``。
+            indexed_element_types: 覆盖用的入库元素类型集合；None 时取
+                ``config.INDEXED_ELEMENT_TYPES``（注入用于测试与定向同步）。
         Returns:
             None。
         """
@@ -157,6 +164,13 @@ class OntologyIndexer:
         # 入口）与平台地址，账本写入与失败标记全程使用当前项目 ID。
         self.project_id = self.project_ids[0]
         self.platform_url = config.PLATFORM_BASE_URL
+        # indexed_element_types：入库并参与检索的元素类型（构造时固化；
+        # 单元化产物中该集合之外的七类元素不入向量库）。
+        self.indexed_element_types = (
+            tuple(indexed_element_types)
+            if indexed_element_types is not None
+            else tuple(config.INDEXED_ELEMENT_TYPES)
+        )
         # 协作组件：平台拉取、Milvus 存储、Milvus 账本与双向量编码。
         self.client = client or MetadataClient(config)
         self.store = store or OntologyStore.from_config(config)
@@ -275,9 +289,10 @@ class OntologyIndexer:
             raise
         if not result.ok:
             raise self._validation_failure(project_id, result)
-        #   6. 单元化 + 契约校验：单元化缺陷不能写坏库。
+        #   6. 单元化 → 按入库类型过滤 → 契约校验：单元化缺陷不能写坏库；
+        #      七类全集之外的异常类型在过滤即拒绝（不静默吞掉）。
         try:
-            elements = self.builder(model)
+            elements = self._filter_indexed(self.builder(model), project_id)
             validate_elements(elements, project_id)
         except Exception as exc:
             self._mark_failed(project_id, f"本体元素单元化失败：{exc}")
@@ -333,6 +348,42 @@ class OntologyIndexer:
         }
 
     # ===========三 2、内部辅助==========
+    def _filter_indexed(self, elements: list[dict], project_id: str) -> list[dict]:
+        """按入库元素类型过滤单元化产物（只保留 ``indexed_element_types`` 内的单元）。
+
+        七类全集之外的异常类型属单元化缺陷，直接抛 ``ValueError`` 拒绝
+        入库（不静默吞掉）；七类之内但未配置入库的类型（如实体、属性、
+        关系）按业务范围静默排除并记日志。
+
+        Args:
+            elements: ``builder`` 产出的元素列表（可为空）。
+            project_id: 本体项目 ID（日志与失败标记归属项目）。
+        Returns:
+            过滤后的元素列表（保序；只含 ``indexed_element_types`` 内的类型）。
+        Raises:
+            ValueError: 某元素 ``element_type`` 不在七类全集 ``ELEMENT_TYPES``
+                内时抛出（消息点名类型与项目）。
+        """
+        kept: list[dict] = []  # 过滤后保留的元素（保序）
+        for element in elements:
+            element_type = element.get("element_type")
+            if element_type not in ELEMENT_TYPES:
+                raise ValueError(
+                    f"元素 element_type={element_type!r} 不在七类元素全集内，"
+                    f"项目 {project_id}，拒绝入库"
+                )
+            if element_type in self.indexed_element_types:
+                kept.append(element)
+        excluded = len(elements) - len(kept)
+        if excluded:
+            self.logger.info(
+                "====本体同步按类型过滤==: 项目 %s，排除未入库类型元素 %s 个（入库类型 %s）",
+                project_id,
+                excluded,
+                self.indexed_element_types,
+            )
+        return kept
+
     def _fetch_ledger_model(self, project_id: str) -> dict | None:
         """查询账本中的模型行；查询失败先标记失败再原样抛出。
 

@@ -23,6 +23,8 @@ from ontology_fixtures import make_entity, make_model, make_relation, sample_mod
 # MOCK_BASE_URL / MOCK_PROJECT_ID：测试用假值（非真实服务与真实项目）。
 MOCK_BASE_URL = "https://ontology-mock.example.com/metadata"
 MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
+# DEFAULT_INDEXED_TYPES：临时配置默认写入的入库元素类型（当前部署取值）。
+DEFAULT_INDEXED_TYPES = "rule,action,function"
 # EXPECTED_INGEST_SEQUENCE：正常同步（非跳过）的完整调用序列期望。
 EXPECTED_INGEST_SEQUENCE = [
     "fetch",
@@ -224,7 +226,8 @@ class FakeStack:
 
 
 # ===========三、装配与断言辅助==========
-def _write_ini(tmp_path, encode_batch_size=2, project_ids=None) -> str:
+def _write_ini(tmp_path, encode_batch_size=2, project_ids=None,
+               indexed_types=DEFAULT_INDEXED_TYPES) -> str:
     """写出临时 INI 配置（假值必填项；encode_batch_size 控制分批）。
 
     Args:
@@ -232,6 +235,7 @@ def _write_ini(tmp_path, encode_batch_size=2, project_ids=None) -> str:
         encode_batch_size: ``encode_batch_size`` 行取值。
         project_ids: ``project_ids`` 行取值（逗号分隔）；None 时写旧键
             ``project_id`` 单值（单项目兼容场景）。
+        indexed_types: ``indexed_element_types`` 行取值（入库元素类型）。
     Returns:
         临时配置文件的绝对路径字符串。
     """
@@ -241,13 +245,14 @@ def _write_ini(tmp_path, encode_batch_size=2, project_ids=None) -> str:
         text += f"project_ids = {project_ids}\n"
     else:
         text += f"project_id = {MOCK_PROJECT_ID}\n"
+    text += f"indexed_element_types = {indexed_types}\n"
     text += f"encode_batch_size = {encode_batch_size}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
 
 
-def _make(tmp_path, stack=None, project_ids=None):
+def _make(tmp_path, stack=None, project_ids=None, indexed_element_types=None):
     """构造替身栈注入的编排器（stack 缺省为正向默认替身栈）。
 
     Args:
@@ -255,6 +260,7 @@ def _make(tmp_path, stack=None, project_ids=None):
         stack: 一体化替身栈；None 时取默认实例。
         project_ids: 待同步项目列表（逗号分隔文本写入 INI）；None 时
             单项目（旧键 project_id）。
+        indexed_element_types: 覆盖编排器的入库元素类型；None 时取配置值。
     Returns:
         (替身栈, 编排器) 二元组。
     """
@@ -267,6 +273,7 @@ def _make(tmp_path, stack=None, project_ids=None):
         ledger=stack,
         embedder=stack,
         builder=stack,
+        indexed_element_types=indexed_element_types,
     )
     return stack, indexer
 

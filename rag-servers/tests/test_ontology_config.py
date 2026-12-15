@@ -21,13 +21,21 @@ MOCK_BASE_URL = "https://ontology-mock.example.com/metadata"
 # MOCK_PROJECT_ID / MOCK_PROJECT_ID_2：测试用本体项目 ID（全零/全一 UUID 假值）。
 MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
 MOCK_PROJECT_ID_2 = "11111111-1111-1111-1111-111111111111"
+# DEFAULT_INDEXED_TYPES：临时配置默认写入的入库元素类型（当前部署的取值）。
+DEFAULT_INDEXED_TYPES = "rule,action,function"
 # TOKEN_ENV_NAME：本体平台接口令牌的环境变量名（被测模块约定的注入口）。
 TOKEN_ENV_NAME = "RAG_METADATA_API_TOKEN"
 
 
 # ===========一 A、测试辅助==========
-def _write_ini(tmp_path, ontology_lines=None, base_url=MOCK_BASE_URL, project_id=MOCK_PROJECT_ID) -> str:
-    """写出临时 INI 配置文件；两个必填项默认写假值，传 None 去掉对应行。
+def _write_ini(
+    tmp_path,
+    ontology_lines=None,
+    base_url=MOCK_BASE_URL,
+    project_id=MOCK_PROJECT_ID,
+    indexed_types=DEFAULT_INDEXED_TYPES,
+) -> str:
+    """写出临时 INI 配置文件；必填项默认写假值，传 None 去掉对应行。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -36,6 +44,8 @@ def _write_ini(tmp_path, ontology_lines=None, base_url=MOCK_BASE_URL, project_id
         base_url: ``platform_base_url`` 行的取值；None 表示不写该行。
         project_id: ``project_id``（旧键，单项目）行的取值；None 表示不写
             该行。需要多项目配置时经 ``ontology_lines`` 传 ``project_ids`` 行。
+        indexed_types: ``indexed_element_types`` 行的取值；None 表示不写
+            该行（构造缺省报错场景）。
     Returns:
         临时配置文件的绝对路径字符串。
     """
@@ -46,6 +56,8 @@ def _write_ini(tmp_path, ontology_lines=None, base_url=MOCK_BASE_URL, project_id
             text += f"platform_base_url = {base_url}\n"
         if project_id is not None:
             text += f"project_id = {project_id}\n"
+        if indexed_types is not None:
+            text += f"indexed_element_types = {indexed_types}\n"
         if ontology_lines:
             text += f"{ontology_lines}\n"
     path = tmp_path / "config.ini"
@@ -54,8 +66,8 @@ def _write_ini(tmp_path, ontology_lines=None, base_url=MOCK_BASE_URL, project_id
 
 
 # ===========二、必填项校验==========
-def test_missing_section_reports_both_required_fields(tmp_path) -> None:
-    """验证配置文件无 [ontology] 段时一次性报出两个必填项未配置。
+def test_missing_section_reports_all_required_fields(tmp_path) -> None:
+    """验证配置文件无 [ontology] 段时一次性报出全部必填项未配置。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -67,6 +79,7 @@ def test_missing_section_reports_both_required_fields(tmp_path) -> None:
     message = str(excinfo.value)
     assert "platform_base_url 未配置" in message
     assert "project_ids 未配置" in message
+    assert "indexed_element_types 未配置" in message
 
 
 def test_missing_project_id_reports_not_configured(tmp_path) -> None:
@@ -111,6 +124,8 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     config = OntologyConfig(_write_ini(tmp_path, ""))
     assert config.PLATFORM_BASE_URL == MOCK_BASE_URL
     assert config.PROJECT_ID == MOCK_PROJECT_ID
+    # 入库元素类型：默认写当前部署取值（rule/action/function）。
+    assert config.INDEXED_ELEMENT_TYPES == ("rule", "action", "function")
     # 集合名默认值：规格规定的调参默认（rag_ontology / rag_ontology_ledger）。
     assert config.COLLECTION_NAME == "rag_ontology"
     assert config.LEDGER_COLLECTION_NAME == "rag_ontology_ledger"
@@ -319,3 +334,80 @@ def test_project_id_property_empty_when_ids_missing(tmp_path, monkeypatch) -> No
     monkeypatch.delenv(TOKEN_ENV_NAME, raising=False)
     assert parse_project_ids("") == ()
     assert parse_project_ids(" , ") == ()
+
+
+# ===========六、入库元素类型解析==========
+def test_indexed_types_parsing_normalization(tmp_path) -> None:
+    """验证 indexed_element_types 解析：去空白、小写归一、去空段、去重保序。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；归一化结果与首项不符即失败。
+    """
+    config = OntologyConfig(_write_ini(tmp_path, "", indexed_types="Rule , ACTION ,,rule ,  , function"))
+    assert config.INDEXED_ELEMENT_TYPES == ("rule", "action", "function")
+
+
+def test_indexed_types_missing_reports_not_configured(tmp_path) -> None:
+    """验证未配置 indexed_element_types（键缺失或纯空白）时报「未配置」。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；缺失被静默放行或误报其他项即失败。
+    """
+    #   1. 键缺失：不写该行。
+    with pytest.raises(ValueError) as excinfo:
+        OntologyConfig(_write_ini(tmp_path, "", indexed_types=None))
+    assert "indexed_element_types 未配置" in str(excinfo.value)
+    #   2. 值为纯空白与逗号：解析后为空同样视为未配置。
+    with pytest.raises(ValueError) as excinfo:
+        OntologyConfig(_write_ini(tmp_path, "", indexed_types=" , ,, "))
+    assert "indexed_element_types 未配置" in str(excinfo.value)
+
+
+def test_indexed_types_unknown_value_reports_enum(tmp_path) -> None:
+    """验证含七类全集之外取值时报错并点名非法值、列出可选类型。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；非法值被接受或可选值缺失即失败。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        OntologyConfig(_write_ini(tmp_path, "", indexed_types="rule,widget"))
+    message = str(excinfo.value)
+    assert "widget" in message
+    # 七类全集逐项出现在可选值提示中。
+    for element_type in ("entity", "property", "relation", "action", "algorithm", "function"):
+        assert element_type in message
+
+
+def test_indexed_types_accepts_all_element_types(tmp_path) -> None:
+    """验证七类全集内任意组合都可通过校验（algorithm 等当前未入库但合法）。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；合法组合被拒绝即失败。
+    """
+    lines = "entity,property,relation,rule,action,algorithm,function"
+    config = OntologyConfig(_write_ini(tmp_path, "", indexed_types=lines))
+    assert config.INDEXED_ELEMENT_TYPES == (
+        "entity", "property", "relation", "rule", "action", "algorithm", "function",
+    )
+
+
+def test_parse_indexed_element_types_raw() -> None:
+    """验证解析函数本身对空串与纯分隔符输入返回空元组。
+
+    Args:
+        无。
+    Returns:
+        None；空输入被误解析为有效类型即失败。
+    """
+    from ontology.config import parse_indexed_element_types
+
+    assert parse_indexed_element_types("") == ()
+    assert parse_indexed_element_types(" , ") == ()

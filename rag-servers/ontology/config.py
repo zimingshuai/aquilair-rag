@@ -1,8 +1,9 @@
 """读取并校验本体元数据检索配置（config.ini ``[ontology]`` 段）。
 
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
-主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、Milvus
-集合名与检索调参项的 ``OntologyConfig`` 实例。
+主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、入库元素
+类型集合（``INDEXED_ELEMENT_TYPES``）、Milvus 集合名与检索调参项的
+``OntologyConfig`` 实例。
 
 与 ``base/config.py`` 同构（初始化即校验，fail-fast）：非法值直接抛
 ``ValueError``，不做静默回退。``base/config.py`` 纯代码行余量已尽，
@@ -20,6 +21,9 @@ import os
 # DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
 # 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
 from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
+# ELEMENT_TYPES：七类元素类型全集（平台协议常量），indexed_element_types
+# 的合法取值以其为界——只引用不另写一份（ontology/model.py 是定义处）。
+from ontology.model import ELEMENT_TYPES
 
 
 # ===========一、模块常量==========
@@ -47,6 +51,27 @@ def parse_project_ids(raw: str) -> tuple[str, ...]:
     return tuple(project_ids)
 
 
+# ===========一 B、入库元素类型解析==========
+def parse_indexed_element_types(raw: str) -> tuple[str, ...]:
+    """把配置原文解析为入库元素类型元组（逗号分隔、去空白、小写、去空、去重保序）。
+
+    Args:
+        raw: ``indexed_element_types`` 配置行原文（如 ``"Rule, action ,,rule"``）；
+            空串表示未配置。
+    Returns:
+        归一化后的元素类型元组；无有效项时为空元组（合法性由配置校验判定）。
+    """
+    # seen：已出现过的元素类型（保序去重集合）。
+    seen: set[str] = set()
+    element_types: list[str] = []
+    for part in raw.split(","):
+        element_type = part.strip().lower()
+        if element_type and element_type not in seen:
+            seen.add(element_type)
+            element_types.append(element_type)
+    return tuple(element_types)
+
+
 # ===========二、配置解析==========
 class OntologyConfig:
     """集中管理本体元数据检索配置。
@@ -57,13 +82,16 @@ class OntologyConfig:
         初始化后通过大写实例属性提供平台地址（``PLATFORM_BASE_URL``）、
         项目标识列表（``PROJECT_IDS``，支持多个本体项目）、主项目标识
         （``PROJECT_ID``，即 ``PROJECT_IDS[0]``，兼容单项目语义的只读
-        惯用入口）、令牌（``API_TOKEN``）、Milvus 集合名
-        （``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密度量
-        （``METRIC_TYPE``）、检索调参项（``RETRIEVAL_K`` / ``RECALL_RATIO`` /
-        ``ENCODE_BATCH_SIZE``）与请求超时（``TIMEOUT_SECONDS``）。
+        惯用入口）、令牌（``API_TOKEN``）、入库元素类型集合
+        （``INDEXED_ELEMENT_TYPES``，只入这些类型并参与检索）、Milvus
+        集合名（``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密
+        度量（``METRIC_TYPE``）、检索调参项（``RETRIEVAL_K`` /
+        ``RECALL_RATIO`` / ``ENCODE_BATCH_SIZE``）与请求超时
+        （``TIMEOUT_SECONDS``）。
 
-    平台地址与项目 ID 列表是必填业务值（只允许配置在 config.ini，代码
-    不内置默认），缺失即抛 ``ValueError``；其余调参项带默认值。
+    平台地址、项目 ID 列表与入库元素类型是必填业务值（只允许配置在
+    config.ini，代码不内置默认），缺失即抛 ``ValueError``；其余调参项
+    带默认值。
     """
 
     def __init__(self, config_file: str = DEFAULT_CONFIG_PATH) -> None:
@@ -105,6 +133,11 @@ class OntologyConfig:
         # API_TOKEN：平台接口令牌（环境变量优先，来自 .env 或 shell；
         # 为空不报错，由 metadata_client 在使用时 fail-fast）。
         self.API_TOKEN = os.getenv(METADATA_API_TOKEN_ENV, "")
+        # INDEXED_ELEMENT_TYPES：入库并参与检索的元素类型（逗号分隔、
+        # 去空白、小写、去空、去重保序）；必填项，缺失或空在校验抛错。
+        self.INDEXED_ELEMENT_TYPES = parse_indexed_element_types(
+            self.cf.get("ontology", "indexed_element_types", fallback="")
+        )
 
         #   2. Milvus 本体集合配置
         # COLLECTION_NAME：本体元数据在 Milvus 中的集合名。
@@ -158,6 +191,17 @@ class OntologyConfig:
         # PROJECT_IDS：解析后为空即未配置（去空与去重已在解析完成）。
         if not self.PROJECT_IDS:
             violations.append("[ontology] project_ids 未配置")
+        # INDEXED_ELEMENT_TYPES：解析后为空即未配置（必填，代码不内置默认）。
+        if not self.INDEXED_ELEMENT_TYPES:
+            violations.append("[ontology] indexed_element_types 未配置")
+        else:
+            # 每项须在七类元素全集内：越界值点名报错并列出全部可选类型。
+            unknown = [t for t in self.INDEXED_ELEMENT_TYPES if t not in ELEMENT_TYPES]
+            if unknown:
+                violations.append(
+                    f"[ontology] indexed_element_types 含非法取值 {unknown}，"
+                    f"可选：{list(ELEMENT_TYPES)}"
+                )
         #   2. 必填集合名：collection_name 不可为空。
         if not self.COLLECTION_NAME:
             violations.append("[ontology] collection_name 不可为空")
@@ -191,6 +235,7 @@ if __name__ == "__main__":
     print("平台根地址:", config.PLATFORM_BASE_URL)
     print("项目 ID 列表:", ", ".join(config.PROJECT_IDS))
     print("主项目 ID:", config.PROJECT_ID)
+    print("入库元素类型:", ", ".join(config.INDEXED_ELEMENT_TYPES))
     print("Milvus 集合:", config.COLLECTION_NAME)
     print("Milvus 账本集合:", config.LEDGER_COLLECTION_NAME)
     print("稠密度量:", config.METRIC_TYPE)

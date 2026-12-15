@@ -1,10 +1,11 @@
-"""验证本体同步编排的正常路径：调用序列、分批编码、变更跳过与快照哈希（不连真实服务）。
+"""验证本体同步编排的正常路径：调用序列、分批编码、按类型过滤、变更跳过与快照哈希（不连真实服务）。
 
 主要 Input：一体化替身栈注入的 OntologyIndexer（见 ontology_indexer_fakes）
 与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID），模型数据来自
 ``ontology_fixtures.sample_model``。
-主要 Output：正常同步调用序列与参数、分批编码拼接、变更检测跳过分支、
-快照哈希剔除 position 的断言结果。
+主要 Output：正常同步调用序列与参数、分批编码拼接、只入库
+rule/action/function 的类型过滤、变更检测跳过分支、快照哈希剔除
+position 的断言结果。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -13,6 +14,9 @@
 import copy
 from datetime import datetime
 
+import pytest
+
+from ontology.elements import build_elements
 from ontology.indexer import compute_snapshot_hash
 from ontology.ledger import ONTOLOGY_STATUS_INGESTED
 from ontology.model import ModelIndex
@@ -23,6 +27,7 @@ from ontology_indexer_fakes import (
     MOCK_BASE_URL,
     MOCK_PROJECT_ID,
     FakeStack,
+    _assert_marked_failed,
     _element,
     _make,
     _warned_model,
@@ -131,7 +136,84 @@ def test_sync_returns_validation_warnings(tmp_path) -> None:
     assert len(stack.replaced) == 1
 
 
-# ===========二、变更跳过==========
+# ===========二、按入库类型过滤==========
+def test_sync_keeps_only_indexed_types(tmp_path) -> None:
+    """验证七类元素模型只入库 rule/action/function：写入行、账本计数与编码一致。
+
+    单元化产物含实体、属性、关系、算法（未入库类型），同步链路应排除
+    它们：Milvus 行、编码批次与统计字典都只反映选中类型。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；未入库类型混进写入行或统计口径不符即失败。
+    """
+    data = sample_model()  # 七类元素齐备的正向样例
+    # all_elements：真实单元化产物（2 实体 + 6 属性 + 1 关系 + 2 规则 +
+    # 2 动作 + 1 函数 + 1 算法 = 15 个单元）。
+    all_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID))
+    assert len(all_elements) == 15  # 前置：夹具确实覆盖七类
+    stack, indexer = _make(tmp_path, FakeStack(data=data, elements=all_elements))
+    result = indexer.sync()
+    #   1. Milvus 行：只含入库类型（id 形如 <项目>:<类型>:<引用码>）。
+    inserted_types = {row["element_type"] for row in stack.inserted_rows}
+    assert inserted_types == {"rule", "action", "function"}
+    assert len(stack.inserted_rows) == 5
+    #   2. 编码批次：只送选中元素的检索文本（5 条、批大小 2 → 2+2+1）。
+    encoded = [text for batch in stack.batches for text in batch]
+    expected = [e["search_text"] for e in all_elements if e["element_type"] in ("rule", "action", "function")]
+    assert encoded == expected
+    #   3. 账本行：element_count 只计入库元素。
+    assert stack.replaced[0]["element_count"] == 5
+    #   4. 统计字典：分类型计数与实际入库集合一致。
+    per_project = result["projects"][MOCK_PROJECT_ID]
+    assert per_project["element_count"] == 5
+    assert per_project["counts_by_type"] == {"rule": 2, "action": 2, "function": 1}
+
+
+def test_sync_injected_indexed_types_override_config(tmp_path) -> None:
+    """验证注入的 indexed_element_types 覆盖配置值（定向同步用）。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；覆盖未生效或统计不符即失败。
+    """
+    data = sample_model()
+    all_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID))
+    stack, indexer = _make(
+        tmp_path,
+        FakeStack(data=data, elements=all_elements),
+        indexed_element_types=("rule",),
+    )
+    result = indexer.sync()
+    assert {row["element_type"] for row in stack.inserted_rows} == {"rule"}
+    assert stack.replaced[0]["element_count"] == 2
+    assert result["projects"][MOCK_PROJECT_ID]["counts_by_type"] == {"rule": 2}
+
+
+def test_sync_unknown_element_type_rejected(tmp_path) -> None:
+    """验证七类全集之外的异常类型在过滤即拒绝：mark_failed 后原样抛出。
+
+    单元化产物出现未知类型属单元化缺陷，不允许静默吞掉。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；异常类型被吞、误标或下游继续写库即失败。
+    """
+    stack = FakeStack(elements=[_element("a", element_type="widget")])
+    _, indexer = _make(tmp_path, stack)
+    with pytest.raises(ValueError, match="widget"):
+        indexer.sync()
+    # 失败先标记再抛出；下游（编码/写库/记账）停摆。
+    _assert_marked_failed(stack)
+    assert stack.batches == []
+    assert stack.inserted_rows is None
+    assert stack.replaced == []
+
+
+# ===========三、变更跳过==========
 def test_sync_skips_when_unchanged_and_ingested(tmp_path) -> None:
     """验证哈希一致且账本已入库时跳过：不单元化、不编码、不写库。
 
@@ -218,7 +300,7 @@ def test_sync_skip_requires_ingested_status_and_known_row(tmp_path) -> None:
     assert stack.get_model_args == (MOCK_PROJECT_ID,)
 
 
-# ===========三、快照哈希==========
+# ===========四、快照哈希==========
 def test_snapshot_hash_rules() -> None:
     """验证 position 剔除（顶层与嵌套）、内容差异与入参不可变。
 
@@ -242,7 +324,7 @@ def test_snapshot_hash_rules() -> None:
     assert plain == before
 
 
-# ===========四、多项目同步==========
+# ===========五、多项目同步==========
 # PROJECT_B：多项目用例的第二个本体项目 ID（全一 UUID 假值）。
 PROJECT_B = "11111111-1111-1111-1111-111111111111"
 # MULTI_PROJECT_IDS：多项目 INI 配置行（逗号分隔，主项目在前）。
