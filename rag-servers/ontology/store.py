@@ -3,10 +3,11 @@
 主要 Input：本体元素行（双向量 + 结构化载荷）、度量/融合检索参数与标量过滤表达式。
 主要 Output：写入/删除结果与混合检索命中列表。
 
-职责边界：本模块只负责「存与取」——复用 ``core/vector_store`` 的
-MilvusClient，集合初始化（含字段与索引一致性的 fail-fast 校验）、元素
-写入、按项目删除、混合检索委托（``core.hybrid_search``）与计数；元素
-生成、同步编排、检索编排不在本模块。全部配置（集合名、度量与融合参数）
+职责边界：本模块只负责「存与取」——持有本体知识库独立的 Milvus
+database 连接（``[ontology] database_name``，与文档库 database 隔离），
+集合初始化（含字段与索引一致性的 fail-fast 校验）、元素写入、按项目
+删除、混合检索委托（``core.hybrid_search``）与计数；元素生成、同步编排、
+检索编排不在本模块。全部配置（database 名、集合名、度量与融合参数）
 由调用方注入，构造函数不设业务默认值；索引固定为：稠密 ``AUTOINDEX``
 （度量由调用方注入）、稀疏 ``SPARSE_INVERTED_INDEX`` + IP 与
 ``model_id``/``element_type`` 标量 INVERTED。集合结构或索引与定义/配置
@@ -22,7 +23,6 @@ from base.create_logger import logger
 from core.filters import escape_expr
 from core.hybrid_search import execute_hybrid_search
 from core.vector_schema import DENSE_DIM, SPARSE_METRIC_TYPE
-from core.vector_store import vector_store
 from ontology.config import OntologyConfig
 from ontology.schema import (
     DEFINITION_FIELDS,
@@ -54,16 +54,19 @@ class OntologyStore:
     """管理本体元数据集合的存储、索引一致性校验与混合检索。
 
     Input:
-        集合名与度量/融合检索参数（全部必填、无默认值，值由调用方从
-        config.ini 取出注入），及可选的 ``MilvusClient``（测试替身注入用）。
+        database 名、集合名与度量/融合检索参数（全部必填、无默认值，值
+        由调用方从 config.ini 取出注入），及可选的 ``MilvusClient``（测试
+        替身注入用）。
     Return:
         提供集合初始化（字段/索引一致性 fail-fast 校验）、元素写入、
-        按项目删除、双向量混合检索委托与实体计数能力。
+        按项目删除、双向量混合检索委托与实体计数能力；客户端连接本体
+        知识库独立的 Milvus database（与文档库 database 隔离）。
     """
 
     def __init__(
         self,
         collection_name: str,
+        database_name: str,
         metric_type: str,
         fusion_strategy: str,
         dense_weight: float,
@@ -71,17 +74,20 @@ class OntologyStore:
         rrf_k: int,
         client: MilvusClient | None = None,
     ) -> None:
-        """校验并保存度量与检索配置（fail-fast，不触碰 Milvus）。
+        """校验并保存 database、度量与检索配置（fail-fast，不触碰 Milvus）。
 
         Args:
             collection_name: 本体元数据集合名。
+            database_name: 本体知识库独立的 Milvus database 名（``[ontology]
+                database_name``；文档库 database 由 ``core.vector_store`` 持有，
+                两者互不复用）。
             metric_type: 稠密向量度量方式（IP / COSINE / L2）。
             fusion_strategy: 融合策略名（rrf / weighted）。
             dense_weight: 稠密向量召回分数的融合权重。
             sparse_weight: 稀疏向量召回分数的融合权重。
             rrf_k: RRF 倒数排名融合的平滑常数 k。
             client: 可选注入的 ``MilvusClient``（测试替身用）；缺省首次
-                使用时经 ``core.vector_store`` 的共享客户端获取。
+                使用时按注入的 database 名惰性创建真实客户端。
         Returns:
             None。
         Raises:
@@ -95,13 +101,14 @@ class OntologyStore:
             )
         #   2. 保存配置为同名大写属性（全部来自调用方注入，无业务默认值）。
         self.COLLECTION_NAME = collection_name
+        self.DATABASE_NAME = database_name
         self.METRIC_TYPE = metric_type
         self.FUSION_STRATEGY = fusion_strategy
         self.DENSE_WEIGHT = dense_weight
         self.SPARSE_WEIGHT = sparse_weight
         self.RRF_K = rrf_k
         # _client：注入的 MilvusClient（测试替身或显式客户端）；None 表示
-        # 未注入，首次使用时惰性取共享客户端。
+        # 未注入，首次使用时按 DATABASE_NAME 惰性创建。
         self._client = client
         self.logger = logger
 
@@ -109,13 +116,13 @@ class OntologyStore:
     def from_config(cls, config: OntologyConfig) -> "OntologyStore":
         """按本体配置与全局 ``[retrieval]`` 融合参数构造存储层（统一构造入口）。
 
-        集合名与度量取自 ``[ontology]`` 段，融合四参数（策略 / 权重 /
-        k）取自全局 ``Config()`` 的 ``[retrieval]`` 段；同步编排
+        database 名、集合名与度量取自 ``[ontology]`` 段，融合四参数（策略 /
+        权重 / k）取自全局 ``Config()`` 的 ``[retrieval]`` 段；同步编排
         （``ontology/indexer.py``）与检索编排（``ontology/retriever.py``）
         共用本入口，保证两侧构造出的存储层参数口径一致。
 
         Args:
-            config: 本体配置实例（集合名与度量来源）。
+            config: 本体配置实例（database 名、集合名与度量来源）。
         Returns:
             注入全部参数的 ``OntologyStore`` 实例。
         Raises:
@@ -125,6 +132,7 @@ class OntologyStore:
         conf = Config()
         return cls(
             collection_name=config.COLLECTION_NAME,
+            database_name=config.DATABASE_NAME,
             metric_type=config.METRIC_TYPE,
             fusion_strategy=conf.FUSION_STRATEGY,
             dense_weight=conf.DENSE_WEIGHT,
@@ -133,14 +141,23 @@ class OntologyStore:
         )
 
     def _get_client(self) -> MilvusClient:
-        """获取 Milvus 客户端（注入优先，缺省取共享客户端）。
+        """获取本体 database 的 Milvus 客户端（注入优先，缺省惰性创建）。
+
+        客户端连接 ``[ontology] database_name`` 指定的本体知识库独立
+        database，地址端口取全局 ``[milvus]`` 段；不复用文档库
+        ``core.vector_store`` 的客户端（那是文档库 database 的连接）。
 
         Returns:
-            构造时注入的 ``MilvusClient``（测试替身）或
-            ``core.vector_store`` 的共享客户端（未连接时自动建立连接）。
+            构造时注入的 ``MilvusClient``（测试替身）或按本体 database 名
+            惰性创建的真实 ``MilvusClient``。
         """
         if self._client is None:
-            self._client = vector_store.get_client()
+            # conf：全局连接配置（仅取 Milvus 地址与端口；database 用本体段值）。
+            conf = Config()
+            self._client = MilvusClient(
+                uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
+                db_name=self.DATABASE_NAME,
+            )
         return self._client
 
     def ensure_collection(self) -> None:

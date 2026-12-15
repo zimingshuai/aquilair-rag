@@ -9,8 +9,9 @@
 ``core/vector_schema.py``；索引固定为：稠密 ``AUTOINDEX``（度量由
 config.ini ``[retrieval] metric_type`` 指定）+ 稀疏
 ``SPARSE_INVERTED_INDEX`` + IP + ``knowledge_id``/``doc_id`` 标量 INVERTED。
-本体元数据集合（``ontology/store.py``）经 ``get_client()`` 复用同一
-MilvusClient。
+本客户端连接文档知识库独立的 Milvus database（``[milvus] database_name``）；
+本体元数据集合（``ontology/store.py``）连接本体知识库的独立 database，
+不复用本客户端。
 """
 
 from pymilvus import MilvusClient

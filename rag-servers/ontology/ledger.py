@@ -165,11 +165,11 @@ class OntologyLedger:
             Exception: 真实客户端创建或连接失败时透传客户端异常。
         """
         if self._client is None:
-            # conf：全局连接配置（Milvus 地址 / 端口 / 数据库名取自 [milvus] 段）。
+            # conf：全局连接配置（仅取 Milvus 地址与端口；database 用本体段值）。
             conf = Config()
             self._client = MilvusClient(
                 uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
-                db_name=conf.MILVUS_DATABASE_NAME,
+                db_name=self.config.DATABASE_NAME,
                 timeout=self.config.TIMEOUT_SECONDS,
             )
         return self._client
