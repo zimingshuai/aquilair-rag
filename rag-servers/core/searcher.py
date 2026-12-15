@@ -30,7 +30,7 @@ from core.vector_store import vector_store
 
 # ===========一、模块常量==========
 # RECORD_META_FIELDS：父块候选随行透传的溯源字段。``title`` 供 records
-# 顶层标题使用（``content_hash`` 用于比对命中子块与 PG 账本 chunk_map 的同一性。
+# 顶层标题使用（``content_hash`` 可用于比对命中子块与 Milvus 集合记录的同一性。
 RECORD_META_FIELDS = (
     "knowledge_id",
     "doc_id",
