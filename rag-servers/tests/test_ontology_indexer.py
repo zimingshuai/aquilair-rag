@@ -17,7 +17,7 @@ from ontology.indexer import compute_snapshot_hash
 from ontology.ledger import ONTOLOGY_STATUS_INGESTED
 from ontology.model import ModelIndex
 from ontology.validate import validate_model
-from ontology_fixtures import sample_model
+from ontology_fixtures import make_entity, make_model, make_relation, sample_model
 from ontology_indexer_fakes import (
     EXPECTED_INGEST_SEQUENCE,
     MOCK_BASE_URL,
@@ -78,9 +78,15 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
         "element_count": 3,
         "content_hash": compute_snapshot_hash(data),
     }
-    #   6. 统计字典：封闭键集比较，synced_at 单独验证 ISO 可解析。
-    synced_at = result.pop("synced_at")
-    assert result == {
+    #   6. 汇总结构：封闭键集比较；项目统计在 projects/results 中，synced_at 单独验证。
+    assert result["model_id"] == MOCK_PROJECT_ID
+    assert result["skipped"] is False
+    assert result["failures"] == {}
+    assert list(result["projects"]) == [MOCK_PROJECT_ID]
+    assert result["results"] == [result["projects"][MOCK_PROJECT_ID]]
+    per_project = result["results"][0]
+    synced_at = per_project.pop("synced_at")
+    assert per_project == {
         "model_id": MOCK_PROJECT_ID,
         "revision": 1,
         "skipped": False,
@@ -120,7 +126,7 @@ def test_sync_returns_validation_warnings(tmp_path) -> None:
     result = indexer.sync()
     expected = validate_model(ModelIndex(data, MOCK_PROJECT_ID)).warnings
     assert expected  # 前置：夹具确实带警告
-    assert result["warnings"] == expected
+    assert result["projects"][MOCK_PROJECT_ID]["warnings"] == expected
     assert result["skipped"] is False
     assert len(stack.replaced) == 1
 
@@ -146,7 +152,9 @@ def test_sync_skips_when_unchanged_and_ingested(tmp_path) -> None:
     _, indexer = _make(tmp_path, stack)
     result = indexer.sync()
     assert call_log == ["fetch", "get_model"]  # 封闭序列：下游全部未触碰
-    assert result == {
+    assert result["skipped"] is True  # 全部项目跳过时汇总 skipped 为 True
+    assert result["failures"] == {}
+    assert result["projects"][MOCK_PROJECT_ID] == {
         "model_id": MOCK_PROJECT_ID,
         "revision": 7,
         "skipped": True,
@@ -178,7 +186,7 @@ def test_sync_force_bypasses_unchanged_skip(tmp_path) -> None:
     stack, indexer = _make(tmp_path, FakeStack(model_row=unchanged_row))
     result = indexer.sync(force=True)
     assert result["skipped"] is False
-    assert result["revision"] == 1  # 强制重建取本次模型修订号
+    assert result["projects"][MOCK_PROJECT_ID]["revision"] == 1  # 强制重建取本次模型修订号
     assert stack.received_model is not None
     assert len(stack.batches) == 1
     assert len(stack.replaced) == 1
@@ -232,3 +240,159 @@ def test_snapshot_hash_rules() -> None:
     before = copy.deepcopy(plain)
     compute_snapshot_hash(plain)
     assert plain == before
+
+
+# ===========四、多项目同步==========
+# PROJECT_B：多项目用例的第二个本体项目 ID（全一 UUID 假值）。
+PROJECT_B = "11111111-1111-1111-1111-111111111111"
+# MULTI_PROJECT_IDS：多项目 INI 配置行（逗号分隔，主项目在前）。
+MULTI_PROJECT_IDS = f"{MOCK_PROJECT_ID},{PROJECT_B}"
+
+
+def _expected_one_cycle() -> list:
+    """单项目完整入库链路的调用序列（单批编码；多项目 = 每项目各一轮）。"""
+    return [
+        "fetch",
+        "get_model",
+        "builder",
+        "ensure_collection",
+        "encode",
+        "delete_by_model",
+        "insert",
+        "replace_model",
+    ]
+
+
+def test_sync_multi_project_full_cycle(tmp_path) -> None:
+    """验证两个项目各自走完整链路：拉取按项目、元素与账本行归属正确。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；任一项目的写入键、账本行或汇总结构不符即失败。
+    """
+    data = sample_model()
+    elements_a = [_element("act_a", model_id=MOCK_PROJECT_ID)]
+    elements_b = [_element("act_b", model_id=PROJECT_B), _element("fn_b", element_type="function", model_id=PROJECT_B)]
+    stack = FakeStack(
+        data=data,
+        elements_by_project={MOCK_PROJECT_ID: elements_a, PROJECT_B: elements_b},
+    )
+    _, indexer = _make(tmp_path, stack, project_ids=MULTI_PROJECT_IDS)
+    result = indexer.sync()
+    #   1. 调用序列：两个项目各执行一轮完整链路（按配置顺序）。
+    assert stack.call_log == _expected_one_cycle() * 2
+    #   2. 拉取与删旧：按项目 ID 依次执行，不得使用全局首项。
+    assert stack.fetched_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.get_model_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.deleted_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    #   3. 写入行：每项目元素行的 model_id/id 归属该项目（按序两批）。
+    assert [batch[0]["model_id"] for batch in stack.inserted_batches] == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.inserted_batches[0][0]["id"] == f"{MOCK_PROJECT_ID}:action:act_a"
+    assert [row["id"] for row in stack.inserted_batches[1]] == [
+        f"{PROJECT_B}:action:act_b",
+        f"{PROJECT_B}:function:fn_b",
+    ]
+    #   4. 账本行：每项目一行，id/platform_url/元素数正确。
+    assert [row["id"] for row in stack.replaced] == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.replaced[0]["element_count"] == 1
+    assert stack.replaced[1]["element_count"] == 2
+    assert all(row["platform_url"] == MOCK_BASE_URL for row in stack.replaced)
+    #   5. 汇总结构：results 按配置顺序，failures 为空，skipped 为 False。
+    assert result["model_id"] == MOCK_PROJECT_ID
+    assert result["skipped"] is False
+    assert result["failures"] == {}
+    assert [item["model_id"] for item in result["results"]] == [MOCK_PROJECT_ID, PROJECT_B]
+    assert set(result["projects"]) == {MOCK_PROJECT_ID, PROJECT_B}
+    assert result["projects"][PROJECT_B]["counts_by_type"] == {"action": 1, "function": 1}
+
+
+def test_sync_multi_project_one_failure_does_not_block_others(tmp_path) -> None:
+    """验证多项目下单项目失败：记账并继续其余项目，汇总含失败原因。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；失败项目未记账、成功项目被阻断或异常外抛即失败。
+    """
+    elements_a = [_element("act_a", model_id=MOCK_PROJECT_ID)]
+    elements_b = [_element("act_b", model_id=PROJECT_B)]
+    stack = FakeStack(
+        elements_by_project={MOCK_PROJECT_ID: elements_a, PROJECT_B: elements_b},
+        encode_error=RuntimeError("编码服务不可用"),  # 所有项目编码都失败
+    )
+    _, indexer = _make(tmp_path, stack, project_ids=MULTI_PROJECT_IDS)
+    result = indexer.sync()  # 多项目失败不抛出：记录进汇总
+    #   1. 汇总：无成功项目，failures 记录两项目的失败原因（含类型名）。
+    assert result["results"] == []
+    assert result["projects"] == {}
+    assert result["skipped"] is False
+    assert set(result["failures"]) == {MOCK_PROJECT_ID, PROJECT_B}
+    for message in result["failures"].values():
+        assert "RuntimeError" in message and "编码服务不可用" in message
+    #   2. 失败记账：每项目各自 mark_failed（键为各自项目 ID）。
+    assert [args[0] for args in stack.failed_args] == [MOCK_PROJECT_ID, PROJECT_B]
+    #   3. 失败后下游停摆：两个项目都没有写入 Milvus 与账本。
+    assert stack.inserted_batches == []
+    assert stack.replaced == []
+
+
+def test_sync_multi_project_partial_failure_isolates(tmp_path) -> None:
+    """验证两项目中首个项目校验失败、第二个项目照常完成入库。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；失败传染到后续项目或成功项目缺账本行即失败。
+    """
+    broken = make_model(
+        entities=[make_entity("OBJ_X", "实体X")],
+        relations=[make_relation("REL_A", "关系A", "OBJ_X", "OBJ_MISSING")],
+        revision=2,
+    )
+    good = sample_model()
+    elements_b = [_element("act_b", model_id=PROJECT_B)]
+    stack = FakeStack(
+        data={MOCK_PROJECT_ID: broken, PROJECT_B: good},
+        data_by_project={MOCK_PROJECT_ID: broken, PROJECT_B: good},
+        elements_by_project={PROJECT_B: elements_b},
+    )
+    _, indexer = _make(tmp_path, stack, project_ids=MULTI_PROJECT_IDS)
+    result = indexer.sync()
+    #   1. 首项目失败进 failures（校验失败消息），第二项目成功入库。
+    assert set(result["failures"]) == {MOCK_PROJECT_ID}
+    assert "模型校验失败" in result["failures"][MOCK_PROJECT_ID]
+    assert [item["model_id"] for item in result["results"]] == [PROJECT_B]
+    assert [row["id"] for row in stack.replaced] == [PROJECT_B]
+    #   2. 失败项目的账本行被标记（校验失败消息写入失败标记）。
+    assert [args[0] for args in stack.failed_args] == [MOCK_PROJECT_ID]
+    assert "模型校验失败" in stack.failed_args[0][2]
+
+
+def test_sync_multi_project_skip_per_project(tmp_path) -> None:
+    """验证多项目下部分项目内容未变跳过、其余项目正常重建。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；跳过项目误重建或汇总 skipped 语义不符即失败。
+    """
+    unchanged_row = {
+        "id": MOCK_PROJECT_ID,
+        "status": ONTOLOGY_STATUS_INGESTED,
+        "content_hash": compute_snapshot_hash(sample_model()),
+        "revision": 7,
+    }
+    elements_b = [_element("act_b", model_id=PROJECT_B)]
+    stack = FakeStack(
+        model_rows_by_project={MOCK_PROJECT_ID: unchanged_row, PROJECT_B: None},
+        elements_by_project={PROJECT_B: elements_b},
+    )
+    _, indexer = _make(tmp_path, stack, project_ids=MULTI_PROJECT_IDS)
+    result = indexer.sync()
+    #   1. 首项目跳过（不单元化/不编码/不写库），第二项目完整重建。
+    assert result["projects"][MOCK_PROJECT_ID]["skipped"] is True
+    assert result["projects"][PROJECT_B]["skipped"] is False
+    assert result["skipped"] is False  # 全部跳过才为 True
+    assert [row["id"] for row in stack.replaced] == [PROJECT_B]
+    assert stack.get_model_ids == [MOCK_PROJECT_ID, PROJECT_B]

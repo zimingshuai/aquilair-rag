@@ -61,6 +61,9 @@ class FakeStack:
         encode_error=None,
         wrong_count_batch=None,
         after_call=None,
+        elements_by_project=None,
+        model_rows_by_project=None,
+        data_by_project=None,
     ) -> None:
         """保存各角色预设数据与故障注入项。
 
@@ -79,6 +82,12 @@ class FakeStack:
             encode_error: encode 预设异常。
             wrong_count_batch: 指定编码批次（0 起）返回数量减一。
             after_call: fetch 记录日志后、返回前的回调（并发重入用例）。
+            elements_by_project: 项目 ID -> 元素列表映射（builder 按项目
+                返回；命中不到时回退 ``elements``；多项目同步用例）。
+            model_rows_by_project: 项目 ID -> 账本行映射（get_model 按
+                项目返回；命中不到时回退 ``model_row``；多项目用例）。
+            data_by_project: 项目 ID -> 模型数据映射（fetch 按项目返回；
+                命中不到时回退 ``data``；多项目拉取用例）。
         Returns:
             None。
         """
@@ -86,6 +95,11 @@ class FakeStack:
         self.data = data if data is not None else sample_model()
         self.elements = elements if elements is not None else [_element("sync-default")]
         self.model_row = model_row  # 账本模型行（None = 无记录）
+        # elements_by_project / model_rows_by_project / data_by_project：
+        # 按项目维度的预设（多项目同步用例；None/未命中时回退全局预设）。
+        self.elements_by_project = elements_by_project
+        self.model_rows_by_project = model_rows_by_project
+        self.data_by_project = data_by_project
         # call_log：共享调用日志（None 时自建，供序列断言）。
         self.call_log = call_log if call_log is not None else []
         # 各角色故障注入：非 None 时对应方法调用即抛出。
@@ -104,20 +118,27 @@ class FakeStack:
         self.batch_counter = 0  # encode 已执行批次序号
         # 断言状态：单元化入参、账本查询参数、写入与失败标记记录。
         self.received_model = None  # builder 最近收到的 ModelIndex
+        self.received_models = []  # builder 收到的全部 ModelIndex（多项目按序）
         self.get_model_args = None  # (model_id,) 最近一次账本查询参数
+        self.get_model_ids = []  # get_model 收到的项目 ID（按序，多项目断言）
+        self.fetched_project_ids = []  # fetch 收到的 project_id（按序）
         self.deleted_ids = []  # delete_by_model 收到的项目 ID
         self.inserted_rows = None  # 最近一次 insert 的行列表
+        self.inserted_batches = []  # 每轮 insert 的行列表副本（按序累积）
         self.replaced = []  # 账本替换模型行调用记录（每项为 model_row 副本）
         self.failed_args = []  # (model_id, platform_url, error_msg) 失败标记记录
         self.batches = []  # 每批送编码的文本列表
 
-    def fetch_workspace_model(self):
-        """client 角色：记日志后执行重入回调，按预设返回或抛错。"""
+    def fetch_workspace_model(self, project_id=None):
+        """client 角色：记日志与项目参数后执行重入回调，按预设返回或抛错。"""
         self.call_log.append("fetch")
+        self.fetched_project_ids.append(project_id)
         if self.after_call is not None:
             self.after_call()
         if self.client_error is not None:
             raise self.client_error
+        if self.data_by_project is not None and project_id in self.data_by_project:
+            return self.data_by_project[project_id]
         return self.data
 
     def ensure_collection(self):
@@ -138,16 +159,21 @@ class FakeStack:
         """store 角色：记录写入行（副本）后按预设抛错或返回条数。"""
         self.call_log.append("insert")
         self.inserted_rows = [dict(row) for row in rows]
+        # inserted_batches：每轮写入行的副本按序累积（多项目断言各项目行）。
+        self.inserted_batches.append([dict(row) for row in rows])
         if self.insert_error is not None:
             raise self.insert_error
         return len(rows)
 
     def get_model(self, model_id):
-        """ledger 角色：记录查询参数，查询故障时抛错。"""
+        """ledger 角色：记录查询参数（按项目映射优先），查询故障时抛错。"""
         self.call_log.append("get_model")
         self.get_model_args = (model_id,)
+        self.get_model_ids.append(model_id)
         if self.get_error is not None:
             raise self.get_error
+        if self.model_rows_by_project is not None and model_id in self.model_rows_by_project:
+            return self.model_rows_by_project[model_id]
         return self.model_row
 
     def replace_model(self, model):
@@ -182,42 +208,58 @@ class FakeStack:
         return dense, sparse
 
     def __call__(self, model):
-        """builder 角色：记录收到的模型索引并返回预设元素列表（副本）。"""
+        """builder 角色：记录收到的模型索引并返回预设元素列表（副本）。
+
+        元素预设优先取 ``elements_by_project`` 按当前项目命中项，未命中
+        回退全局 ``elements``。
+        """
         self.call_log.append("builder")
         self.received_model = model
-        return [dict(element) for element in self.elements]
+        self.received_models.append(model)
+        if self.elements_by_project is not None and model.model_id in self.elements_by_project:
+            elements = self.elements_by_project[model.model_id]
+        else:
+            elements = self.elements
+        return [dict(element) for element in elements]
 
 
 # ===========三、装配与断言辅助==========
-def _write_ini(tmp_path, encode_batch_size=2) -> str:
+def _write_ini(tmp_path, encode_batch_size=2, project_ids=None) -> str:
     """写出临时 INI 配置（假值必填项；encode_batch_size 控制分批）。
 
     Args:
         tmp_path: pytest 临时目录。
         encode_batch_size: ``encode_batch_size`` 行取值。
+        project_ids: ``project_ids`` 行取值（逗号分隔）；None 时写旧键
+            ``project_id`` 单值（单项目兼容场景）。
     Returns:
         临时配置文件的绝对路径字符串。
     """
     text = "[logger]\nlog_file = logs/app.log\n[ontology]\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
-    text += f"project_id = {MOCK_PROJECT_ID}\n"
+    if project_ids is not None:
+        text += f"project_ids = {project_ids}\n"
+    else:
+        text += f"project_id = {MOCK_PROJECT_ID}\n"
     text += f"encode_batch_size = {encode_batch_size}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
 
 
-def _make(tmp_path, stack=None):
+def _make(tmp_path, stack=None, project_ids=None):
     """构造替身栈注入的编排器（stack 缺省为正向默认替身栈）。
 
     Args:
         tmp_path: pytest 临时目录（写配置用）。
         stack: 一体化替身栈；None 时取默认实例。
+        project_ids: 待同步项目列表（逗号分隔文本写入 INI）；None 时
+            单项目（旧键 project_id）。
     Returns:
         (替身栈, 编排器) 二元组。
     """
     stack = stack or FakeStack()
-    config = OntologyConfig(_write_ini(tmp_path))
+    config = OntologyConfig(_write_ini(tmp_path, project_ids=project_ids))
     indexer = OntologyIndexer(
         config,
         client=stack,

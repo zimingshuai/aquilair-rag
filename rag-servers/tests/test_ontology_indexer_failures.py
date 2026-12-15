@@ -292,5 +292,6 @@ def test_sync_zero_elements_skips_encode_but_replaces(tmp_path) -> None:
     assert stack.inserted_rows == []
     assert stack.deleted_ids == [MOCK_PROJECT_ID]
     assert stack.replaced[0]["element_count"] == 0
-    assert result["element_count"] == 0
-    assert result["counts_by_type"] == {}
+    per_project = result["projects"][MOCK_PROJECT_ID]
+    assert per_project["element_count"] == 0
+    assert per_project["counts_by_type"] == {}

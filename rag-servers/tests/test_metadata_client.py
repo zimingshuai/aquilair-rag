@@ -308,3 +308,25 @@ def test_non_dict_data_maps_to_request_error(tmp_path, monkeypatch) -> None:
     )
     with pytest.raises(MetadataRequestError):
         MetadataClient(config).fetch_workspace_model()
+
+
+# ===========五、多项目拉取==========
+def test_fetch_with_explicit_project_id_overrides_url(tmp_path, monkeypatch) -> None:
+    """验证显式传 project_id 时接口路径使用该项目（多项目逐项目拉取）。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；URL 仍用配置首项或路径错误即失败。
+    """
+    config = _make_config(tmp_path, monkeypatch)
+    captured = _stub_get(monkeypatch, response=_FakeResponse(200, SUCCESS_PAYLOAD))
+    other_project = "22222222-2222-2222-2222-222222222222"
+    result = MetadataClient(config).fetch_workspace_model(project_id=other_project)
+    expected_url = (
+        f"{TEST_BASE_URL}/v1/api/ontology/metadata/projects/{other_project}"
+        "/agent/workspace-model"
+    )
+    assert captured["url"] == expected_url
+    assert result == SUCCESS_PAYLOAD["data"]

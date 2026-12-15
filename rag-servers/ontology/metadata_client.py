@@ -67,9 +67,12 @@ class MetadataClient:
         # logger：复用服务统一日志记录器（不单独建器）。
         self.logger = logger
 
-    def fetch_workspace_model(self) -> dict:
-        """拉取本体项目的工作区模型。
+    def fetch_workspace_model(self, project_id: str | None = None) -> dict:
+        """拉取本体项目的工作区模型（多项目部署下每项目独立拉取）。
 
+        Args:
+            project_id: 待拉取的本体项目 ID；None 时取配置里的主项目
+                ``PROJECT_ID``（兼容既有单项目调用）。
         Returns:
             响应信封中的 ``data`` 对象：至少含 ``entities`` / ``relations``
             数组，可能含 ``rules`` / ``actions`` / ``algorithms`` /
@@ -80,6 +83,8 @@ class MetadataClient:
                 响应非合法 JSON、信封结构不符或 ``data`` 不是对象。
             MetadataApiError: HTTP 成功但业务 code 非 0（且非 3xxxx）。
         """
+        #   0. 解析目标项目：未指定时回退配置主项目（首项）。
+        target_project = project_id or self.config.PROJECT_ID
         #   1. 令牌检查：为空直接失败，不发起请求（fail-fast，不静默降级）。
         token = self.config.API_TOKEN
         if not token:
@@ -90,7 +95,7 @@ class MetadataClient:
         #      Authorization 头只在内存构造，绝不进日志。
         url = (
             f"{self.config.PLATFORM_BASE_URL}"
-            f"{WORKSPACE_MODEL_PATH.format(project_id=self.config.PROJECT_ID)}"
+            f"{WORKSPACE_MODEL_PATH.format(project_id=target_project)}"
         )
         try:
             response = requests.get(
@@ -134,13 +139,14 @@ class MetadataClient:
                 "本体平台响应缺少业务信封（须为含 code 字段的对象）"
             )
         #   5. 校验业务码并返回 data。
-        return self._unwrap_business_code(payload)
+        return self._unwrap_business_code(payload, target_project)
 
-    def _unwrap_business_code(self, payload: dict) -> dict:
+    def _unwrap_business_code(self, payload: dict, project_id: str) -> dict:
         """校验业务码并返回信封中的 ``data`` 对象。
 
         Args:
             payload: 平台响应信封（含 code / message / data / except 字段）。
+            project_id: 本次拉取的本体项目 ID（成功日志标注来源项目）。
         Returns:
             信封中的 ``data`` 对象。
         Raises:
@@ -172,7 +178,7 @@ class MetadataClient:
         self.logger.info(
             "====拉取本体模型成功==: 项目 %s，实体 %s 个，关系 %s 个，规则 %s 个，"
             "动作 %s 个，算法 %s 个，函数 %s 个，修订号 %s",
-            self.config.PROJECT_ID,
+            project_id,
             len(data.get("entities") or []),
             len(data.get("relations") or []),
             len(data.get("rules") or []),
