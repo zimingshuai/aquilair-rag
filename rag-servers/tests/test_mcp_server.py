@@ -248,9 +248,9 @@ def test_health_reports_static_config() -> None:
     result = mcp_server.health()
     assert result["status"] == "ok"
     assert result["knowledge_id"] == mcp_server.DEFAULT_KNOWLEDGE_ID
-    # 工具清单与模块常量逐项一致：文档库 4 个 + 本体元数据 3 个。
+    # 工具清单与模块常量逐项一致：文档库 4 个 + 本体元数据 1 个。
     assert result["tools"] == list(mcp_server.TOOL_NAMES)
-    assert len(result["tools"]) == 7
+    assert len(result["tools"]) == 5
 
 
 def test_jsonable_handles_nested_datetimes() -> None:

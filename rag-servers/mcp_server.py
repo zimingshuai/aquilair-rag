@@ -3,13 +3,16 @@
 主要 Input：MCP 客户端的工具调用（Dify 1.6+「工具 → MCP」、Cursor、
 Claude Desktop 等）。
 主要 Output：JSON 序列化的工具结果——检索记录四元组、文档状态、文档
-清单、本体元素检索/列举/详情与进程健康信息。
+清单、本体元素语义检索与进程健康信息。
 
 门面同时暴露两类能力：供应链国标文档库（search_knowledge 等工具，
 共用 ``rag_system`` 检索底座）与本体管理平台工作区模型的元数据检索
-（search_ontology 等三工具，委托 ``ontology.retriever`` 编排层，默认
-检索 ``[ontology] project_ids`` 全部项目，可用 ``project_id`` 参数限定
-单一项目）。
+（search_ontology，委托 ``ontology.retriever`` 编排层，默认检索
+``[ontology] project_ids`` 全部项目，可用 ``project_id`` 参数限定
+单一项目）。本体只入库规则、动作、函数三类
+（``[ontology] indexed_element_types``），语义检索是唯一检索方式，
+records 已含可读全文与完整定义；元素精确列举与单元素详情归管理端点
+（运维用，不暴露给 LLM）。
 
 依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``rag_system``
 检索底座共用同一文档账本（``document_ledger``），同一知识库双门面暴露；
@@ -37,7 +40,6 @@ from core.rag_system import rag_system
 from core.vector_store import vector_store
 from ontology.config import OntologyConfig
 from ontology.retriever import OntologyRetriever
-from ontology.schema import ELEMENT_TYPES
 from storage.document_ledger import document_ledger
 
 
@@ -52,11 +54,6 @@ ontology_config = OntologyConfig()
 # 多库化后再扩展）；MAX_TOP_K：单次返回条数防御上限。
 DEFAULT_KNOWLEDGE_ID = config.DEFAULT_KNOWLEDGE_ID
 MAX_TOP_K = 20
-# MAX_ONTOLOGY_LIST_LIMIT：单次列举本体元素的防御上限（防止一次性
-# 拉全量拖挂 LLM 上下文）；DEFAULT_ONTOLOGY_LIST_LIMIT：列举工具的
-# 默认返回条数。
-MAX_ONTOLOGY_LIST_LIMIT = 200
-DEFAULT_ONTOLOGY_LIST_LIMIT = 50
 # LIST_DOC_FIELDS：list_documents 输出字段白名单——对 LLM 有用的最小集，
 # etag/content_hash/object_key 等内部字段不进工具结果。
 LIST_DOC_FIELDS = (
@@ -71,8 +68,6 @@ TOOL_NAMES = (
     "get_document_status",
     "health",
     "search_ontology",
-    "list_ontology_elements",
-    "get_ontology_element",
 )
 
 # mcp：MCP 服务实例；instructions 是面向客户端 LLM 的全局说明，
@@ -85,12 +80,10 @@ mcp = MCPServer(
         "追溯规范类问题。search_knowledge 返回带 0~1 相关度与来源"
         "溯源的原文片段；list_documents/get_document_status 用于"
         "了解库内文档与入库状态。"
-        "另收录本体管理平台工作区模型：实体与属性、关系、规则、动作、"
-        "算法、函数七类元素，适用于「有哪些动作/函数、它们做什么、"
-        "入参与调用关系是什么、某实体的属性结构」类问题。"
-        "search_ontology 语义检索模型定义（带相关度与可读全文）；"
-        "list_ontology_elements 按类型精确列举库内元素；"
-        "get_ontology_element 按引用码取单个元素的完整定义。"
+        "另收录本体管理平台工作区模型中的规则、动作、函数三类定义，"
+        "适用于「有哪些动作/函数、它们做什么、入参与调用关系是什么」"
+        "类问题。search_ontology 语义检索三类元素（带相关度、可读全文"
+        "与完整定义）。"
     ),
 )
 
@@ -174,17 +167,21 @@ def _get_ontology_retriever():
 
 
 def _element_type_error(element_type: str | None) -> str | None:
-    """校验单个本体元素类型参数，非法时返回错误消息文本。
+    """校验单个本体元素类型参数，未入库时返回错误消息文本。
 
     Args:
         element_type: 工具入参的元素类型；None 表示不做类型过滤。
     Returns:
-        非法时的错误消息（列出合法取值）；合法或未传返回 None。
+        未入库（含拼错）时的错误消息（列出已入库可选类型）；合法或
+        未传返回 None。
     """
     if element_type is None:
         return None
-    if element_type not in ELEMENT_TYPES:
-        return f"element_type={element_type!r} 非法，可选：{ELEMENT_TYPES}"
+    if element_type not in ontology_config.INDEXED_ELEMENT_TYPES:
+        return (
+            f"element_type={element_type!r} 未入库，可选："
+            f"{list(ontology_config.INDEXED_ELEMENT_TYPES)}"
+        )
     return None
 
 
@@ -286,7 +283,8 @@ def _search_ontology_impl(
     Args:
         query: 检索查询文本（去空白后送检索器）。
         top_k: 返回条数（钳制 1~MAX_TOP_K）。
-        element_type: 可选元素类型过滤（单值，转单元素列表透传）。
+        element_type: 可选元素类型过滤（单值，须为已入库类型，转单元素
+            列表透传）。
         score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
         include_disabled: 是否包含已停用元素。
         project_id: 可选项目过滤（须在配置项目内）；None 检索全部项目。
@@ -317,74 +315,6 @@ def _search_ontology_impl(
         "count": len(records),
         "elements": records,
     }
-
-
-def _list_ontology_elements_impl(
-    element_type: str | None = None,
-    keyword: str | None = None,
-    include_disabled: bool = False,
-    limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
-    project_id: str | None = None,
-) -> dict:
-    """本体元素列举实现：校验与钳制参数 → 委托账本精确列举。
-
-    Args:
-        element_type: 可选元素类型过滤（单值）。
-        keyword: 可选关键字，按名称或引用码包含匹配（不区分大小写）。
-        include_disabled: 是否包含已停用元素。
-        limit: 返回条数上限（钳制 1~MAX_ONTOLOGY_LIST_LIMIT）。
-        project_id: 可选项目过滤（须在配置项目内）；None 列举全部项目。
-    Returns:
-        ``{model_id, count, elements}``；model_id 为指定的项目或主项目
-        （未指定时），每条元素带 model_id 标注来源项目；count 为 0 时
-        追加 hint 提示本体元数据可能尚未同步。
-    """
-    # error：元素类型与项目过滤两项校验（非法时返回首个错误消息）。
-    error = _element_type_error(element_type) or _project_id_error(project_id)
-    if error:
-        return {"error": error}
-    limit = min(max(int(limit), 1), MAX_ONTOLOGY_LIST_LIMIT)
-    elements = _get_ontology_retriever().list_elements(
-        element_type=element_type,
-        include_disabled=include_disabled,
-        keyword=keyword,
-        limit=limit,
-        project_id=project_id,
-    )
-    result = {
-        "model_id": project_id or ontology_config.PROJECT_ID,
-        "count": len(elements),
-        "elements": elements,
-    }
-    if not elements:
-        result["hint"] = "未找到匹配元素；若本体元数据尚未同步，请先通过管理接口触发同步"
-    return result
-
-
-def _get_ontology_element_impl(ref_code: str, project_id: str | None = None) -> dict:
-    """本体单元素详情实现：按引用码查账本，未命中返回结构化 error。
-
-    Args:
-        ref_code: 平台稳定引用标识（去空白后查询）。
-        project_id: 可选项目过滤（须在配置项目内）；None 跨全部项目查询
-            （引用码在多个项目命中时返回歧义 error）。
-    Returns:
-        账本元素行字典（含 content/search_text/payload）；未知引用码或
-        引用码歧义返回结构化 error。
-    """
-    if not ref_code or not str(ref_code).strip():
-        return {"error": "ref_code 不能为空"}
-    error = _project_id_error(project_id)
-    if error:
-        return {"error": error}
-    try:
-        element = _get_ontology_retriever().get_element(str(ref_code).strip(), project_id)
-    except ValueError as exc:
-        # 账本对跨项目歧义引用码抛 ValueError：转结构化 error 供模型自纠。
-        return {"error": str(exc)}
-    if element is None:
-        return {"error": f"元素不存在: {ref_code}"}
-    return element
 
 
 def _health_impl() -> dict:
@@ -460,19 +390,19 @@ def search_ontology(
     include_disabled: bool = False,
     project_id: str | None = None,
 ) -> dict:
-    """在本体元数据中语义检索本体平台的模型定义（动作、函数等七类元素）。
+    """在本体元数据中语义检索本体平台的模型定义（规则、动作、函数）。
 
-    收录本体管理平台工作区模型定义：实体与属性、关系、规则、动作、
-    算法、函数。当需要了解「有哪些动作 / 函数、它们做什么、入参是
-    什么、调用了什么」或「某实体的属性结构」时调用；返回带 0~1 相关
-    度与可读全文的元素。score_threshold 过高会过滤掉全部结果，默认
-    0 即可。
+    收录本体管理平台工作区模型中的规则、动作、函数三类定义（实体、
+    属性、关系不入本库）。当需要了解「有哪些动作 / 函数、它们做什么、
+    入参是什么、调用了什么」或「某条规则的触发与执行逻辑」时调用；
+    返回带 0~1 相关度、可读全文与完整结构化定义的元素。
+    score_threshold 过高会过滤掉全部结果，默认 0 即可。
 
     Args:
         query: 检索查询，可用完整问题或关键词组合。
         top_k: 返回条数，默认取配置值，最大 20。
-        element_type: 可选，按单个元素类型过滤，取值 entity/property/
-            relation/rule/action/algorithm/function 之一。
+        element_type: 可选，按单个元素类型过滤，取值 rule/action/
+            function 之一（仅这三类入库）。
         score_threshold: 相关度阈值 0~1，低于阈值的元素被丢弃。
         include_disabled: 是否包含已停用元素，默认仅返回启用元素。
         project_id: 可选，限定某一个本体项目；缺省检索全部已配置项目
@@ -486,58 +416,6 @@ def search_ontology(
         element_type=element_type,
         score_threshold=score_threshold,
         include_disabled=include_disabled,
-        project_id=project_id,
-    )
-
-
-@mcp.tool(structured_output=False)
-def list_ontology_elements(
-    element_type: str | None = None,
-    keyword: str | None = None,
-    include_disabled: bool = False,
-    limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
-    project_id: str | None = None,
-) -> dict:
-    """按类型精确列举本体元素（不走向量检索），用于摸清库内定义清单。
-
-    列出本体项目中各类型元素的名称与引用码（如全部动作、全部函数），
-    用于了解平台有哪些定义；拿到引用码后配合 get_ontology_element 取
-    完整定义。count 为 0 时附带 hint，提示元数据可能尚未同步。
-
-    Args:
-        element_type: 可选，按单个元素类型过滤，取值 entity/property/
-            relation/rule/action/algorithm/function 之一。
-        keyword: 可选，按名称或引用码包含匹配（不区分大小写）。
-        include_disabled: 是否包含已停用元素，默认仅返回启用元素。
-        limit: 返回条数上限，默认 50，最大 200。
-        project_id: 可选，限定某一个本体项目；缺省列举全部已配置项目。
-    """
-    return _safe_call(
-        "list_ontology_elements",
-        _list_ontology_elements_impl,
-        element_type=element_type,
-        keyword=keyword,
-        include_disabled=include_disabled,
-        limit=limit,
-        project_id=project_id,
-    )
-
-
-@mcp.tool(structured_output=False)
-def get_ontology_element(ref_code: str, project_id: str | None = None) -> dict:
-    """按引用码精确取单个本体元素的完整信息（含可读全文与结构化定义）。
-
-    Args:
-        ref_code: 平台稳定引用标识（由 list_ontology_elements 或
-            search_ontology 结果中的 ref_code 获得）。
-        project_id: 可选，限定引用码所属的本体项目；缺省跨全部已配置
-            项目查询——同一引用码在多个项目存在时返回歧义 error，
-            此时需带 project_id 重试。
-    """
-    return _safe_call(
-        "get_ontology_element",
-        _get_ontology_element_impl,
-        ref_code=ref_code,
         project_id=project_id,
     )
 

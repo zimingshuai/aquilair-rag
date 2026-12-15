@@ -19,26 +19,20 @@ import mcp_server
 
 # ===========一、替身与样例==========
 class _StubRetriever:
-    """替身检索器：记录三方法的调用参数，按预设返回或抛异常。
+    """替身检索器：记录 search 调用参数，按预设返回或抛异常。
 
     Input:
         records: search 的预设返回列表（None 表示返回空列表）。
-        elements: list_elements 的预设返回列表（None 表示空列表）。
-        element: get_element 的预设返回（None 表示未命中）。
         error: 非空时 search 抛出的异常（模拟检索器内部失败）。
     Return:
-        与 ``OntologyRetriever`` 公开方法签名一致的替身行为。
+        与 ``OntologyRetriever.search`` 签名一致的替身行为。
     """
 
-    def __init__(self, records=None, elements=None, element=None, error=None):
-        # search_calls/list_calls/get_calls：各方法的调用参数快照（按序追加），
-        # 用于断言工具实现向检索器透传的参数。
+    def __init__(self, records=None, error=None):
+        # search_calls：search 的调用参数快照（按序追加），用于断言工具
+        # 实现向检索器透传的参数。
         self.search_calls: list[dict] = []
-        self.list_calls: list[dict] = []
-        self.get_calls: list[tuple] = []
         self._records = records  # search 的预设返回
-        self._elements = elements  # list_elements 的预设返回
-        self._element = element  # get_element 的预设返回（None = 未命中）
         self._error = error  # search 非空时抛出的异常
 
     def search(
@@ -76,48 +70,6 @@ class _StubRetriever:
             raise self._error
         return list(self._records) if self._records is not None else []
 
-    def list_elements(
-        self,
-        element_type=None,
-        include_disabled=False,
-        keyword=None,
-        limit=None,
-        project_id=None,
-    ):
-        """记录调用参数并返回预设列举结果。
-
-        Args:
-            element_type: 元素类型过滤。
-            include_disabled: 是否包含停用元素。
-            keyword: 名称/引用码关键字。
-            limit: 返回条数上限。
-            project_id: 项目过滤（None = 全部配置项目）。
-        Returns:
-            预设 elements 列表（浅拷贝）。
-        """
-        self.list_calls.append(
-            {
-                "element_type": element_type,
-                "include_disabled": include_disabled,
-                "keyword": keyword,
-                "limit": limit,
-                "project_id": project_id,
-            }
-        )
-        return list(self._elements) if self._elements is not None else []
-
-    def get_element(self, ref_code, project_id=None):
-        """记录引用码与项目过滤并返回预设元素行。
-
-        Args:
-            ref_code: 平台稳定引用标识。
-            project_id: 项目过滤（None = 跨项目查询）。
-        Returns:
-            预设元素行字典或 None。
-        """
-        self.get_calls.append((ref_code, project_id))
-        return self._element
-
 
 @pytest.fixture()
 def stub_retriever(monkeypatch) -> _StubRetriever:
@@ -150,25 +102,6 @@ def _ontology_record() -> dict:
         "score_source": "fusion_normalized",
         "content": "示例出库动作：扫描容器条码后生成出库单",
         "payload": {"params": ["container_code"]},
-    }
-
-
-def _ontology_element() -> dict:
-    """构造一条账本元素行样例（假值，模拟 get_element 命中）。
-
-    Returns:
-        账本行字典（含可读全文与结构化载荷）。
-    """
-    return {
-        "id": "model-x:function:fake-1",
-        "element_type": "function",
-        "ref_code": "fn.fake_price",
-        "name": "示例价格函数",
-        "enabled": True,
-        "parent_id": "model-x:function:fake-1",
-        "content": "示例价格函数：按重量与温区计算运费",
-        "search_text": "价格函数 运费 重量 温区",
-        "payload": {"signature": "price(weight, zone)"},
     }
 
 
@@ -210,7 +143,7 @@ def test_search_ontology_without_element_type_passes_none(stub_retriever) -> Non
     Returns:
         None；默认过滤被误传为列表即失败。
     """
-    mcp_server.search_ontology("实体属性结构")
+    mcp_server.search_ontology("出库动作做什么")
     captured = stub_retriever.search_calls[0]
     assert captured["element_types"] is None
     # 阈值默认 0 视为不过滤（对齐 search_knowledge 的传 None 约定）。
@@ -252,18 +185,21 @@ def test_search_ontology_empty_query_returns_error(stub_retriever) -> None:
     assert not stub_retriever.search_calls
 
 
-def test_search_ontology_invalid_element_type_returns_error(stub_retriever) -> None:
-    """验证非法 element_type 返回 error 且列出合法取值、不调用检索器。
+def test_search_ontology_unindexed_element_type_returns_error(stub_retriever) -> None:
+    """验证未入库 element_type 返回 error 且列出已入库可选类型、不调用检索器。
 
     Args:
         stub_retriever: 替身检索器夹具。
     Returns:
-        None；错误消息缺合法取值或穿透检索即失败。
+        None；错误消息缺可选类型或穿透检索即失败。
     """
-    result = mcp_server.search_ontology("查询", element_type="nonsense")
-    assert "error" in result
-    for legal_type in mcp_server.ELEMENT_TYPES:
-        assert legal_type in result["error"]
+    indexed = mcp_server.ontology_config.INDEXED_ELEMENT_TYPES
+    for unindexed in ("entity", "property", "relation", "algorithm", "nonsense"):
+        result = mcp_server.search_ontology("查询", element_type=unindexed)
+        assert "error" in result
+        for legal_type in indexed:
+            assert legal_type in result["error"]
+        assert unindexed in result["error"]
     assert not stub_retriever.search_calls
 
 
@@ -283,114 +219,7 @@ def test_search_ontology_retriever_exception_becomes_error(stub_retriever) -> No
     json.dumps(result, ensure_ascii=False)
 
 
-# ===========三、list_ontology_elements 契约==========
-def test_list_ontology_elements_passes_params_and_structure(stub_retriever) -> None:
-    """验证列举参数透传与返回结构。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；参数未透传或结构缺失即失败。
-    """
-    rows = [{"id": "r1", "element_type": "function", "ref_code": "fn.a", "name": "函数A"}]
-    stub_retriever._elements = rows
-    result = mcp_server.list_ontology_elements(
-        element_type="function", keyword="函数", include_disabled=True, limit=10
-    )
-    captured = stub_retriever.list_calls[0]
-    assert captured["element_type"] == "function"
-    assert captured["keyword"] == "函数"
-    assert captured["include_disabled"] is True
-    assert captured["limit"] == 10
-    assert result["model_id"] == mcp_server.ontology_config.PROJECT_ID
-    assert result["count"] == 1
-    assert result["elements"] == rows
-    json.dumps(result, ensure_ascii=False)
-
-
-def test_list_ontology_elements_clamps_limit(stub_retriever) -> None:
-    """验证 limit 越界时钳制到 1~MAX_ONTOLOGY_LIST_LIMIT。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；越界值透传到检索器即失败。
-    """
-    mcp_server.list_ontology_elements(limit=500)
-    assert stub_retriever.list_calls[0]["limit"] == mcp_server.MAX_ONTOLOGY_LIST_LIMIT
-    mcp_server.list_ontology_elements(limit=0)
-    assert stub_retriever.list_calls[1]["limit"] == 1
-
-
-def test_list_ontology_elements_empty_result_hint(stub_retriever) -> None:
-    """验证空结果带同步提示、非空结果不带 hint 字段。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；hint 逻辑缺失或误加即失败。
-    """
-    empty = mcp_server.list_ontology_elements()
-    assert empty["count"] == 0
-    assert empty["elements"] == []
-    assert empty["hint"] == "未找到匹配元素；若本体元数据尚未同步，请先通过管理接口触发同步"
-
-    stub_retriever._elements = [{"id": "r1"}]
-    non_empty = mcp_server.list_ontology_elements()
-    assert non_empty["count"] == 1
-    assert "hint" not in non_empty
-
-
-def test_list_ontology_elements_invalid_type_returns_error(stub_retriever) -> None:
-    """验证非法 element_type 返回 error 且不触发列举。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；非法类型穿透到账本查询即失败。
-    """
-    result = mcp_server.list_ontology_elements(element_type="nonsense")
-    assert "error" in result
-    for legal_type in mcp_server.ELEMENT_TYPES:
-        assert legal_type in result["error"]
-    assert not stub_retriever.list_calls
-
-
-# ===========四、get_ontology_element 契约==========
-def test_get_ontology_element_found_and_missing(stub_retriever) -> None:
-    """验证命中原样透传账本行、未命中返回结构化 error。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；字段被裁剪或未命中语义丢失即失败。
-    """
-    row = _ontology_element()
-    stub_retriever._element = row
-    found = mcp_server.get_ontology_element("  fn.fake_price  ")
-    assert found == row
-    # 去空白后的引用码透传给检索器（未指定项目 = None 跨项目查询）。
-    assert stub_retriever.get_calls == [("fn.fake_price", None)]
-
-    stub_retriever._element = None
-    missing = mcp_server.get_ontology_element("fn.nope")
-    assert missing == {"error": "元素不存在: fn.nope"}
-
-
-def test_get_ontology_element_empty_ref_code_returns_error(stub_retriever) -> None:
-    """验证空引用码返回 error 且不调用检索器。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；空引用码穿透到账本查询即失败。
-    """
-    result = mcp_server.get_ontology_element("   ")
-    assert result == {"error": "ref_code 不能为空"}
-    assert not stub_retriever.get_calls
-
-
-# ===========五、懒构造与门面信息==========
+# ===========三、懒构造与门面信息==========
 def test_tool_calls_build_retriever_once(monkeypatch) -> None:
     """验证多次调用只构造一次检索器且配置单例被透传（真实缓存路径）。
 
@@ -440,8 +269,8 @@ def test_import_does_not_construct_retriever() -> None:
     assert mcp_server._ontology_retriever is None
 
 
-def test_health_and_instructions_cover_ontology_tools() -> None:
-    """验证 health 回显 7 个工具名、instructions 提及三个本体工具。
+def test_health_and_instructions_cover_search_ontology() -> None:
+    """验证 health 回显 5 个工具名、instructions 提及 search_ontology。
 
     Returns:
         None；工具清单缺失或全局说明未更新即失败。
@@ -453,15 +282,16 @@ def test_health_and_instructions_cover_ontology_tools() -> None:
         "get_document_status",
         "health",
         "search_ontology",
-        "list_ontology_elements",
-        "get_ontology_element",
     ]
-    assert len(result["tools"]) == 7
-    for tool_name in ("search_ontology", "list_ontology_elements", "get_ontology_element"):
-        assert tool_name in mcp_server.mcp.instructions
+    assert len(result["tools"]) == 5
+    assert "search_ontology" in mcp_server.mcp.instructions
+    # 已撤工具不再出现在工具清单与全局说明中（防复活回归）。
+    for removed in ("list_ontology_elements", "get_ontology_element"):
+        assert removed not in result["tools"]
+        assert removed not in mcp_server.mcp.instructions
 
 
-# ===========六、project_id 维度（多项目支持）==========
+# ===========四、project_id 维度（多项目支持）==========
 def test_search_ontology_project_id_passthrough_and_validation(stub_retriever) -> None:
     """验证 search_ontology 的 project_id 透传、非法校验与顶层字段。
 
@@ -481,54 +311,3 @@ def test_search_ontology_project_id_passthrough_and_validation(stub_retriever) -
     assert "not-configured" in result["error"]
     assert config.PROJECT_ID in result["error"]  # 错误消息列出可选项目
     assert len(stub_retriever.search_calls) == 1  # 非法调用未透传
-
-
-def test_list_ontology_elements_project_id_passthrough_and_validation(stub_retriever) -> None:
-    """验证 list_ontology_elements 的 project_id 透传、非法校验与顶层字段。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；透传缺失、非法值穿透或顶层字段不符即失败。
-    """
-    config = mcp_server.ontology_config
-    stub_retriever._elements = [{"id": "r1", "model_id": config.PROJECT_ID}]
-    result = mcp_server.list_ontology_elements(project_id=config.PROJECT_ID, limit=5)
-    assert stub_retriever.list_calls[0]["project_id"] == config.PROJECT_ID
-    assert result["model_id"] == config.PROJECT_ID
-    result = mcp_server.list_ontology_elements(project_id="not-configured")
-    assert "error" in result
-    assert not stub_retriever.list_calls[1:]  # 非法调用未透传
-
-
-def test_get_ontology_element_project_id_passthrough_and_validation(stub_retriever) -> None:
-    """验证 get_ontology_element 的 project_id 透传、非法校验与歧义转 error。
-
-    Args:
-        stub_retriever: 替身检索器夹具。
-    Returns:
-        None；透传缺失、非法值穿透或歧义未转 error 即失败。
-    """
-    config = mcp_server.ontology_config
-    stub_retriever._element = _ontology_element()
-    found = mcp_server.get_ontology_element("fn.fake_price", project_id=config.PROJECT_ID)
-    assert stub_retriever.get_calls == [("fn.fake_price", config.PROJECT_ID)]
-    assert found == _ontology_element()
-    # 非法项目：返回结构化 error 且不触发检索器。
-    result = mcp_server.get_ontology_element("fn.fake_price", project_id="not-configured")
-    assert "error" in result
-    assert len(stub_retriever.get_calls) == 1
-    # 检索器对跨项目歧义抛 ValueError：工具层转为结构化 error。
-    stub_retriever._error = ValueError(
-        "引用码 'fn.fake_price' 在多个项目存在，请指定 project_id 后查询"
-    )
-
-    def _raise(ref_code, project_id=None):
-        """替身 get_element：抛出歧义 ValueError 模拟账本行为。"""
-        stub_retriever.get_calls.append((ref_code, project_id))
-        raise stub_retriever._error
-
-    stub_retriever.get_element = _raise
-    result = mcp_server.get_ontology_element("fn.fake_price")
-    assert "error" in result
-    assert "多个项目" in result["error"]
