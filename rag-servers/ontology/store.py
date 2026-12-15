@@ -1,29 +1,27 @@
 """本体元数据元素在 Milvus 中的存储层：集合生命周期、索引一致性与写入删除检索。
 
-主要 Input：本体元素行（双向量 + 结构化载荷）、索引/检索参数与标量过滤表达式。
-主要 Output：已加载的集合句柄、写入/删除结果与混合检索命中列表。
+主要 Input：本体元素行（双向量 + 结构化载荷）、度量/融合检索参数与标量过滤表达式。
+主要 Output：写入/删除结果与混合检索命中列表。
 
-职责边界：本模块只负责「存与取」——复用 ``core/vector_store`` 的连接，
-集合初始化（含字段与索引一致性的 fail-fast 校验）、元素写入、按项目
-删除、混合检索委托（``core.hybrid_search``）与计数；元素生成、同步
-编排、检索编排不在本模块。全部配置（集合名、索引与融合参数）由调用方
-注入，构造函数不设业务默认值；集合结构或索引与定义/配置不一致时抛错
-拒绝服务，不做任何「沿用现状继续跑」的降级路径。
+职责边界：本模块只负责「存与取」——复用 ``core/vector_store`` 的
+MilvusClient，集合初始化（含字段与索引一致性的 fail-fast 校验）、元素
+写入、按项目删除、混合检索委托（``core.hybrid_search``）与计数；元素
+生成、同步编排、检索编排不在本模块。全部配置（集合名、度量与融合参数）
+由调用方注入，构造函数不设业务默认值；索引固定为：稠密 ``AUTOINDEX``
+（度量由调用方注入）、稀疏 ``SPARSE_INVERTED_INDEX`` + IP 与
+``model_id``/``element_type`` 标量 INVERTED。集合结构或索引与定义/配置
+不一致时抛错拒绝服务，不做任何「沿用现状继续跑」的降级路径。
 """
 
-from pymilvus import Collection, CollectionSchema, DataType, utility
+from pymilvus import DataType, MilvusClient
+from pymilvus.milvus_client.index import IndexParams
 
-from base.config import Config
+# VALID_METRIC_TYPES：度量枚举，与全局 [retrieval] 及 [ontology] 段共用同一份取值。
+from base.config import VALID_METRIC_TYPES, Config
 from base.create_logger import logger
 from core.filters import escape_expr
 from core.hybrid_search import execute_hybrid_search
-from core.vector_schema import (
-    DENSE_DIM,
-    SPARSE_INDEX,
-    build_dense_index,
-    build_dense_search_param,
-    validate_dense_params,
-)
+from core.vector_schema import DENSE_DIM, SPARSE_METRIC_TYPE
 from core.vector_store import vector_store
 from ontology.config import OntologyConfig
 from ontology.schema import (
@@ -35,7 +33,14 @@ from ontology.schema import (
 )
 
 
-# ===========一、模块异常==========
+# ===========一、模块常量与异常==========
+# DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：固定索引类型（无调参机制）。
+DENSE_INDEX_TYPE = "AUTOINDEX"
+SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
+# COLLECTION_DESCRIPTION：集合说明文本（建集合时写入）。
+COLLECTION_DESCRIPTION = "ontology metadata elements (dense+sparse hybrid)"
+
+
 class OntologySchemaMismatchError(RuntimeError):
     """本体元数据集合现存字段与定义不一致时抛出，调用方需删除集合重建。"""
 
@@ -44,13 +49,13 @@ class OntologyIndexMismatchError(RuntimeError):
     """本体元数据集合现存索引与配置不一致时抛出，调用方需删除集合重建。"""
 
 
-# ===========二、存储层==========
+# ===========二、客户端获取与集合生命周期==========
 class OntologyStore:
     """管理本体元数据集合的存储、索引一致性校验与混合检索。
 
     Input:
-        集合名与索引/融合检索参数（全部必填、无默认值，值由调用方从
-        config.ini 取出注入）。
+        集合名与度量/融合检索参数（全部必填、无默认值，值由调用方从
+        config.ini 取出注入），及可选的 ``MilvusClient``（测试替身注入用）。
     Return:
         提供集合初始化（字段/索引一致性 fail-fast 校验）、元素写入、
         按项目删除、双向量混合检索委托与实体计数能力。
@@ -59,157 +64,188 @@ class OntologyStore:
     def __init__(
         self,
         collection_name: str,
-        index_type: str,
         metric_type: str,
-        nlist: int | None,
-        nprobe: int | None,
-        hnsw_m: int | None,
-        hnsw_ef_construction: int | None,
-        hnsw_ef: int | None,
         fusion_strategy: str,
         dense_weight: float,
         sparse_weight: float,
         rrf_k: int,
+        client: MilvusClient | None = None,
     ) -> None:
-        """校验并保存索引与检索配置（fail-fast，不触碰 Milvus）。
+        """校验并保存度量与检索配置（fail-fast，不触碰 Milvus）。
 
         Args:
             collection_name: 本体元数据集合名。
-            index_type: 稠密索引类型（IVF_FLAT / HNSW 等，FLAT 时家族参数传 None）。
             metric_type: 稠密向量度量方式（IP / COSINE / L2）。
-            nlist: IVF 族聚类中心数；FLAT/HNSW 传 None。
-            nprobe: IVF 族查询簇数（须 ≤ nlist）；FLAT/HNSW 传 None。
-            hnsw_m: HNSW 每节点连接数；非 HNSW 传 None。
-            hnsw_ef_construction: HNSW 建图候选队列长度；非 HNSW 传 None。
-            hnsw_ef: HNSW 查询候选队列长度；非 HNSW 传 None。
             fusion_strategy: 融合策略名（rrf / weighted）。
             dense_weight: 稠密向量召回分数的融合权重。
             sparse_weight: 稀疏向量召回分数的融合权重。
             rrf_k: RRF 倒数排名融合的平滑常数 k。
+            client: 可选注入的 ``MilvusClient``（测试替身用）；缺省首次
+                使用时经 ``core.vector_store`` 的共享客户端获取。
         Returns:
             None。
         Raises:
-            ValueError: 索引类型、度量方式或家族专属参数非法时抛出。
+            ValueError: 度量方式非法时抛出。
         """
-        #   1. 启动即全量校验：仅校验与索引类型相关的参数族，非法配置在
-        #      触碰 Milvus 之前就报错（对齐 vector_store 的做法）。
-        # is_ivf / is_hnsw：按索引家族决定是否携带专属参数参与校验。
-        is_ivf = index_type.startswith("IVF")
-        is_hnsw = index_type == "HNSW"
-        validate_dense_params(
-            index_type,
-            metric_type,
-            nlist=nlist if is_ivf else None,
-            nprobe=nprobe if is_ivf else None,
-            hnsw_m=hnsw_m if is_hnsw else None,
-            ef_construction=hnsw_ef_construction if is_hnsw else None,
-        )
+        #   1. 启动即校验度量枚举：非法配置在触碰 Milvus 之前就报错（对齐
+        #      vector_store 的做法）。
+        if metric_type not in VALID_METRIC_TYPES:
+            raise ValueError(
+                f"metric_type={metric_type!r} 非法，可选：{VALID_METRIC_TYPES}"
+            )
         #   2. 保存配置为同名大写属性（全部来自调用方注入，无业务默认值）。
         self.COLLECTION_NAME = collection_name
-        self.INDEX_TYPE = index_type
         self.METRIC_TYPE = metric_type
-        self.NLIST = nlist
-        self.NPROBE = nprobe
-        self.HNSW_M = hnsw_m
-        self.HNSW_EF_CONSTRUCTION = hnsw_ef_construction
-        self.HNSW_EF = hnsw_ef
         self.FUSION_STRATEGY = fusion_strategy
         self.DENSE_WEIGHT = dense_weight
         self.SPARSE_WEIGHT = sparse_weight
         self.RRF_K = rrf_k
+        # _client：注入的 MilvusClient（测试替身或显式客户端）；None 表示
+        # 未注入，首次使用时惰性取共享客户端。
+        self._client = client
         self.logger = logger
 
     @classmethod
     def from_config(cls, config: OntologyConfig) -> "OntologyStore":
         """按本体配置与全局 ``[retrieval]`` 融合参数构造存储层（统一构造入口）。
 
-        集合名与索引参数取自 ``[ontology]`` 段，融合四参数（策略 / 权重 /
+        集合名与度量取自 ``[ontology]`` 段，融合四参数（策略 / 权重 /
         k）取自全局 ``Config()`` 的 ``[retrieval]`` 段；同步编排
         （``ontology/indexer.py``）与检索编排（``ontology/retriever.py``）
         共用本入口，保证两侧构造出的存储层参数口径一致。
 
         Args:
-            config: 本体配置实例（集合名与索引参数来源）。
+            config: 本体配置实例（集合名与度量来源）。
         Returns:
             注入全部参数的 ``OntologyStore`` 实例。
         Raises:
-            ValueError: 索引类型、度量方式或家族专属参数非法时抛出。
+            ValueError: 度量方式非法时抛出。
         """
         # conf：全局配置实例（方法内实例化，融合参数取自 [retrieval] 段）。
         conf = Config()
         return cls(
             collection_name=config.COLLECTION_NAME,
-            index_type=config.DENSE_INDEX_TYPE,
             metric_type=config.METRIC_TYPE,
-            nlist=config.NLIST,
-            nprobe=config.NPROBE,
-            hnsw_m=config.HNSW_M,
-            hnsw_ef_construction=config.HNSW_EF_CONSTRUCTION,
-            hnsw_ef=config.HNSW_EF,
             fusion_strategy=conf.FUSION_STRATEGY,
             dense_weight=conf.DENSE_WEIGHT,
             sparse_weight=conf.SPARSE_WEIGHT,
             rrf_k=conf.RRF_K,
         )
 
-    def ensure_collection(self) -> Collection:
-        """获取已加载的本体元数据集合；不存在则按定义创建并建索引。
-
-        复用 ``core/vector_store`` 的连接别名（连接幂等）。集合已存在时
-        先做字段一致性校验（名称/类型/维度漂移抛
-        ``OntologySchemaMismatchError``）；无索引则补建，有索引则做向量
-        索引一致性检查（不一致抛 ``OntologyIndexMismatchError``），随后
-        幂等补建缺失的标量过滤索引（半建状态自愈，不触发 load）。
+    def _get_client(self) -> MilvusClient:
+        """获取 Milvus 客户端（注入优先，缺省取共享客户端）。
 
         Returns:
-            已加载的本体元数据集合对象。
+            构造时注入的 ``MilvusClient``（测试替身）或
+            ``core.vector_store`` 的共享客户端（未连接时自动建立连接）。
+        """
+        if self._client is None:
+            self._client = vector_store.get_client()
+        return self._client
+
+    def ensure_collection(self) -> None:
+        """确保本体元数据集合存在、索引一致并已加载（幂等）。
+
+        集合不存在时按定义建表并按固定索引建索引；已存在时先做字段
+        一致性校验（名称/类型/维度漂移抛 ``OntologySchemaMismatchError``），
+        再做索引一致性校验（稠密非 ``AUTOINDEX`` 或度量不符、稀疏索引
+        缺失抛 ``OntologyIndexMismatchError``），完全无索引的极端半建状态
+        补建全部索引，缺失的标量过滤索引幂等补建（半建状态自愈）；最后
+        加载集合（load 幂等）。
+
+        Returns:
+            None。
         Raises:
             OntologySchemaMismatchError: 现存集合字段与定义不一致。
-            OntologyIndexMismatchError: 现存向量索引与配置不一致。
+            OntologyIndexMismatchError: 现存向量索引与固定配置不一致。
             Exception: Milvus 连接、集合或索引创建失败时透传客户端异常。
         """
-        #   1. 复用现有连接（幂等），后续调用全部携带该别名。
-        vector_store.connect()
-        alias = vector_store.alias
-        if utility.has_collection(self.COLLECTION_NAME, using=alias):
-            #   2. 集合已存在：先字段一致性校验，再按索引状态走校验或补建。
-            collection = Collection(self.COLLECTION_NAME, using=alias)
-            self._check_schema(collection)
-            if not collection.indexes:
-                self._ensure_indexes(collection)
-            else:
-                self._check_indexes(collection)
-                # 向量索引一致时标量索引仍可能缺失（建索引中断的半建
-                # 状态）：幂等补建，不重复加载集合。
-                self._ensure_scalar_indexes(collection)
-            return collection
-        #   3. 集合不存在：按定义字段创建，随后建立全部索引并加载。
-        schema = CollectionSchema(
-            build_ontology_fields(),
-            description="ontology metadata elements (dense+sparse hybrid)",
-        )
-        collection = Collection(self.COLLECTION_NAME, schema=schema, using=alias)
-        self._ensure_indexes(collection)
+        client = self._get_client()
+        if not client.has_collection(self.COLLECTION_NAME):
+            #   1. 集合不存在：按定义字段建表，随后按固定类型建全部索引。
+            client.create_collection(
+                collection_name=self.COLLECTION_NAME,
+                schema=self._build_schema(client),
+                index_params=self._build_index_params(),
+            )
+            self.logger.info(
+                "====本体元数据集合创建完成==: %s（稠密 %s/%s，稀疏 %s/%s）",
+                self.COLLECTION_NAME,
+                DENSE_INDEX_TYPE,
+                self.METRIC_TYPE,
+                SPARSE_INDEX_TYPE,
+                SPARSE_METRIC_TYPE,
+            )
+        else:
+            #   2. 集合已存在：先字段一致性校验，再索引一致性校验与标量补建。
+            self._check_schema(client)
+            self._check_indexes(client)
+        #   3. 加载集合（幂等：已加载时服务端直接返回）。
+        client.load_collection(self.COLLECTION_NAME)
         self.logger.info("====本体元数据集合准备完成==: %s", self.COLLECTION_NAME)
-        return collection
 
-    def _check_schema(self, collection: Collection) -> None:
-        """校验现存集合字段与定义完全一致（缺一、多一、类型或维度漂移都不一致）。
-
-        字段名集合一致后按定义顺序逐字段比较 dtype，``dense_vector``
-        额外比较 dim 等于 ``DENSE_DIM``；VARCHAR 的 max_length 不比较
-        ——放宽长度上限属兼容变更，不应因此拒绝服务。
+    def _build_schema(self, client: MilvusClient):
+        """按 ``ontology.schema`` 的字段描述构造集合 Schema。
 
         Args:
-            collection: 现存集合对象。
+            client: Milvus 客户端（提供 ``create_schema`` 工厂）。
+        Returns:
+            已填齐全部字段的 ``CollectionSchema``。
+        """
+        # schema：固定主键非自增、关闭动态字段（字段白名单契约）。
+        schema = client.create_schema(
+            auto_id=False,
+            enable_dynamic_field=False,
+            description=COLLECTION_DESCRIPTION,
+        )
+        # 逐字段构造：name/dtype/kwargs 来自 ontology.schema.build_ontology_fields。
+        for field_name, dtype, field_kwargs in build_ontology_fields():
+            schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+        return schema
+
+    def _build_index_params(self) -> IndexParams:
+        """构造集合全部索引参数（稠密 + 稀疏 + 标量，固定类型）。
+
+        Returns:
+            可交给 ``create_collection`` / ``create_index`` 的 ``IndexParams``。
+        """
+        # index_params：稠密 AUTOINDEX + 稀疏倒排 + 两个标量字段的 INVERTED。
+        index_params = IndexParams()
+        index_params.add_index(
+            field_name="dense_vector",
+            index_type=DENSE_INDEX_TYPE,
+            metric_type=self.METRIC_TYPE,
+        )
+        index_params.add_index(
+            field_name="sparse_vector",
+            index_type=SPARSE_INDEX_TYPE,
+            metric_type=SPARSE_METRIC_TYPE,
+        )
+        for field_name in SCALAR_INDEXED_FIELDS:
+            index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
+        return index_params
+
+    def _check_schema(self, client: MilvusClient) -> None:
+        """校验现存集合字段与定义完全一致（缺一、多一、类型或维度漂移都不一致）。
+
+        以 ``client.describe_collection`` 返回的字段描述为基准（每项含
+        ``name`` / ``type``（DataType 枚举）/ ``params``）：字段名集合一致
+        后按定义顺序逐字段比较 dtype，``dense_vector`` 额外比较 dim 等于
+        ``DENSE_DIM``；VARCHAR 的 max_length 不比较——放宽长度上限属兼容
+        变更，不应因此拒绝服务。
+
+        Args:
+            client: Milvus 客户端。
         Returns:
             None。
         Raises:
             OntologySchemaMismatchError: 缺少定义字段、存在未定义字段、
                 字段类型漂移或稠密维度漂移时抛出。
         """
-        # existing_fields：现存集合字段名 → FieldSchema 映射。
-        existing_fields = {field.name: field for field in collection.schema.fields}
+        # info：describe_collection 返回的集合描述（fields 为字段描述列表）。
+        info = client.describe_collection(self.COLLECTION_NAME)
+        # existing_fields：现存字段名 → 字段描述 dict。
+        existing_fields = {field["name"]: field for field in info.get("fields", [])}
         # required_names：期望字段全集（结构字段 + 业务定义字段）。
         required_names = {
             "id",
@@ -226,19 +262,19 @@ class OntologyStore:
                 f"缺少的字段={missing}，多出的字段={extra}；请删除集合重建"
             )
         #   1. 字段名一致：按定义逐字段比较类型；消息中类型名取枚举 name。
-        for definition_field in build_ontology_fields():
-            existing_field = existing_fields[definition_field.name]
-            if existing_field.dtype != definition_field.dtype:
+        for field_name, dtype, _ in build_ontology_fields():
+            existing_field = existing_fields[field_name]
+            if existing_field["type"] != dtype:
                 raise OntologySchemaMismatchError(
                     f"本体元数据集合 {self.COLLECTION_NAME} 字段 "
-                    f"{definition_field.name} 类型与定义不一致：现存 "
-                    f"{DataType(existing_field.dtype).name}，定义 "
-                    f"{DataType(definition_field.dtype).name}；请删除集合重建"
+                    f"{field_name} 类型与定义不一致：现存 "
+                    f"{DataType(existing_field['type']).name}，定义 "
+                    f"{dtype.name}；请删除集合重建"
                 )
-            if definition_field.name != "dense_vector":
+            if field_name != "dense_vector":
                 continue
             #   2. 稠密向量额外校验 dim 必须等于 DENSE_DIM。
-            existing_dim = existing_field.params.get("dim")
+            existing_dim = (existing_field.get("params") or {}).get("dim")
             if existing_dim != DENSE_DIM:
                 raise OntologySchemaMismatchError(
                     f"本体元数据集合 {self.COLLECTION_NAME} 字段 dense_vector "
@@ -246,132 +282,98 @@ class OntologyStore:
                     f"定义 dim={DENSE_DIM}；请删除集合重建"
                 )
 
-    def _ensure_indexes(self, collection: Collection) -> None:
-        """为集合建立稠密、稀疏与标量过滤索引并加载。
+    def _check_indexes(self, client: MilvusClient) -> None:
+        """校验现存向量索引与固定配置一致，缺失标量索引幂等补建（fail-fast）。
+
+        读取方式：``client.list_indexes`` 按期望字段过滤取索引名，再经
+        ``client.describe_index`` 取索引详情（顶层含 field_name /
+        index_type / metric_type）。完全无索引时补建全部索引自愈。
 
         Args:
-            collection: 目标集合对象。
+            client: Milvus 客户端。
         Returns:
             None。
         Raises:
-            ValueError: 索引参数非法时透传 ``build_dense_index`` 校验异常。
-            Exception: Milvus 建索引或加载失败时透传客户端异常。
+            OntologyIndexMismatchError: 稠密索引缺失、类型/度量与固定配置
+                不一致或稀疏索引缺失时抛出。
         """
-        # dense_index：稠密向量索引配置（内部会再走一次参数全量校验）。
-        dense_index = build_dense_index(
-            self.INDEX_TYPE,
-            self.METRIC_TYPE,
-            nlist=self.NLIST,
-            hnsw_m=self.HNSW_M,
-            ef_construction=self.HNSW_EF_CONSTRUCTION,
-        )
-        collection.create_index("dense_vector", dense_index)
-        collection.create_index("sparse_vector", SPARSE_INDEX)
-        # 标量过滤字段按定义全集建倒排索引（BOOL 字段 enabled 不建索引）。
-        self._ensure_scalar_indexes(collection)
-        collection.load()
-        self.logger.info(
-            "====本体元数据集合索引准备完成==: %s（%s/%s）",
-            self.COLLECTION_NAME,
-            self.INDEX_TYPE,
-            self.METRIC_TYPE,
-        )
-
-    def _ensure_scalar_indexes(self, collection: Collection) -> None:
-        """对 ``SCALAR_INDEXED_FIELDS`` 中缺失的标量字段幂等补建倒排索引。
-
-        标量索引只影响过滤性能、不影响正确性，因此缺失时补建而不是
-        抛错；已建的字段跳过，保证重复调用幂等。
-
-        Args:
-            collection: 目标集合对象。
-        Returns:
-            None。
-        Raises:
-            Exception: Milvus 建索引失败时透传客户端异常。
-        """
-        # indexed_fields：集合上已建索引的字段名集合。
-        indexed_fields = {
-            getattr(index_obj, "field_name", "") for index_obj in collection.indexes
-        }
-        for field_name in SCALAR_INDEXED_FIELDS:
-            if field_name in indexed_fields:
-                continue
-            collection.create_index(field_name, {"index_type": SCALAR_INDEX_TYPE})
-            self.logger.info("====本体元数据标量索引建立==: %s", field_name)
-
-    def _check_indexes(self, collection: Collection) -> None:
-        """校验现存索引与配置一致（不一致 fail-fast，不降级继续跑）。
-
-        读取方式对齐 ``vector_store._existing_dense_info``：从索引对象的
-        ``params`` 顶层取 index_type / metric_type，从嵌套 ``params``
-        取 nlist。
-
-        Args:
-            collection: 现存集合对象。
-        Returns:
-            None。
-        Raises:
-            OntologyIndexMismatchError: 稠密索引缺失、类型/度量/nlist 与
-                配置不一致或稀疏索引缺失时抛出。
-        """
-        # dense_info：现存稠密索引关键信息；has_sparse：稀疏索引是否在。
-        dense_info: dict | None = None
-        has_sparse = False
-        for index_obj in collection.indexes:
-            field_name = getattr(index_obj, "field_name", "")
-            if field_name == "dense_vector":
-                params = index_obj.params or {}
-                params = params if isinstance(params, dict) else {}
-                inner = params.get("params")
-                inner = inner if isinstance(inner, dict) else {}
-                try:
-                    existing_nlist = int(inner.get("nlist"))
-                except (TypeError, ValueError):
-                    existing_nlist = None
-                dense_info = {
-                    "index_type": params.get("index_type"),
-                    "metric_type": params.get("metric_type"),
-                    "nlist": existing_nlist,
-                }
-            elif field_name == "sparse_vector":
-                has_sparse = True
-
+        #   1. 全无索引（建索引中断的极端半建状态）：补建全部索引自愈。
+        if not client.list_indexes(self.COLLECTION_NAME):
+            client.create_index(self.COLLECTION_NAME, self._build_index_params())
+            self.logger.info(
+                "====本体元数据集合索引建立==: %s（%s/%s）",
+                self.COLLECTION_NAME,
+                DENSE_INDEX_TYPE,
+                self.METRIC_TYPE,
+            )
+            return
+        #   2. 稠密索引：必须存在且类型/度量与固定配置一致，否则拒绝服务。
+        dense_info = self._describe_field_index(client, "dense_vector")
         if dense_info is None:
             raise OntologyIndexMismatchError(
                 f"本体元数据集合 {self.COLLECTION_NAME} 缺少 dense_vector 索引；"
                 "请删除集合重建"
             )
         if (
-            dense_info["index_type"] != self.INDEX_TYPE
-            or dense_info["metric_type"] != self.METRIC_TYPE
+            dense_info.get("index_type") != DENSE_INDEX_TYPE
+            or dense_info.get("metric_type") != self.METRIC_TYPE
         ):
             raise OntologyIndexMismatchError(
                 f"本体元数据集合 {self.COLLECTION_NAME} 稠密索引与配置不一致："
-                f"现存 {dense_info['index_type']}/{dense_info['metric_type']}，"
-                f"配置 {self.INDEX_TYPE}/{self.METRIC_TYPE}；请删除集合重建"
+                f"现存 {dense_info.get('index_type')}/{dense_info.get('metric_type')}，"
+                f"配置 {DENSE_INDEX_TYPE}/{self.METRIC_TYPE}；请删除集合重建"
             )
-        if self.INDEX_TYPE.startswith("IVF") and dense_info["nlist"] != self.NLIST:
-            raise OntologyIndexMismatchError(
-                f"本体元数据集合 {self.COLLECTION_NAME} 稠密索引 nlist 与配置不一致："
-                f"现存 nlist={dense_info['nlist']}，配置 nlist={self.NLIST}；"
-                "请删除集合重建"
-            )
-        if not has_sparse:
+        #   3. 稀疏索引：必须存在（Milvus 稀疏度量固定 IP）。
+        if self._describe_field_index(client, "sparse_vector") is None:
             raise OntologyIndexMismatchError(
                 f"本体元数据集合 {self.COLLECTION_NAME} 缺少 sparse_vector 索引；"
                 "请删除集合重建"
             )
+        #   4. 向量索引一致时标量索引仍可能缺失（建索引中断的半建状态）：
+        #      幂等补建，不重复加载集合。
+        self._ensure_scalar_indexes(client)
+
+    def _describe_field_index(
+        self, client: MilvusClient, field_name: str
+    ) -> dict | None:
+        """取指定字段的索引详情（该字段无索引时返回 ``None``）。
+
+        Args:
+            client: Milvus 客户端。
+            field_name: 目标字段名。
+        Returns:
+            ``describe_index`` 的索引详情 dict（含 field_name /
+            index_type / metric_type）；该字段无索引时 ``None``。
+        """
+        # index_names：该字段的索引名列表（同一字段至多一个索引）。
+        index_names = client.list_indexes(self.COLLECTION_NAME, field_name=field_name)
+        if not index_names:
+            return None
+        return client.describe_index(self.COLLECTION_NAME, index_names[0])
+
+    def _ensure_scalar_indexes(self, client: MilvusClient) -> None:
+        """对 ``SCALAR_INDEXED_FIELDS`` 中缺失的标量字段幂等补建倒排索引。
+
+        标量索引只影响过滤性能、不影响正确性，因此缺失时补建而不是
+        抛错；已建的字段跳过，保证重复调用幂等。
+
+        Args:
+            client: Milvus 客户端。
+        Returns:
+            None。
+        Raises:
+            Exception: Milvus 建索引失败时透传客户端异常。
+        """
+        for field_name in SCALAR_INDEXED_FIELDS:
+            if self._describe_field_index(client, field_name) is not None:
+                continue
+            # field_params：单字段标量倒排索引参数（每次补建一个字段）。
+            field_params = IndexParams()
+            field_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
+            client.create_index(self.COLLECTION_NAME, field_params)
+            self.logger.info("====本体元数据标量索引建立==: %s", field_name)
 
     # ===========三、写入删除与检索==========
-    def get_collection(self) -> Collection:
-        """获取当前配置的本体元数据集合。
-
-        Returns:
-            绑定共享连接别名的集合对象。
-        """
-        return Collection(self.COLLECTION_NAME, using=vector_store.alias)
-
     def insert(self, rows: list[dict]) -> int:
         """批量写入本体元素行。
 
@@ -380,13 +382,11 @@ class OntologyStore:
         Returns:
             实际写入条数；空列表直接返回 0 且不触碰集合。
         Raises:
-            Exception: Milvus 写入或刷新失败时透传客户端异常。
+            Exception: Milvus 写入失败时透传客户端异常。
         """
         if not rows:
             return 0
-        collection = self.get_collection()
-        collection.insert(rows)
-        collection.flush()
+        self._get_client().insert(collection_name=self.COLLECTION_NAME, data=rows)
         self.logger.info("====本体元数据写入完成==: %s 条", len(rows))
         return len(rows)
 
@@ -400,9 +400,11 @@ class OntologyStore:
         Raises:
             Exception: Milvus 删除失败时透传客户端异常。
         """
-        collection = self.get_collection()
+        # expression：model_id 值做表达式转义，防注入破坏过滤语义。
         expression = f'model_id == "{escape_expr(model_id)}"'
-        collection.delete(expression)
+        self._get_client().delete(
+            collection_name=self.COLLECTION_NAME, filter=expression
+        )
         self.logger.info("====本体元数据按项目清理完成==: %s", model_id)
 
     def search(
@@ -411,6 +413,7 @@ class OntologyStore:
         sparse_vec: dict[int, float],
         limit: int,
         expr: str | None = None,
+        group_by_field: str | None = None,
     ) -> list[dict]:
         """按双向量混合检索本体元素（委托共享检索力学）。
 
@@ -419,37 +422,43 @@ class OntologyStore:
             sparse_vec: ``{词元索引: 权重}`` 格式的查询稀疏向量。
             limit: 单路召回数量上限。
             expr: 可选的 Milvus 标量过滤表达式，两路请求共用。
+            group_by_field: 可选的服务端分组字段名（如 ``parent_id``）；
+                提供时由 Milvus 按该字段分组、每组取分值最佳的 1 条。
         Returns:
             命中列表，每项为 ``{"id", "score", "entity"}``，原样透传
             ``core.hybrid_search.execute_hybrid_search`` 的结果。
         Raises:
             Exception: Milvus 检索失败时透传客户端异常。
         """
-        # dense_param：查询期稠密参数（IVF 取 nprobe / HNSW 取 ef / FLAT 为空）。
-        dense_param = build_dense_search_param(
-            self.INDEX_TYPE, limit, nprobe=self.NPROBE, hnsw_ef=self.HNSW_EF
-        )
+        # 请求构造、hybrid_search 调用与命中解析委托共享函数：
+        # 文档库集合与本体元数据集合复用同一套检索力学。
         return execute_hybrid_search(
-            self.get_collection(),
-            dense_vec,
-            sparse_vec,
-            limit,
-            expr,
-            ONTOLOGY_OUTPUT_FIELDS,
-            self.METRIC_TYPE,
-            dense_param,
-            self.FUSION_STRATEGY,
-            self.DENSE_WEIGHT,
-            self.SPARSE_WEIGHT,
-            self.RRF_K,
+            client=self._get_client(),
+            collection_name=self.COLLECTION_NAME,
+            dense_vec=dense_vec,
+            sparse_vec=sparse_vec,
+            limit=limit,
+            expr=expr,
+            output_fields=ONTOLOGY_OUTPUT_FIELDS,
+            metric_type=self.METRIC_TYPE,
+            fusion_strategy=self.FUSION_STRATEGY,
+            dense_weight=self.DENSE_WEIGHT,
+            sparse_weight=self.SPARSE_WEIGHT,
+            rrf_k=self.RRF_K,
+            group_by_field=group_by_field,
         )
 
     def count(self) -> int:
-        """统计集合实体数量。
+        """统计集合实体数量（服务端 count(*)，容忍轻微滞后）。
 
         Returns:
-            刷新集合后的实体总数。
+            集合实体总数。
+        Raises:
+            Exception: Milvus 查询失败时透传客户端异常。
         """
-        collection = self.get_collection()
-        collection.flush()
-        return collection.num_entities
+        rows = self._get_client().query(
+            collection_name=self.COLLECTION_NAME,
+            filter="",
+            output_fields=["count(*)"],
+        )
+        return int(rows[0].get("count(*)") or 0) if rows else 0

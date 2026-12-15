@@ -7,9 +7,8 @@
 校验，非法值直接抛 ``ValueError``，避免拼错的策略名被静默回退成默认值、
 让调参实验得出错误结论。稠密索引已固定 AUTOINDEX、稀疏索引固定
 SPARSE_INVERTED_INDEX + IP，无索引家族调参项；``metric_type`` 的合法取值
-（IP/COSINE/L2）在本模块校验，本体元数据侧的 IVF/HNSW 家族参数仍由
-``core/vector_schema.validate_dense_params`` 在本体存储层启动时校验
-（依赖方向：core → base，本模块不反向引用）。
+（IP/COSINE/L2）在本模块校验，本体元数据侧（``[ontology]`` 段）复用
+同一份枚举常量。
 """
 
 import configparser

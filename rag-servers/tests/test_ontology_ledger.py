@@ -9,7 +9,7 @@
 from datetime import datetime
 
 import pytest
-from pymilvus import CollectionSchema, DataType, FieldSchema
+from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 
 from ontology.ledger import (
     ELEMENT_OUTPUT_FIELDS,
@@ -39,12 +39,28 @@ from ontology_ledger_fakes import (
 PROJECT_FILTER = f'model_id == "{MOCK_PROJECT_ID}"'
 
 
+def _ontology_element_schema():
+    """按 ``ontology.schema`` 字段描述构造元素集合 Schema（MilvusClient 方式）。
+
+    Returns:
+        已填齐全部定义字段的 ``CollectionSchema``。
+    """
+    schema = MilvusClient.create_schema(
+        auto_id=False,
+        enable_dynamic_field=False,
+        description="ontology metadata elements (dense+sparse hybrid)",
+    )
+    for field_name, dtype, field_kwargs in build_ontology_fields():
+        schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+    return schema
+
+
 def _seed_elements(client, rows=(), loaded: bool = True) -> None:
     """把预置元素行写入替身元素集合。"""
     seed_collection(
         client,
         ELEMENT_COLLECTION,
-        CollectionSchema(build_ontology_fields()),
+        _ontology_element_schema(),
         list(rows),
         loaded=loaded,
     )

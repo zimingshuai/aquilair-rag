@@ -99,19 +99,31 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     # 集合名默认值：规格规定的调参默认（rag_ontology / rag_ontology_ledger）。
     assert config.COLLECTION_NAME == "rag_ontology"
     assert config.LEDGER_COLLECTION_NAME == "rag_ontology_ledger"
-    assert config.DENSE_INDEX_TYPE == "FLAT"
     assert config.METRIC_TYPE == "IP"
-    assert config.NLIST == 10
-    assert config.NPROBE == 2
-    assert config.HNSW_M == 16
-    assert config.HNSW_EF_CONSTRUCTION == 200
-    assert config.HNSW_EF == 128
     assert config.RETRIEVAL_K == 5
     assert config.RECALL_RATIO == 3
     # 编码批大小默认值：同步分批编码的调参默认（64 条/批）。
     assert config.ENCODE_BATCH_SIZE == 64
     assert config.TIMEOUT_SECONDS == 30
     assert config.API_TOKEN == ""
+
+
+def test_index_tuning_attributes_removed(tmp_path) -> None:
+    """验证索引调参时代的 [ontology] 配置属性已被移除。
+
+    Returns:
+        None；断言失败说明旧属性残留（调用方可能误用）。
+    """
+    config = OntologyConfig(_write_ini(tmp_path, ""))
+    for gone in (
+        "DENSE_INDEX_TYPE",
+        "NLIST",
+        "NPROBE",
+        "HNSW_M",
+        "HNSW_EF_CONSTRUCTION",
+        "HNSW_EF",
+    ):
+        assert not hasattr(config, gone), gone
 
 
 def test_ledger_collection_name_read_from_ini(tmp_path) -> None:
@@ -167,47 +179,47 @@ def test_multiple_violations_listed_together(tmp_path) -> None:
     Returns:
         None；漏报任一违规项、段名指向错误或混入「未配置」即失败。
     """
-    # 三个互不相关的违规：URL 协议、索引类型枚举、非正数（必填项均已写全）。
-    lines = "dense_index_type = IVF_PQ\nretrieval_k = 0"
+    # 两个互不相关的违规：度量枚举、非正数（必填项均已写全）。
+    lines = "metric_type = DOT\nretrieval_k = 0"
     with pytest.raises(ValueError) as excinfo:
         OntologyConfig(_write_ini(tmp_path, lines, base_url="ftp://x"))
     message = str(excinfo.value)
     assert "ftp" in message
-    assert "IVF_PQ" in message
+    assert "DOT" in message
     assert "retrieval_k" in message
     assert "[ontology]" in message
-    assert "[retrieval]" not in message
     assert "未配置" not in message
 
 
-def test_ivf_probe_exceeds_list_reports_ontology_section(tmp_path) -> None:
-    """验证 IVF_FLAT 下 nprobe > nlist 的违规指向 [ontology] 段。
+def test_invalid_metric_type_reports_enum(tmp_path) -> None:
+    """验证度量方式不在枚举内时报错并列出可选值。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
-        None；core 校验消息段名未被改写时即失败。
+        None；非法度量被接受或可选值缺失即失败。
     """
-    lines = "dense_index_type = IVF_FLAT\nnlist = 4\nnprobe = 8"
+    lines = "metric_type = DOT"
     with pytest.raises(ValueError) as excinfo:
         OntologyConfig(_write_ini(tmp_path, lines))
     message = str(excinfo.value)
-    assert "nprobe" in message
-    assert "[ontology]" in message
-    assert "[retrieval]" not in message
+    assert "metric_type" in message
+    assert "IP" in message
+    assert "COSINE" in message
+    assert "L2" in message
 
 
-def test_lowercase_index_type_normalized(tmp_path) -> None:
-    """验证 dense_index_type 小写输入被归一化为大写并通过校验。
+def test_lowercase_metric_type_normalized(tmp_path) -> None:
+    """验证 metric_type 小写输入被归一化为大写并通过校验。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
         None；小写值被拒绝或未归一化即失败。
     """
-    path = _write_ini(tmp_path, "dense_index_type = flat")
+    path = _write_ini(tmp_path, "metric_type = ip")
     config = OntologyConfig(path)
-    assert config.DENSE_INDEX_TYPE == "FLAT"
+    assert config.METRIC_TYPE == "IP"
 
 
 def test_non_positive_encode_batch_size_raises(tmp_path) -> None:
@@ -222,40 +234,3 @@ def test_non_positive_encode_batch_size_raises(tmp_path) -> None:
         lines = f"encode_batch_size = {value}"
         with pytest.raises(ValueError, match="必须为正数"):
             OntologyConfig(_write_ini(tmp_path, lines))
-
-
-# ===========五、HNSW 索引参数路径==========
-def test_valid_hnsw_config_passes(tmp_path) -> None:
-    """验证 HNSW 索引下合法 hnsw 参数可构造且取到配置值。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；HNSW 路径构造失败或参数未透传即失败。
-    """
-    # 32 与 256 均落在 core 校验合法区间（m ∈ [2, 2048]，ef_construction ∈ [8, 4096]）。
-    lines = "dense_index_type = HNSW\nhnsw_m = 32\nhnsw_ef_construction = 256"
-    config = OntologyConfig(_write_ini(tmp_path, lines))
-    assert config.DENSE_INDEX_TYPE == "HNSW"
-    assert config.HNSW_M == 32
-    assert config.HNSW_EF_CONSTRUCTION == 256
-
-
-def test_invalid_hnsw_ef_construction_reports_ontology_section(tmp_path) -> None:
-    """验证 HNSW 下 ef_construction 低于 core 合法下界时报错且指向 [ontology]。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；core 校验违规未被捕获改写（指向 [retrieval] 或抛错类型
-        不符）即失败——守护 hnsw_m / ef_construction 的传参键名不被改错。
-    """
-    # 4 为正数（不触发本模块正数清单），但低于 core 区间下界 8，
-    # 违规应只来自 core 校验并经段名改写后并入。
-    lines = "dense_index_type = HNSW\nhnsw_ef_construction = 4"
-    with pytest.raises(ValueError) as excinfo:
-        OntologyConfig(_write_ini(tmp_path, lines))
-    message = str(excinfo.value)
-    assert "hnsw_ef_construction" in message
-    assert "[ontology]" in message
-    assert "[retrieval]" not in message

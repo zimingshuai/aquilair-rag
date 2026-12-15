@@ -1,17 +1,17 @@
 """本体元数据 Milvus 集合的字段定义与 Milvus 事实性常量。
 
-主要 Input：无（纯常量表与字段 Schema 构造函数）。
-主要 Output：本体元数据集合的字段列表、检索输出字段白名单与定义字段清单。
+主要 Input：无（纯常量表与字段描述构造函数）。
+主要 Output：本体元数据集合的字段描述列表、检索输出字段白名单与定义字段清单。
 
 本模块是本体元数据集合（第二 Milvus 集合）的集合结构单一事实源：
-字段定义 ``build_ontology_fields()``、混合检索输出字段
+字段描述 ``build_ontology_fields()``、混合检索输出字段
 ``ONTOLOGY_OUTPUT_FIELDS`` 与字段一致性校验基准 ``DEFINITION_FIELDS``
 均定义于此，供存储层（``ontology/store.py``）、元素生成与检索编排
 模块共用；元素类型全集 ``ELEMENT_TYPES`` 是平台协议常量，定义在
 ``ontology/model.py``，本模块引入后一并对外提供。
 """
 
-from pymilvus import DataType, FieldSchema
+from pymilvus import DataType
 
 from core.vector_schema import DENSE_DIM
 
@@ -81,12 +81,16 @@ DEFINITION_FIELDS = (
 )
 
 
-# ===========三、字段 Schema 构造==========
-def build_ontology_fields() -> list[FieldSchema]:
-    """构造本体元数据集合字段 Schema。
+# ===========三、字段描述构造==========
+def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
+    """给出本体元数据集合的字段描述（供 MilvusClient schema 构造）。
+
+    返回 ``(字段名, 类型, add_field 附加参数)`` 三元组列表，由
+    ``ontology/store.py`` 经 ``client.create_schema()`` 与
+    ``schema.add_field(...)`` 逐个构造，字段名/类型/长度保持契约不变。
 
     Returns:
-        字段列表（14 个，顺序即建表顺序）。各字段含义：
+        字段描述列表（14 个，顺序即建表顺序）。各字段含义：
         - ``id``：元素主键 ``<项目ID>:<元素类型>:<引用码>``；
         - ``dense_vector``：检索文本的稠密向量（维度 ``DENSE_DIM``）；
         - ``sparse_vector``：检索文本的稀疏向量；
@@ -103,31 +107,18 @@ def build_ontology_fields() -> list[FieldSchema]:
         - ``timestamp``：写入时间戳（Unix 秒）。
     """
     return [
-        FieldSchema(
-            name="id",
-            dtype=DataType.VARCHAR,
-            is_primary=True,
-            max_length=ID_MAX_LENGTH,
-        ),
-        FieldSchema(name="dense_vector", dtype=DataType.FLOAT_VECTOR, dim=DENSE_DIM),
-        FieldSchema(name="sparse_vector", dtype=DataType.SPARSE_FLOAT_VECTOR),
-        FieldSchema(
-            name="element_type",
-            dtype=DataType.VARCHAR,
-            max_length=ELEMENT_TYPE_MAX_LENGTH,
-        ),
-        FieldSchema(name="ref_code", dtype=DataType.VARCHAR, max_length=REF_CODE_MAX_LENGTH),
-        FieldSchema(name="name", dtype=DataType.VARCHAR, max_length=NAME_MAX_LENGTH),
-        FieldSchema(name="enabled", dtype=DataType.BOOL),
-        FieldSchema(name="model_id", dtype=DataType.VARCHAR, max_length=MODEL_ID_MAX_LENGTH),
-        FieldSchema(name="parent_id", dtype=DataType.VARCHAR, max_length=ID_MAX_LENGTH),
-        FieldSchema(
-            name="search_text",
-            dtype=DataType.VARCHAR,
-            max_length=SEARCH_TEXT_MAX_LENGTH,
-        ),
-        FieldSchema(name="content", dtype=DataType.VARCHAR, max_length=CONTENT_MAX_LENGTH),
-        FieldSchema(name="payload", dtype=DataType.JSON),
-        FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=HASH_MAX_LENGTH),
-        FieldSchema(name="timestamp", dtype=DataType.INT64),
+        ("id", DataType.VARCHAR, {"is_primary": True, "max_length": ID_MAX_LENGTH}),
+        ("dense_vector", DataType.FLOAT_VECTOR, {"dim": DENSE_DIM}),
+        ("sparse_vector", DataType.SPARSE_FLOAT_VECTOR, {}),
+        ("element_type", DataType.VARCHAR, {"max_length": ELEMENT_TYPE_MAX_LENGTH}),
+        ("ref_code", DataType.VARCHAR, {"max_length": REF_CODE_MAX_LENGTH}),
+        ("name", DataType.VARCHAR, {"max_length": NAME_MAX_LENGTH}),
+        ("enabled", DataType.BOOL, {}),
+        ("model_id", DataType.VARCHAR, {"max_length": MODEL_ID_MAX_LENGTH}),
+        ("parent_id", DataType.VARCHAR, {"max_length": ID_MAX_LENGTH}),
+        ("search_text", DataType.VARCHAR, {"max_length": SEARCH_TEXT_MAX_LENGTH}),
+        ("content", DataType.VARCHAR, {"max_length": CONTENT_MAX_LENGTH}),
+        ("payload", DataType.JSON, {}),
+        ("content_hash", DataType.VARCHAR, {"max_length": HASH_MAX_LENGTH}),
+        ("timestamp", DataType.INT64, {}),
     ]

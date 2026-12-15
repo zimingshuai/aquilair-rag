@@ -9,10 +9,8 @@
 ``core/vector_schema.py``；索引固定为：稠密 ``AUTOINDEX``（度量由
 config.ini ``[retrieval] metric_type`` 指定）+ 稀疏
 ``SPARSE_INVERTED_INDEX`` + IP + ``knowledge_id``/``doc_id`` 标量 INVERTED。
-
-说明：``alias`` 属性保留返回连接别名字符串（本体元数据存储层
-``ontology/store.py`` 仍引用该属性），MilvusClient 接口本身不使用连接
-别名；本体侧迁移由后续工作令处理。
+本体元数据集合（``ontology/store.py``）经 ``get_client()`` 复用同一
+MilvusClient。
 """
 
 from pymilvus import MilvusClient
@@ -69,8 +67,6 @@ class VectorStore:
         self.metric_type = config.METRIC_TYPE
         # _client：MilvusClient 实例；注入式替身测试可直接覆盖。
         self._client: MilvusClient | None = None
-        # _alias：连接别名字符串（保留给 ontology/store.py 引用，客户端自身不使用）。
-        self._alias = "rag_default"
 
     def connect(self) -> MilvusClient:
         """连接 Milvus 数据库（幂等：已创建客户端时直接复用）。
@@ -94,15 +90,6 @@ class VectorStore:
             已连接的 ``MilvusClient`` 实例（未连接时自动建立连接）。
         """
         return self.connect()
-
-    @property
-    def alias(self) -> str:
-        """返回连接别名字符串（兼容 ontology/store.py 既有引用）。
-
-        Returns:
-            固定别名 ``rag_default``；MilvusClient 接口不使用连接别名。
-        """
-        return self._alias
 
     def disconnect(self) -> None:
         """断开 Milvus 连接（下次 connect 重新建立）。

@@ -1,10 +1,10 @@
 """验证本体元数据集合的字段定义与常量（纯结构断言，不连 Milvus）。
 
-主要 Input：``ontology.schema`` 的字段构造函数与模块常量。
+主要 Input：``ontology.schema`` 的字段描述构造函数与模块常量。
 主要 Output：字段名顺序、类型、长度、主键与输出字段白名单的验证结果。
 """
 
-from pymilvus import CollectionSchema, DataType
+from pymilvus import DataType, MilvusClient
 
 from core.vector_schema import DENSE_DIM
 from ontology.schema import (
@@ -56,7 +56,16 @@ EXPECTED_VARCHAR_LENGTHS = {
 }
 
 
-# ===========二、字段 Schema 断言==========
+# ===========二、字段描述断言==========
+def _fields_by_name() -> dict:
+    """把字段描述列表转成字段名 → (dtype, kwargs) 的映射。
+
+    Returns:
+        字段名到（类型, add_field 附加参数）的映射。
+    """
+    return {name: (dtype, kwargs) for name, dtype, kwargs in build_ontology_fields()}
+
+
 def test_field_names_and_order_match_spec() -> None:
     """验证字段名与顺序与规格表格完全一致（14 个字段）。
 
@@ -64,7 +73,7 @@ def test_field_names_and_order_match_spec() -> None:
         None；断言失败时由 pytest 报告不一致的字段或顺序。
     """
     fields = build_ontology_fields()
-    assert [(f.name, f.dtype) for f in fields] == EXPECTED_FIELDS
+    assert [(name, dtype) for name, dtype, _ in fields] == EXPECTED_FIELDS
 
 
 def test_id_is_primary_key() -> None:
@@ -73,9 +82,9 @@ def test_id_is_primary_key() -> None:
     Returns:
         None；断言失败说明主键定义丢失。
     """
-    id_field = build_ontology_fields()[0]
-    assert id_field.name == "id"
-    assert id_field.is_primary is True
+    first_name, _, first_kwargs = build_ontology_fields()[0]
+    assert first_name == "id"
+    assert first_kwargs.get("is_primary") is True
 
 
 def test_dense_vector_dim_matches_bge_m3() -> None:
@@ -84,8 +93,8 @@ def test_dense_vector_dim_matches_bge_m3() -> None:
     Returns:
         None；断言失败说明维度与共享常量脱钩。
     """
-    dense_field = next(f for f in build_ontology_fields() if f.name == "dense_vector")
-    assert dense_field.params["dim"] == DENSE_DIM
+    _, dense_kwargs = _fields_by_name()["dense_vector"]
+    assert dense_kwargs["dim"] == DENSE_DIM
 
 
 def test_varchar_max_lengths_match_constants() -> None:
@@ -94,9 +103,9 @@ def test_varchar_max_lengths_match_constants() -> None:
     Returns:
         None；断言失败时由 pytest 报告长度与常量不符的字段。
     """
-    fields_by_name = {f.name: f for f in build_ontology_fields()}
+    fields_by_name = _fields_by_name()
     for name, expected_length in EXPECTED_VARCHAR_LENGTHS.items():
-        assert fields_by_name[name].params["max_length"] == expected_length, name
+        assert fields_by_name[name][1]["max_length"] == expected_length, name
 
 
 def test_payload_is_json_type() -> None:
@@ -105,22 +114,23 @@ def test_payload_is_json_type() -> None:
     Returns:
         None；断言失败说明载荷类型被误定义为其他类型。
     """
-    payload_field = next(f for f in build_ontology_fields() if f.name == "payload")
-    assert payload_field.dtype == DataType.JSON
+    payload_dtype, _ = _fields_by_name()["payload"]
+    assert payload_dtype == DataType.JSON
 
 
-def test_schema_is_valid_collection_schema() -> None:
-    """验证字段列表能构造出合法的 ``CollectionSchema``（含主键且描述非空）。
+def test_fields_feed_milvus_schema() -> None:
+    """验证字段描述可直接经 MilvusClient.create_schema 构造成功。
 
     Returns:
-        None；断言失败说明字段组合无法建表。
+        None；构造失败说明描述形式与 MilvusClient 接口不兼容。
     """
-    schema = CollectionSchema(
-        build_ontology_fields(),
-        description="ontology metadata elements (dense+sparse hybrid)",
-    )
-    primary_fields = [f for f in schema.fields if f.is_primary]
-    assert [f.name for f in primary_fields] == ["id"]
+    fields = build_ontology_fields()
+    schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
+    for field_name, dtype, field_kwargs in fields:
+        schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+    assert [field.name for field in schema.fields] == [name for name, _, _ in fields]
+    primary_fields = [field for field in schema.fields if field.is_primary]
+    assert [field.name for field in primary_fields] == ["id"]
 
 
 # ===========三、常量契约断言==========
@@ -130,7 +140,7 @@ def test_output_fields_are_defined_and_exclude_vectors() -> None:
     Returns:
         None；断言失败说明命中返回字段与集合结构脱节。
     """
-    names = {f.name for f in build_ontology_fields()}
+    names = {name for name, _, _ in build_ontology_fields()}
     for output_field in ONTOLOGY_OUTPUT_FIELDS:
         assert output_field in names, output_field
     assert "search_text" not in ONTOLOGY_OUTPUT_FIELDS
@@ -144,7 +154,7 @@ def test_definition_fields_cover_all_business_columns() -> None:
     Returns:
         None；断言失败说明校验基准与建表字段不一致。
     """
-    names = [f.name for f in build_ontology_fields()]
+    names = [name for name, _, _ in build_ontology_fields()]
     business_names = [
         name
         for name in names

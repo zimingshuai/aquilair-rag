@@ -1,12 +1,14 @@
 """读取并校验本体元数据检索配置（config.ini ``[ontology]`` 段）。
 
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
-主要 Output：包含平台地址、项目标识、Milvus 集合/索引参数与检索
-调参项的 ``OntologyConfig`` 实例。
+主要 Output：包含平台地址、项目标识、Milvus 集合名与检索调参项的
+``OntologyConfig`` 实例。
 
 与 ``base/config.py`` 同构（初始化即校验，fail-fast）：非法值直接抛
 ``ValueError``，不做静默回退。``base/config.py`` 纯代码行余量已尽，
-本段配置独立放在本模块，仅复用其路径常量与 ``.env`` 加载副作用。
+本段配置独立放在本模块，仅复用其路径常量、度量枚举与 ``.env`` 加载
+副作用。索引固定：稠密 ``AUTOINDEX``（度量 ``metric_type``）、稀疏
+``SPARSE_INVERTED_INDEX`` + IP，无索引家族调参项。
 令牌只进内存属性 ``API_TOKEN``，绝不写入日志、异常消息或调试输出；
 令牌为空不属配置期错误（服务其他功能不依赖它），由客户端在使用时检查。
 """
@@ -15,17 +17,14 @@ import configparser
 import os
 
 # base.config：导入即触发 .env 加载（load_dotenv），必须先于令牌读取执行；
-# DEFAULT_CONFIG_PATH：默认配置文件路径，直接复用其常量。
-from base.config import DEFAULT_CONFIG_PATH
-from core.vector_schema import validate_dense_params
+# DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
+# 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
+from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
 
 
 # ===========一、模块常量==========
 # METADATA_API_TOKEN_ENV：本体平台接口令牌的环境变量名。
 METADATA_API_TOKEN_ENV = "RAG_METADATA_API_TOKEN"
-# VALID_ONTOLOGY_INDEX_TYPES：[ontology] dense_index_type 合法取值；
-# 元数据集合规模小，只保留 FLAT / IVF_FLAT / HNSW 三类。
-VALID_ONTOLOGY_INDEX_TYPES = ("FLAT", "IVF_FLAT", "HNSW")
 
 
 # ===========二、配置解析==========
@@ -36,10 +35,9 @@ class OntologyConfig:
         config_file: INI 配置文件路径，默认读取项目根目录的 ``config.ini``。
     Return:
         初始化后通过大写实例属性提供平台地址（``PLATFORM_BASE_URL``）、
-        项目标识（``PROJECT_ID``）、令牌（``API_TOKEN``）、Milvus
-        集合与稠密索引参数（``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME`` /
-        ``DENSE_INDEX_TYPE`` / ``METRIC_TYPE`` / ``NLIST`` / ``NPROBE`` /
-        ``HNSW_*``）、检索调参项（``RETRIEVAL_K`` / ``RECALL_RATIO`` /
+        项目标识（``PROJECT_ID``）、令牌（``API_TOKEN``）、Milvus 集合名
+        （``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密度量
+        （``METRIC_TYPE``）、检索调参项（``RETRIEVAL_K`` / ``RECALL_RATIO`` /
         ``ENCODE_BATCH_SIZE``）与请求超时（``TIMEOUT_SECONDS``）。
 
     平台地址与项目 ID 是必填业务值（只允许配置在 config.ini，代码不内置
@@ -84,30 +82,12 @@ class OntologyConfig:
         self.LEDGER_COLLECTION_NAME = self.cf.get(
             "ontology", "ledger_collection_name", fallback="rag_ontology_ledger"
         )
-        # DENSE_INDEX_TYPE：稠密索引类型（strip 后统一大写）。
-        self.DENSE_INDEX_TYPE = (
-            self.cf.get("ontology", "dense_index_type", fallback="FLAT")
-            .strip()
-            .upper()
-        )
-        # METRIC_TYPE：稠密向量度量（strip 后统一大写）。
+        # METRIC_TYPE：稠密向量度量（strip 后统一大写；稠密索引固定 AUTOINDEX）。
         self.METRIC_TYPE = (
             self.cf.get("ontology", "metric_type", fallback="IP").strip().upper()
         )
 
-        #   3. 索引家族专属参数（数值项统一 getint）
-        # NLIST/NPROBE：仅 IVF_FLAT 生效——聚类中心数与查询簇数。
-        self.NLIST = self.cf.getint("ontology", "nlist", fallback=10)
-        self.NPROBE = self.cf.getint("ontology", "nprobe", fallback=2)
-        # HNSW_M/HNSW_EF_CONSTRUCTION/HNSW_EF：仅 HNSW 生效——建图连接数、
-        # 建图候选队列与查询候选队列。
-        self.HNSW_M = self.cf.getint("ontology", "hnsw_m", fallback=16)
-        self.HNSW_EF_CONSTRUCTION = self.cf.getint(
-            "ontology", "hnsw_ef_construction", fallback=200
-        )
-        self.HNSW_EF = self.cf.getint("ontology", "hnsw_ef", fallback=128)
-
-        #   4. 检索调参项与请求超时
+        #   3. 检索调参项与请求超时
         # RETRIEVAL_K：本体检索默认返回条数。
         self.RETRIEVAL_K = self.cf.getint("ontology", "retrieval_k", fallback=5)
         # RECALL_RATIO：召回放大倍数（粗排候选量 ≈ 返回条数 × 放大倍数）。
@@ -120,7 +100,7 @@ class OntologyConfig:
         # TIMEOUT_SECONDS：平台接口请求超时（秒）。
         self.TIMEOUT_SECONDS = self.cf.getint("ontology", "timeout_seconds", fallback=30)
 
-        #   5. 调参项合法性校验（非法值直接抛错，不静默回退）
+        #   4. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
 
     # ===========三、配置校验==========
@@ -147,25 +127,18 @@ class OntologyConfig:
         #   2. 必填集合名：collection_name 不可为空。
         if not self.COLLECTION_NAME:
             violations.append("[ontology] collection_name 不可为空")
-        #   3. 索引类型枚举：必须在本体集合的三类合法取值内。
-        if self.DENSE_INDEX_TYPE not in VALID_ONTOLOGY_INDEX_TYPES:
+        #   3. 度量方式枚举：必须在 IP / COSINE / L2 内（与全局 [retrieval] 同一份枚举）。
+        if self.METRIC_TYPE not in VALID_METRIC_TYPES:
             violations.append(
-                f"[ontology] dense_index_type={self.DENSE_INDEX_TYPE!r} 非法，"
-                f"可选：{VALID_ONTOLOGY_INDEX_TYPES}"
+                f"[ontology] metric_type={self.METRIC_TYPE!r} 非法，"
+                f"可选：{VALID_METRIC_TYPES}"
             )
-        #   4. 稠密索引参数族：委托 core.vector_schema 按索引类型校验。
-        self._check_dense_params(violations)
-        #   5. 数值项：全部必须为正数（与当前索引类型无关）。
+        #   4. 数值项：全部必须为正数。
         positive_items = (
             ("retrieval_k", self.RETRIEVAL_K),
             ("recall_ratio", self.RECALL_RATIO),
             ("encode_batch_size", self.ENCODE_BATCH_SIZE),
             ("timeout_seconds", self.TIMEOUT_SECONDS),
-            ("nlist", self.NLIST),
-            ("nprobe", self.NPROBE),
-            ("hnsw_m", self.HNSW_M),
-            ("hnsw_ef_construction", self.HNSW_EF_CONSTRUCTION),
-            ("hnsw_ef", self.HNSW_EF),
         )
         for field, value in positive_items:
             if value <= 0:
@@ -174,37 +147,6 @@ class OntologyConfig:
         if violations:
             raise ValueError(
                 "config.ini 配置非法，请修正后重启：\n- " + "\n- ".join(violations)
-            )
-
-    def _check_dense_params(self, violations: list[str]) -> None:
-        """委托 ``core.vector_schema`` 校验稠密索引参数并改写段名。
-
-        ``validate_dense_params`` 的异常消息固定指向 ``[retrieval]`` 段，
-        而本段名为 ``[ontology]``——捕获后把段名替换为本段名再并入违规
-        清单，避免错误消息指向错误的配置段。FLAT 无家族专属参数，
-        对应参数不传（即 None）；IVF_FLAT 传 nlist/nprobe，HNSW 传
-        hnsw_m/ef_construction。
-
-        Args:
-            violations: 累积违规描述的列表（原地追加）。
-        Returns:
-            None。
-        """
-        # family_params：按索引类型决定传入的家族专属参数（FLAT 为空 = 全 None）。
-        family_params: dict = {}
-        if self.DENSE_INDEX_TYPE == "IVF_FLAT":
-            family_params = {"nlist": self.NLIST, "nprobe": self.NPROBE}
-        elif self.DENSE_INDEX_TYPE == "HNSW":
-            family_params = {
-                "hnsw_m": self.HNSW_M,
-                "ef_construction": self.HNSW_EF_CONSTRUCTION,
-            }
-        try:
-            validate_dense_params(self.DENSE_INDEX_TYPE, self.METRIC_TYPE, **family_params)
-        except ValueError as exc:
-            # 段名改写：core 校验消息固定写 [retrieval]，替换为本段名 [ontology]。
-            violations.append(
-                str(exc).replace("config.ini [retrieval]", "config.ini [ontology]")
             )
 
 
@@ -216,16 +158,7 @@ if __name__ == "__main__":
     print("项目 ID:", config.PROJECT_ID)
     print("Milvus 集合:", config.COLLECTION_NAME)
     print("Milvus 账本集合:", config.LEDGER_COLLECTION_NAME)
-    print("索引类型 / 度量:", config.DENSE_INDEX_TYPE, "/", config.METRIC_TYPE)
-    print("IVF 参数 nlist / nprobe:", config.NLIST, "/", config.NPROBE)
-    print(
-        "HNSW 参数 m / ef_construction / ef:",
-        config.HNSW_M,
-        "/",
-        config.HNSW_EF_CONSTRUCTION,
-        "/",
-        config.HNSW_EF,
-    )
+    print("稠密度量:", config.METRIC_TYPE)
     print("检索参数 k / 召回放大:", config.RETRIEVAL_K, "/", config.RECALL_RATIO)
     print("编码批大小:", config.ENCODE_BATCH_SIZE)
     print("请求超时（秒）:", config.TIMEOUT_SECONDS)

@@ -412,8 +412,8 @@ def test_module_compiles_with_standalone_import() -> None:
     """
     assert isinstance(vs_mod.vector_store, VectorStore)
     assert vs_mod.vector_store._client is None
-    # alias 属性保留：ontology/store.py 仍引用（后续工作令迁移本体侧）。
-    assert vs_mod.vector_store.alias == "rag_default"
+    # alias 属性已随本体侧迁移删除（共享客户端统一走 get_client()）。
+    assert not hasattr(vs_mod.vector_store, "alias")
 
 
 def test_singleton_uses_project_config() -> None:
