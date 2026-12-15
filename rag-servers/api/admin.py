@@ -103,7 +103,7 @@ class KnowledgeBaseCreate(BaseModel):
 
     # kb_id：知识库唯一标识；禁止路径分隔符与首尾空白（要进对象键）。
     kb_id: str = Field(min_length=1)
-    # name：知识库名称（账本 knowledge_base.name 非空约束）。
+    # name：知识库名称（仅随信封回显；账本行不落名称字段，登记行按 kb_id 标识）。
     name: str = Field(min_length=1)
     # description：可选说明；缺省登记为默认描述。
     description: str | None = None
