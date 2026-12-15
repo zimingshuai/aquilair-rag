@@ -1,15 +1,16 @@
 """本体元数据管理端点：触发同步、查询模型状态与列举/查询单个元素。
 
-主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、模型状态
-查询、元素列举（类型 / 关键字 / 停用开关 / 条数上限）与单元素引用码。
-主要 Output：§8.3 统一信封——同步触发回执、本体模型行、精简元素列表与
-元素全量账本行。
+主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、模型
+状态查询（支持全部项目聚合或单项目过滤）、元素列举（类型 / 关键字 /
+项目 / 停用开关 / 条数上限）与单元素引用码（可带项目限定）。
+主要 Output：§8.3 统一信封——同步触发回执、本体模型账本行（聚合列表
+或单项目行）、精简元素列表（带来源项目 model_id）与元素全量账本行。
 
-职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体同步
-的唯一写入链路是 ``ontology/indexer.py``（拉取→校验→编码→写 Milvus→写
-账本），管理接口只投递同步意图并立即返回；模型与元素读取全部委托
-``ontology/ledger`` 账本（Milvus）。查询失败返回明确错误码并记日志，
-不吞异常返回空数据冒充成功。
+职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体
+同步的唯一写入链路是 ``ontology/indexer.py``（逐项目：拉取→校验→编码
+→写 Milvus→写账本），管理接口只投递同步意图并立即返回；模型与元素
+读取全部委托 ``ontology/ledger`` 账本（Milvus）。查询失败返回明确错误
+码并记日志，不吞异常返回空数据冒充成功。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。触发式同步
 把 ``OntologyIndexer.sync`` 放进后台守护线程后立即返回，进度经模型状态
@@ -42,9 +43,18 @@ _ONTOLOGY_SYNC_LOCK = threading.Lock()
 MAX_LIST_LIMIT = 200
 # DEFAULT_LIST_LIMIT：元素列举默认返回条数。
 DEFAULT_LIST_LIMIT = 50
-# LIST_ELEMENT_FIELDS：元素列举返回的精简字段——可读全文与结构化载荷走
-# 详情端点获取，避免列表响应过大。
-LIST_ELEMENT_FIELDS = ("id", "element_type", "ref_code", "name", "enabled", "parent_id")
+# LIST_ELEMENT_FIELDS：元素列举返回的精简字段——model_id 标注来源项目
+# （多项目部署下区分来源），可读全文与结构化载荷走详情端点获取，
+# 避免列表响应过大。
+LIST_ELEMENT_FIELDS = (
+    "id",
+    "model_id",
+    "element_type",
+    "ref_code",
+    "name",
+    "enabled",
+    "parent_id",
+)
 
 
 # ===========二、依赖惰性构造==========
@@ -121,18 +131,17 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
             return error(409, "已有一轮本体同步在执行，请稍后再触发")
 
         def _run() -> None:
-            """后台执行一轮本体同步并保证释放互斥锁（异常只进日志）。"""
+            """后台执行一轮本体同步（全部配置项目）并保证释放互斥锁（异常只进日志）。"""
             try:
-                counters = _get_indexer().sync(force=force)
+                summary = _get_indexer().sync(force=force)
                 logger.info(
-                    "====触发式本体同步完成==: 项目 %s，统计 %s",
-                    ontology_config.PROJECT_ID,
-                    counters,
+                    "====触发式本体同步完成==: 成功 %s 个项目，失败 %s 个，汇总 %s",
+                    len(summary.get("results", [])),
+                    len(summary.get("failures", {})),
+                    summary,
                 )
             except Exception:
-                logger.exception(
-                    "====触发式本体同步失败==: 项目 %s", ontology_config.PROJECT_ID
-                )
+                logger.exception("====触发式本体同步失败==: 配置项目 %s", ontology_config.PROJECT_IDS)
             finally:
                 _ONTOLOGY_SYNC_LOCK.release()
 
@@ -148,22 +157,37 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         )
 
     @router.get("/api/ontology/model", response_model=None)
-    def get_ontology_model() -> dict | JSONResponse:
-        """查询本体模型的最新同步状态。
+    def get_ontology_model(project_id: str | None = None) -> dict | JSONResponse:
+        """查询本体模型的最新同步状态（全部配置项目聚合或单项目过滤）。
 
+        Args:
+            project_id: 可选项目过滤；须在配置项目列表内（非法 400）。
+                未提供时返回全部项目账本行（可为空列表），提供时单项目
+                语义与旧版一致（无账本行返回 404）。
         Returns:
-            成功信封携带模型账本行；尚未同步返回 404；账本查询失败 500。
+            未提供 project_id：成功信封携带 ``{projects: [账本行...], count}``；
+            提供 project_id：成功信封携带单个账本行；尚未同步 404；
+            账本查询失败 500。
         """
-        try:
-            model_row = _get_ledger().get_model(ontology_config.PROJECT_ID)
-        except Exception:
-            logger.exception(
-                "====本体模型状态查询失败==: 项目 %s", ontology_config.PROJECT_ID
+        if project_id is not None and project_id not in ontology_config.PROJECT_IDS:
+            return error(
+                400,
+                f"project_id={project_id!r} 非法，可选：{', '.join(ontology_config.PROJECT_IDS)}",
             )
+        try:
+            if project_id is not None:
+                model_row = _get_ledger().get_model(project_id)
+            else:
+                model_rows = _get_ledger().list_models()
+        except Exception:
+            logger.exception("====本体模型状态查询失败==: 配置项目 %s", ontology_config.PROJECT_IDS)
             return error(500, "本体模型状态查询失败，请检查 Milvus 可用性")
-        if model_row is None:
-            return error(404, "本体模型尚未同步")
-        return ok(model_row)
+        if project_id is not None:
+            if model_row is None:
+                return error(404, f"本体模型尚未同步: {project_id}")
+            return ok(model_row)
+        # 聚合视图：全部项目账本行按主键升序（空列表表示尚无任何项目同步）。
+        return ok({"projects": model_rows, "count": len(model_rows)})
 
     @router.get("/api/ontology/elements", response_model=None)
     def list_ontology_elements(
@@ -171,8 +195,9 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         keyword: str | None = None,
         include_disabled: bool = False,
         limit: int = DEFAULT_LIST_LIMIT,
+        project_id: str | None = None,
     ) -> dict | JSONResponse:
-        """列举本体元素（精简字段，可按类型与关键字过滤）。
+        """列举本体元素（精简字段，可按类型、项目与关键字过滤）。
 
         Args:
             element_type: 可选元素类型过滤（须为 ``ELEMENT_TYPES`` 之一）。
@@ -180,18 +205,26 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 的元素才会返回。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
             limit: 返回条数上限，1~``MAX_LIST_LIMIT``。
+            project_id: 可选项目过滤（须在配置项目列表内，非法 400）；
+                未提供时列举全部配置项目。
         Returns:
             成功信封携带 ``{model_id, total, elements}``（total 为返回条
-            数）；参数非法 400；账本查询失败 500。
+            数；model_id 为指定的项目或主项目；elements 每项带 model_id
+            标注来源项目）；参数非法 400；账本查询失败 500。
         """
-        #   1. 参数校验：元素类型须在全集内，条数须在防御上限内。
+        #   1. 参数校验：元素类型须在全集内、项目须在配置列表内，条数须在防御上限内。
         if element_type is not None and element_type not in ELEMENT_TYPES:
             return error(400, f"element_type 非法，可选：{', '.join(ELEMENT_TYPES)}")
+        if project_id is not None and project_id not in ontology_config.PROJECT_IDS:
+            return error(
+                400,
+                f"project_id={project_id!r} 非法，可选：{', '.join(ontology_config.PROJECT_IDS)}",
+            )
         if limit < 1 or limit > MAX_LIST_LIMIT:
             return error(400, f"limit 必须在 1~{MAX_LIST_LIMIT} 之间")
         try:
             elements = _get_ledger().list_elements(
-                ontology_config.PROJECT_ID,
+                project_id,
                 element_type=element_type,
                 include_disabled=include_disabled,
             )
@@ -212,36 +245,48 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
             ]
         except Exception:
             logger.exception(
-                "====本体元素列表查询失败==: 项目 %s", ontology_config.PROJECT_ID
+                "====本体元素列表查询失败==: 项目 %s", project_id or ontology_config.PROJECT_ID
             )
             return error(500, "本体元素列表查询失败，请检查 Milvus 可用性")
         return ok(
             {
-                "model_id": ontology_config.PROJECT_ID,
+                "model_id": project_id or ontology_config.PROJECT_ID,
                 "total": len(summary),
                 "elements": summary,
             }
         )
 
     @router.get("/api/ontology/elements/{ref_code}", response_model=None)
-    def get_ontology_element(ref_code: str) -> dict | JSONResponse:
-        """按引用码查询单个本体元素的全量账本行。
+    def get_ontology_element(
+        ref_code: str, project_id: str | None = None
+    ) -> dict | JSONResponse:
+        """按引用码查询单个本体元素的全量账本行（可带项目限定）。
 
         Args:
             ref_code: 平台稳定引用标识（先去首尾空白再查询）。
+            project_id: 可选项目过滤（须在配置项目列表内，非法 400）；
+                未提供时跨全部配置项目查询，引用码命中多个项目时 400
+                （消息列出命中的项目，需带 project_id 重试）。
         Returns:
-            成功信封携带完整账本行（含可读全文与结构化载荷）；不存在 404；
-            账本查询失败 500。
+            成功信封携带完整账本行（含可读全文与结构化载荷）；不存在
+            404；引用码歧义或参数非法 400；账本查询失败 500。
         """
+        if project_id is not None and project_id not in ontology_config.PROJECT_IDS:
+            return error(
+                400,
+                f"project_id={project_id!r} 非法，可选：{', '.join(ontology_config.PROJECT_IDS)}",
+            )
         try:
             # ref_code 进路径可能带空白：去首尾后再作为精确查询键。
-            element = _get_ledger().get_element(
-                ontology_config.PROJECT_ID, ref_code.strip()
-            )
+            element = _get_ledger().get_element(project_id, ref_code.strip())
+        except ValueError as exc:
+            # 账本对跨项目歧义引用码抛 ValueError：按参数问题返回 400。
+            logger.warning("====本体元素详情引用码歧义==: 引用码 %s，原因 %s", ref_code, exc)
+            return error(400, str(exc))
         except Exception:
             logger.exception(
                 "====本体元素详情查询失败==: 项目 %s，引用码 %s",
-                ontology_config.PROJECT_ID,
+                project_id or ontology_config.PROJECT_ID,
                 ref_code,
             )
             return error(500, "本体元素详情查询失败，请检查 Milvus 可用性")

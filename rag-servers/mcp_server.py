@@ -7,8 +7,9 @@ Claude Desktop 等）。
 
 门面同时暴露两类能力：供应链国标文档库（search_knowledge 等工具，
 共用 ``rag_system`` 检索底座）与本体管理平台工作区模型的元数据检索
-（search_ontology 等三工具，委托 ``ontology.retriever`` 编排层，检索
-范围限定 ``[ontology] project_id`` 指定的本体项目）。
+（search_ontology 等三工具，委托 ``ontology.retriever`` 编排层，默认
+检索 ``[ontology] project_ids`` 全部项目，可用 ``project_id`` 参数限定
+单一项目）。
 
 依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``rag_system``
 检索底座共用同一文档账本（``document_ledger``），同一知识库双门面暴露；
@@ -59,13 +60,8 @@ DEFAULT_ONTOLOGY_LIST_LIMIT = 50
 # LIST_DOC_FIELDS：list_documents 输出字段白名单——对 LLM 有用的最小集，
 # etag/content_hash/object_key 等内部字段不进工具结果。
 LIST_DOC_FIELDS = (
-    "id",
-    "title",
-    "file_type",
-    "status",
-    "chunk_count",
-    "error_msg",
-    "updated_at",
+    "id", "title", "file_type", "status",
+    "chunk_count", "error_msg", "updated_at",
 )
 # TOOL_NAMES：MCP 门面暴露的全部工具名——health 回显与启动日志共用，
 # 避免多处硬编码工具清单与数量。
@@ -192,6 +188,23 @@ def _element_type_error(element_type: str | None) -> str | None:
     return None
 
 
+def _project_id_error(project_id: str | None) -> str | None:
+    """校验本体工具的项目过滤参数，非法时返回错误消息文本。
+
+    Args:
+        project_id: 工具入参的项目 ID；None 表示不限定项目（检索全部
+            已配置项目）。
+    Returns:
+        非法时的错误消息（列出已配置项目）；合法或未传返回 None。
+    """
+    if project_id is None or project_id in ontology_config.PROJECT_IDS:
+        return None
+    return (
+        f"project_id={project_id!r} 不在本体配置项目内，"
+        f"可选：{ontology_config.PROJECT_IDS}"
+    )
+
+
 # ===========三、工具实现（独立于注册，便于单测）==========
 def _search_impl(
     query: str, top_k: int = 3, score_threshold: float = 0.0, doc_id: str | None = None
@@ -266,6 +279,7 @@ def _search_ontology_impl(
     element_type: str | None = None,
     score_threshold: float = 0.0,
     include_disabled: bool = False,
+    project_id: str | None = None,
 ) -> dict:
     """本体检索实现：校验与钳制参数 → 委托本体检索编排层。
 
@@ -275,13 +289,16 @@ def _search_ontology_impl(
         element_type: 可选元素类型过滤（单值，转单元素列表透传）。
         score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
         include_disabled: 是否包含已停用元素。
+        project_id: 可选项目过滤（须在配置项目内）；None 检索全部项目。
     Returns:
-        ``{model_id, query, count, elements}``；elements 为本体元素
-        records（含 score/score_source/content/payload）。
+        ``{model_id, query, count, elements}``；model_id 为指定的项目或
+        主项目（未指定时），elements 为本体元素 records（含 score/
+        score_source/model_id/content/payload）。
     """
     if not query or not query.strip():
         return {"error": "query 不能为空"}
-    error = _element_type_error(element_type)
+    # error：元素类型与项目过滤两项校验（非法时返回首个错误消息）。
+    error = _element_type_error(element_type) or _project_id_error(project_id)
     if error:
         return {"error": error}
     top_k = min(max(int(top_k), 1), MAX_TOP_K)
@@ -292,9 +309,10 @@ def _search_ontology_impl(
         element_types=[element_type] if element_type else None,
         include_disabled=include_disabled,
         score_threshold=threshold if threshold > 0 else None,
+        project_id=project_id,
     )
     return {
-        "model_id": ontology_config.PROJECT_ID,
+        "model_id": project_id or ontology_config.PROJECT_ID,
         "query": query,
         "count": len(records),
         "elements": records,
@@ -306,6 +324,7 @@ def _list_ontology_elements_impl(
     keyword: str | None = None,
     include_disabled: bool = False,
     limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
+    project_id: str | None = None,
 ) -> dict:
     """本体元素列举实现：校验与钳制参数 → 委托账本精确列举。
 
@@ -314,11 +333,14 @@ def _list_ontology_elements_impl(
         keyword: 可选关键字，按名称或引用码包含匹配（不区分大小写）。
         include_disabled: 是否包含已停用元素。
         limit: 返回条数上限（钳制 1~MAX_ONTOLOGY_LIST_LIMIT）。
+        project_id: 可选项目过滤（须在配置项目内）；None 列举全部项目。
     Returns:
-        ``{model_id, count, elements}``；count 为 0 时追加 hint 提示
-        本体元数据可能尚未同步。
+        ``{model_id, count, elements}``；model_id 为指定的项目或主项目
+        （未指定时），每条元素带 model_id 标注来源项目；count 为 0 时
+        追加 hint 提示本体元数据可能尚未同步。
     """
-    error = _element_type_error(element_type)
+    # error：元素类型与项目过滤两项校验（非法时返回首个错误消息）。
+    error = _element_type_error(element_type) or _project_id_error(project_id)
     if error:
         return {"error": error}
     limit = min(max(int(limit), 1), MAX_ONTOLOGY_LIST_LIMIT)
@@ -327,9 +349,10 @@ def _list_ontology_elements_impl(
         include_disabled=include_disabled,
         keyword=keyword,
         limit=limit,
+        project_id=project_id,
     )
     result = {
-        "model_id": ontology_config.PROJECT_ID,
+        "model_id": project_id or ontology_config.PROJECT_ID,
         "count": len(elements),
         "elements": elements,
     }
@@ -338,18 +361,27 @@ def _list_ontology_elements_impl(
     return result
 
 
-def _get_ontology_element_impl(ref_code: str) -> dict:
+def _get_ontology_element_impl(ref_code: str, project_id: str | None = None) -> dict:
     """本体单元素详情实现：按引用码查账本，未命中返回结构化 error。
 
     Args:
         ref_code: 平台稳定引用标识（去空白后查询）。
+        project_id: 可选项目过滤（须在配置项目内）；None 跨全部项目查询
+            （引用码在多个项目命中时返回歧义 error）。
     Returns:
-        账本元素行字典（含 content/search_text/payload）；未知引用码
-        返回结构化 error。
+        账本元素行字典（含 content/search_text/payload）；未知引用码或
+        引用码歧义返回结构化 error。
     """
     if not ref_code or not str(ref_code).strip():
         return {"error": "ref_code 不能为空"}
-    element = _get_ontology_retriever().get_element(str(ref_code).strip())
+    error = _project_id_error(project_id)
+    if error:
+        return {"error": error}
+    try:
+        element = _get_ontology_retriever().get_element(str(ref_code).strip(), project_id)
+    except ValueError as exc:
+        # 账本对跨项目歧义引用码抛 ValueError：转结构化 error 供模型自纠。
+        return {"error": str(exc)}
     if element is None:
         return {"error": f"元素不存在: {ref_code}"}
     return element
@@ -426,6 +458,7 @@ def search_ontology(
     element_type: str | None = None,
     score_threshold: float = 0.0,
     include_disabled: bool = False,
+    project_id: str | None = None,
 ) -> dict:
     """在本体元数据中语义检索本体平台的模型定义（动作、函数等七类元素）。
 
@@ -442,6 +475,8 @@ def search_ontology(
             relation/rule/action/algorithm/function 之一。
         score_threshold: 相关度阈值 0~1，低于阈值的元素被丢弃。
         include_disabled: 是否包含已停用元素，默认仅返回启用元素。
+        project_id: 可选，限定某一个本体项目；缺省检索全部已配置项目
+            （结果中每条元素的 model_id 标注其来源项目）。
     """
     return _safe_call(
         "search_ontology",
@@ -451,6 +486,7 @@ def search_ontology(
         element_type=element_type,
         score_threshold=score_threshold,
         include_disabled=include_disabled,
+        project_id=project_id,
     )
 
 
@@ -460,6 +496,7 @@ def list_ontology_elements(
     keyword: str | None = None,
     include_disabled: bool = False,
     limit: int = DEFAULT_ONTOLOGY_LIST_LIMIT,
+    project_id: str | None = None,
 ) -> dict:
     """按类型精确列举本体元素（不走向量检索），用于摸清库内定义清单。
 
@@ -473,6 +510,7 @@ def list_ontology_elements(
         keyword: 可选，按名称或引用码包含匹配（不区分大小写）。
         include_disabled: 是否包含已停用元素，默认仅返回启用元素。
         limit: 返回条数上限，默认 50，最大 200。
+        project_id: 可选，限定某一个本体项目；缺省列举全部已配置项目。
     """
     return _safe_call(
         "list_ontology_elements",
@@ -481,19 +519,26 @@ def list_ontology_elements(
         keyword=keyword,
         include_disabled=include_disabled,
         limit=limit,
+        project_id=project_id,
     )
 
 
 @mcp.tool(structured_output=False)
-def get_ontology_element(ref_code: str) -> dict:
+def get_ontology_element(ref_code: str, project_id: str | None = None) -> dict:
     """按引用码精确取单个本体元素的完整信息（含可读全文与结构化定义）。
 
     Args:
         ref_code: 平台稳定引用标识（由 list_ontology_elements 或
             search_ontology 结果中的 ref_code 获得）。
+        project_id: 可选，限定引用码所属的本体项目；缺省跨全部已配置
+            项目查询——同一引用码在多个项目存在时返回歧义 error，
+            此时需带 project_id 重试。
     """
     return _safe_call(
-        "get_ontology_element", _get_ontology_element_impl, ref_code=ref_code
+        "get_ontology_element",
+        _get_ontology_element_impl,
+        ref_code=ref_code,
+        project_id=project_id,
     )
 
 
@@ -514,7 +559,7 @@ def main() -> None:
         "====MCP 服务启动==: transport=%s 默认知识库=%s 本体项目=%s 工具=%s",
         config.MCP_TRANSPORT,
         DEFAULT_KNOWLEDGE_ID,
-        ontology_config.PROJECT_ID,
+        ",".join(ontology_config.PROJECT_IDS),
         len(TOOL_NAMES),
     )
     if config.MCP_TRANSPORT in (
@@ -530,11 +575,7 @@ def main() -> None:
     if config.MCP_TRANSPORT == "stdio":
         mcp.run(transport="stdio")
     else:
-        mcp.run(
-            transport=config.MCP_TRANSPORT,
-            host=config.MCP_HOST,
-            port=config.MCP_PORT,
-        )
+        mcp.run(transport=config.MCP_TRANSPORT, host=config.MCP_HOST, port=config.MCP_PORT)
 
 
 if __name__ == "__main__":

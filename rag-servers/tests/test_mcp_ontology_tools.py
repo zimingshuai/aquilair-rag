@@ -35,7 +35,7 @@ class _StubRetriever:
         # 用于断言工具实现向检索器透传的参数。
         self.search_calls: list[dict] = []
         self.list_calls: list[dict] = []
-        self.get_calls: list[str] = []
+        self.get_calls: list[tuple] = []
         self._records = records  # search 的预设返回
         self._elements = elements  # list_elements 的预设返回
         self._element = element  # get_element 的预设返回（None = 未命中）
@@ -48,6 +48,7 @@ class _StubRetriever:
         element_types=None,
         include_disabled=False,
         score_threshold=None,
+        project_id=None,
     ):
         """记录调用参数并按预设返回或抛异常。
 
@@ -57,6 +58,7 @@ class _StubRetriever:
             element_types: 元素类型过滤列表。
             include_disabled: 是否包含停用元素。
             score_threshold: 分数阈值。
+            project_id: 项目过滤（None = 全部配置项目）。
         Returns:
             预设 records 列表（浅拷贝）。
         """
@@ -67,6 +69,7 @@ class _StubRetriever:
                 "element_types": element_types,
                 "include_disabled": include_disabled,
                 "score_threshold": score_threshold,
+                "project_id": project_id,
             }
         )
         if self._error is not None:
@@ -74,7 +77,12 @@ class _StubRetriever:
         return list(self._records) if self._records is not None else []
 
     def list_elements(
-        self, element_type=None, include_disabled=False, keyword=None, limit=None
+        self,
+        element_type=None,
+        include_disabled=False,
+        keyword=None,
+        limit=None,
+        project_id=None,
     ):
         """记录调用参数并返回预设列举结果。
 
@@ -83,6 +91,7 @@ class _StubRetriever:
             include_disabled: 是否包含停用元素。
             keyword: 名称/引用码关键字。
             limit: 返回条数上限。
+            project_id: 项目过滤（None = 全部配置项目）。
         Returns:
             预设 elements 列表（浅拷贝）。
         """
@@ -92,19 +101,21 @@ class _StubRetriever:
                 "include_disabled": include_disabled,
                 "keyword": keyword,
                 "limit": limit,
+                "project_id": project_id,
             }
         )
         return list(self._elements) if self._elements is not None else []
 
-    def get_element(self, ref_code):
-        """记录引用码并返回预设元素行。
+    def get_element(self, ref_code, project_id=None):
+        """记录引用码与项目过滤并返回预设元素行。
 
         Args:
             ref_code: 平台稳定引用标识。
+            project_id: 项目过滤（None = 跨项目查询）。
         Returns:
             预设元素行字典或 None。
         """
-        self.get_calls.append(ref_code)
+        self.get_calls.append((ref_code, project_id))
         return self._element
 
 
@@ -358,8 +369,8 @@ def test_get_ontology_element_found_and_missing(stub_retriever) -> None:
     stub_retriever._element = row
     found = mcp_server.get_ontology_element("  fn.fake_price  ")
     assert found == row
-    # 去空白后的引用码透传给检索器。
-    assert stub_retriever.get_calls == ["fn.fake_price"]
+    # 去空白后的引用码透传给检索器（未指定项目 = None 跨项目查询）。
+    assert stub_retriever.get_calls == [("fn.fake_price", None)]
 
     stub_retriever._element = None
     missing = mcp_server.get_ontology_element("fn.nope")
@@ -448,3 +459,76 @@ def test_health_and_instructions_cover_ontology_tools() -> None:
     assert len(result["tools"]) == 7
     for tool_name in ("search_ontology", "list_ontology_elements", "get_ontology_element"):
         assert tool_name in mcp_server.mcp.instructions
+
+
+# ===========六、project_id 维度（多项目支持）==========
+def test_search_ontology_project_id_passthrough_and_validation(stub_retriever) -> None:
+    """验证 search_ontology 的 project_id 透传、非法校验与顶层字段。
+
+    Args:
+        stub_retriever: 替身检索器夹具。
+    Returns:
+        None；透传缺失、非法值穿透或顶层字段不符即失败。
+    """
+    config = mcp_server.ontology_config
+    stub_retriever._records = [_ontology_record()]
+    result = mcp_server.search_ontology("查询", project_id=config.PROJECT_ID)
+    assert stub_retriever.search_calls[0]["project_id"] == config.PROJECT_ID
+    assert result["model_id"] == config.PROJECT_ID
+    # 非法项目：返回结构化 error 且不触发检索器。
+    result = mcp_server.search_ontology("查询", project_id="not-configured")
+    assert "error" in result
+    assert "not-configured" in result["error"]
+    assert config.PROJECT_ID in result["error"]  # 错误消息列出可选项目
+    assert len(stub_retriever.search_calls) == 1  # 非法调用未透传
+
+
+def test_list_ontology_elements_project_id_passthrough_and_validation(stub_retriever) -> None:
+    """验证 list_ontology_elements 的 project_id 透传、非法校验与顶层字段。
+
+    Args:
+        stub_retriever: 替身检索器夹具。
+    Returns:
+        None；透传缺失、非法值穿透或顶层字段不符即失败。
+    """
+    config = mcp_server.ontology_config
+    stub_retriever._elements = [{"id": "r1", "model_id": config.PROJECT_ID}]
+    result = mcp_server.list_ontology_elements(project_id=config.PROJECT_ID, limit=5)
+    assert stub_retriever.list_calls[0]["project_id"] == config.PROJECT_ID
+    assert result["model_id"] == config.PROJECT_ID
+    result = mcp_server.list_ontology_elements(project_id="not-configured")
+    assert "error" in result
+    assert not stub_retriever.list_calls[1:]  # 非法调用未透传
+
+
+def test_get_ontology_element_project_id_passthrough_and_validation(stub_retriever) -> None:
+    """验证 get_ontology_element 的 project_id 透传、非法校验与歧义转 error。
+
+    Args:
+        stub_retriever: 替身检索器夹具。
+    Returns:
+        None；透传缺失、非法值穿透或歧义未转 error 即失败。
+    """
+    config = mcp_server.ontology_config
+    stub_retriever._element = _ontology_element()
+    found = mcp_server.get_ontology_element("fn.fake_price", project_id=config.PROJECT_ID)
+    assert stub_retriever.get_calls == [("fn.fake_price", config.PROJECT_ID)]
+    assert found == _ontology_element()
+    # 非法项目：返回结构化 error 且不触发检索器。
+    result = mcp_server.get_ontology_element("fn.fake_price", project_id="not-configured")
+    assert "error" in result
+    assert len(stub_retriever.get_calls) == 1
+    # 检索器对跨项目歧义抛 ValueError：工具层转为结构化 error。
+    stub_retriever._error = ValueError(
+        "引用码 'fn.fake_price' 在多个项目存在，请指定 project_id 后查询"
+    )
+
+    def _raise(ref_code, project_id=None):
+        """替身 get_element：抛出歧义 ValueError 模拟账本行为。"""
+        stub_retriever.get_calls.append((ref_code, project_id))
+        raise stub_retriever._error
+
+    stub_retriever.get_element = _raise
+    result = mcp_server.get_ontology_element("fn.fake_price")
+    assert "error" in result
+    assert "多个项目" in result["error"]

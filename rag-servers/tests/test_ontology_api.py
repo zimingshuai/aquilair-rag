@@ -22,82 +22,17 @@ import api.ontology as ontology_mod
 from api.admin import create_admin_app
 from api.envelope import AdminAuthError, auth_failure, error, ok
 from api.ontology import LIST_ELEMENT_FIELDS, MAX_LIST_LIMIT
-from ontology.schema import ELEMENT_TYPES
-
-# _ENDPOINTS：四个本体端点的方法与路径（鉴权与可达性用例共用）。
-_ENDPOINTS = (
-    ("post", "/api/ontology/sync"),
-    ("get", "/api/ontology/model"),
-    ("get", "/api/ontology/elements"),
-    ("get", "/api/ontology/elements/ref-1"),
+from ontology_api_fakes import (
+    _ENDPOINTS,
+    _StubIndexer,
+    _StubLedger,
+    _auth_header,
+    _element_row,
+    _install_indexer,
+    _install_ledger,
+    _model_row,
 )
-
-
-# ===========一、替身与测试辅助==========
-class _StubLedger:
-    """OntologyLedger 替身：记录调用参数并按预设返回或抛异常。"""
-
-    def __init__(self, model_row=None, elements=None, element=None, exc=None):
-        """按用例需要预设各方法返回值或统一异常。
-
-        Args:
-            model_row: get_model 的预设返回（None 表示无记录）。
-            elements: list_elements 的预设返回列表。
-            element: get_element 的预设返回（None 表示不存在）。
-            exc: 非空时三个方法一律抛出该异常（模拟账本故障）。
-        """
-        self.model_row = model_row        # get_model 的预设返回
-        self.elements = elements if elements is not None else []  # list_elements 预设
-        self.element = element            # get_element 的预设返回
-        self.exc = exc                    # 统一故障异常（非空即抛）
-        self.model_calls = []             # get_model 收到的 model_id 列表
-        self.list_calls = []              # list_elements 收到的参数三元组
-        self.element_calls = []           # get_element 收到的 (model_id, ref_code)
-
-    def get_model(self, model_id):
-        self.model_calls.append(model_id)
-        if self.exc is not None:
-            raise self.exc
-        # 模拟真实账本：每次返回新副本（端点不再剔除任何字段）。
-        return dict(self.model_row) if self.model_row is not None else None
-
-    def list_elements(self, model_id, element_type=None, include_disabled=False):
-        self.list_calls.append((model_id, element_type, include_disabled))
-        if self.exc is not None:
-            raise self.exc
-        # 模拟真实账本：按类型与停用开关过滤（端点不做类型过滤）。
-        return [
-            row
-            for row in self.elements
-            if (element_type is None or row["element_type"] == element_type)
-            and (include_disabled or row["enabled"])
-        ]
-
-    def get_element(self, model_id, ref_code):
-        self.element_calls.append((model_id, ref_code))
-        if self.exc is not None:
-            raise self.exc
-        return self.element
-
-
-class _StubIndexer:
-    """OntologyIndexer 替身：记录 sync 的 force 参数并按预设返回或抛异常。"""
-
-    def __init__(self, exc=None):
-        """按用例需要预设同步行为。
-
-        Args:
-            exc: 非空时 sync 抛出该异常（模拟同步失败）。
-        """
-        self.exc = exc                    # 统一故障异常（非空即抛）
-        self.force_calls = []             # sync 收到的 force 列表
-
-    def sync(self, force=False):
-        self.force_calls.append(force)
-        if self.exc is not None:
-            raise self.exc
-        return {"model_id": ontology_mod.ontology_config.PROJECT_ID}
-
+from ontology.schema import ELEMENT_TYPES
 
 @pytest.fixture()
 def client(monkeypatch) -> TestClient:
@@ -149,82 +84,6 @@ def stub_thread(monkeypatch):
     for thread in created:
         if not thread.ran:
             thread.run()
-
-
-def _auth_header(token: str = "unit-admin-key") -> dict:
-    """构造合法 Authorization 头。
-
-    Args:
-        token: Bearer 凭据。
-    Returns:
-        头字典。
-    """
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _install_ledger(monkeypatch, ledger: _StubLedger) -> None:
-    """把账本替身注入本体路由模块。
-
-    Args:
-        monkeypatch: pytest 属性替换工具。
-        ledger: 待注入的替身实例。
-    """
-    monkeypatch.setattr(ontology_mod, "_get_ledger", lambda: ledger)
-
-
-def _install_indexer(monkeypatch, indexer: _StubIndexer) -> None:
-    """把编排器替身注入本体路由模块。
-
-    Args:
-        monkeypatch: pytest 属性替换工具。
-        indexer: 待注入的替身实例。
-    """
-    monkeypatch.setattr(ontology_mod, "_get_indexer", lambda: indexer)
-
-
-def _model_row(**overrides) -> dict:
-    """构造一份本体模型账本行（假平台地址，字段可覆盖）。
-
-    Args:
-        overrides: 字段覆盖值。
-    Returns:
-        模型账本行字典。
-    """
-    return {
-        "id": ontology_mod.ontology_config.PROJECT_ID,  # 项目 ID 取自被测配置
-        "name": "本体模型",
-        "platform_url": "https://platform.example.com/api",
-        "revision": 7,
-        "status": "ingested",
-        "element_count": 2,
-        "content_hash": "hash-model",
-        "error_msg": "",
-        "synced_at": "2026-01-01T00:00:00+00:00",
-        "updated_at": "2026-01-01T00:00:00+00:00",
-    } | overrides
-
-
-def _element_row(ref_code: str, **overrides) -> dict:
-    """构造一份元素账本行（含列表端点不返回的全文与载荷字段）。
-
-    Args:
-        ref_code: 平台引用标识。
-        overrides: 字段覆盖值。
-    Returns:
-        元素账本行字典。
-    """
-    return {
-        "id": f"model:{ref_code}",
-        "element_type": "entity",
-        "ref_code": ref_code,
-        "name": f"元素{ref_code}",
-        "enabled": True,
-        "parent_id": f"model:{ref_code}",
-        "search_text": "检索文本",
-        "content": "可读全文",
-        "payload": {"refCode": ref_code},
-        "content_hash": "hash-element",
-    } | overrides
 
 
 # ===========二、鉴权与挂载==========
@@ -364,33 +223,68 @@ def test_sync_thread_failure_logged_not_leaked(client, monkeypatch, stub_thread,
 
 
 # ===========四、模型状态查询==========
-def test_model_missing_returns_404(client, monkeypatch) -> None:
-    """账本无模型行时 404 信封，且查询键取自被测配置的项目 ID。
+def test_model_aggregate_returns_all_rows(client, monkeypatch) -> None:
+    """未指定 project_id 时返回全部项目账本行聚合（{projects, count}）。
 
     Args:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
-    ledger = _StubLedger(model_row=None)
+    ledger = _StubLedger(model_rows=[_model_row(), _model_row(id="other-project", revision=9)])
     _install_ledger(monkeypatch, ledger)
-    response = client.get("/api/ontology/model", headers=_auth_header())
-    assert response.status_code == 404
-    assert response.json()["code"] == 404
-    assert response.json()["message"] == "本体模型尚未同步"
-    assert ledger.model_calls == [ontology_mod.ontology_config.PROJECT_ID]
+    data = client.get("/api/ontology/model", headers=_auth_header()).json()["data"]
+    assert data["count"] == 2
+    assert [row["id"] for row in data["projects"]] == [
+        ontology_mod.ontology_config.PROJECT_ID,
+        "other-project",
+    ]
+    assert "snapshot" not in data["projects"][0]
+    # 空账本：聚合视图返回空列表（200，不 404）。
+    _install_ledger(monkeypatch, _StubLedger(model_row=None))
+    empty = client.get("/api/ontology/model", headers=_auth_header()).json()["data"]
+    assert empty == {"projects": [], "count": 0}
 
 
-def test_model_returns_ledger_row_without_snapshot(client, monkeypatch) -> None:
-    """模型端点原样返回账本行；账本行不含快照字段。
+def test_model_project_filter_hit_and_missing(client, monkeypatch) -> None:
+    """指定 project_id 过滤时单项目语义：命中返回账本行，无记录 404。
 
     Args:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
-    _install_ledger(monkeypatch, _StubLedger(model_row=_model_row()))
-    data = client.get("/api/ontology/model", headers=_auth_header()).json()["data"]
+    project_id = ontology_mod.ontology_config.PROJECT_ID
+    ledger = _StubLedger(model_row=_model_row())
+    _install_ledger(monkeypatch, ledger)
+    data = client.get(
+        "/api/ontology/model", params={"project_id": project_id}, headers=_auth_header()
+    ).json()["data"]
     assert data == _model_row()
-    assert "snapshot" not in data
+    assert ledger.model_calls == [project_id]
+    # 无记录：404 信封（消息点名项目）。
+    _install_ledger(monkeypatch, _StubLedger(model_row=None))
+    response = client.get(
+        "/api/ontology/model", params={"project_id": project_id}, headers=_auth_header()
+    )
+    assert response.status_code == 404
+    assert response.json()["message"] == f"本体模型尚未同步: {project_id}"
+
+
+def test_model_invalid_project_id_returns_400(client, monkeypatch) -> None:
+    """project_id 不在配置列表时 400 且错误消息列出可选项目。
+
+    Args:
+        client: 管理应用测试客户端夹具。
+        monkeypatch: pytest 属性替换工具。
+    """
+    _install_ledger(monkeypatch, _StubLedger())
+    for endpoint in ("/api/ontology/model", "/api/ontology/elements"):
+        response = client.get(
+            endpoint, params={"project_id": "not-configured"}, headers=_auth_header()
+        )
+        assert response.status_code == 400, endpoint
+        assert "not-configured" in response.json()["message"]
+        for configured in ontology_mod.ontology_config.PROJECT_IDS:
+            assert configured in response.json()["message"]
 
 
 def test_model_ledger_error_returns_500(client, monkeypatch) -> None:
@@ -401,10 +295,11 @@ def test_model_ledger_error_returns_500(client, monkeypatch) -> None:
         monkeypatch: pytest 属性替换工具。
     """
     _install_ledger(monkeypatch, _StubLedger(exc=RuntimeError("Milvus 不可用")))
-    response = client.get("/api/ontology/model", headers=_auth_header())
-    assert response.status_code == 500
-    assert response.json()["code"] == 500
-    assert "请检查 Milvus 可用性" in response.json()["message"]
+    for params in ({}, {"project_id": ontology_mod.ontology_config.PROJECT_ID}):
+        response = client.get("/api/ontology/model", params=params, headers=_auth_header())
+        assert response.status_code == 500, params
+        assert response.json()["code"] == 500
+        assert "请检查 Milvus 可用性" in response.json()["message"]
 
 
 # ===========五、元素列举==========
@@ -435,9 +330,10 @@ def test_elements_passthrough_trim_and_fields(client, monkeypatch) -> None:
     ).json()
     assert filtered["data"]["total"] == 1
     assert filtered["data"]["elements"][0]["ref_code"] == "ref-2"
+    # 未传 project_id：账本按 None（全部配置项目）查询。
     assert ledger.list_calls == [
-        (ontology_mod.ontology_config.PROJECT_ID, None, False),
-        (ontology_mod.ontology_config.PROJECT_ID, "property", True),
+        (None, None, False),
+        (None, "property", True),
     ]
 
 
@@ -521,7 +417,7 @@ def test_element_detail_returns_full_row(client, monkeypatch) -> None:
     response = client.get("/api/ontology/elements/sup-a", headers=_auth_header())
     assert response.status_code == 200
     assert response.json()["data"] == row
-    assert ledger.element_calls == [(ontology_mod.ontology_config.PROJECT_ID, "sup-a")]
+    assert ledger.element_calls == [(None, "sup-a")]  # 未指定项目 = 跨项目查询
 
 
 def test_element_detail_strips_whitespace_and_missing_404(client, monkeypatch) -> None:
@@ -538,7 +434,7 @@ def test_element_detail_strips_whitespace_and_missing_404(client, monkeypatch) -
     body = response.json()
     assert body["code"] == 404
     assert " sup-a " in body["message"]
-    assert ledger.element_calls == [(ontology_mod.ontology_config.PROJECT_ID, "sup-a")]
+    assert ledger.element_calls == [(None, "sup-a")]
 
 
 # ===========七、信封与鉴权纯函数==========
@@ -591,3 +487,53 @@ def test_require_admin_reads_caller_module_key(monkeypatch) -> None:
     with pytest.raises(AdminAuthError) as exc_info:
         admin_mod._require_admin("Bearer key-v1")
     assert exc_info.value.response.status_code == 401
+
+
+# ===========八、元素端点的 project_id 维度（多项目支持）==========
+def test_elements_project_id_filter_passthrough(client, monkeypatch) -> None:
+    """验证元素列举与详情端点的 project_id 参数透传账本。
+
+    Args:
+        client: 管理应用测试客户端夹具。
+        monkeypatch: pytest 属性替换工具。
+    """
+    project_id = ontology_mod.ontology_config.PROJECT_ID
+    rows = [_element_row("ref-1"), _element_row("ref-2", model_id="other-project")]
+    ledger = _StubLedger(elements=rows, element=_element_row("ref-1"))
+    _install_ledger(monkeypatch, ledger)
+    #   1. 列举：project_id 过滤生效（替身按 model_id 过滤）且参数透传。
+    filtered = client.get(
+        "/api/ontology/elements", params={"project_id": project_id}, headers=_auth_header()
+    ).json()
+    assert filtered["data"]["model_id"] == project_id
+    assert filtered["data"]["total"] == 1
+    assert filtered["data"]["elements"][0]["model_id"] == project_id
+    assert ledger.list_calls == [(project_id, None, False)]
+    #   2. 详情：project_id 透传为账本首参。
+    client.get(
+        "/api/ontology/elements/ref-1",
+        params={"project_id": project_id},
+        headers=_auth_header(),
+    )
+    assert ledger.element_calls == [(project_id, "ref-1")]
+
+
+def test_element_detail_ambiguous_ref_code_returns_400(client, monkeypatch) -> None:
+    """跨项目歧义引用码（账本抛 ValueError）返回 400 且消息点名需指定项目。
+
+    Args:
+        client: 管理应用测试客户端夹具。
+        monkeypatch: pytest 属性替换工具。
+    """
+
+    def _ambiguous(project_id, ref_code):
+        """替身 get_element：模拟账本跨项目歧义错误。"""
+        raise ValueError("引用码 'ref-1' 在多个项目存在（model_id=['a', 'b']），请指定 project_id 后查询")
+
+    ledger = _StubLedger()
+    ledger.get_element = _ambiguous
+    _install_ledger(monkeypatch, ledger)
+    response = client.get("/api/ontology/elements/ref-1", headers=_auth_header())
+    assert response.status_code == 400
+    assert "多个项目" in response.json()["message"]
+    assert "project_id" in response.json()["message"]
