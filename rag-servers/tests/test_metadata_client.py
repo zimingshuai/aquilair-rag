@@ -129,6 +129,7 @@ def _make_config(tmp_path, monkeypatch, with_token: bool = True) -> OntologyConf
     path = tmp_path / "ontology.ini"
     path.write_text(
         "[ontology]\n"
+        "database_name = ontology_db_test\n"
         f"platform_base_url = {TEST_BASE_URL}\n"
         f"project_id = {TEST_PROJECT_ID}\n"
         "indexed_element_types = rule,action,function\n",

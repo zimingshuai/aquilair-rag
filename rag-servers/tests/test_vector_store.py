@@ -287,7 +287,7 @@ def test_create_collection_builds_schema_and_indexes(monkeypatch) -> None:
         {"field_name": "doc_id", "index_type": "INVERTED"},
     ]
     # 新建后必须加载集合。
-    assert client.loaded == ["rag_chunks"]
+    assert client.loaded == ["chunks"]
 
 
 def test_existing_collection_only_loads(monkeypatch) -> None:
@@ -302,7 +302,7 @@ def test_existing_collection_only_loads(monkeypatch) -> None:
     store = _store(monkeypatch, client)
     store.create_collection_if_not_exists()
     assert client.created is None
-    assert client.loaded == ["rag_chunks"]
+    assert client.loaded == ["chunks"]
 
 
 # ===========三、写入与删除==========
@@ -318,7 +318,7 @@ def test_insert_chunks_returns_primary_keys(monkeypatch) -> None:
     store = _store(monkeypatch, client)
     rows = [{"id": "c1", "text": "文本"}, {"id": "c2", "text": "文本二"}]
     assert store.insert_chunks(rows) == ["c1", "c2"]
-    assert client.inserted["collection_name"] == "rag_chunks"
+    assert client.inserted["collection_name"] == "chunks"
     assert store.insert_chunks([]) == []
     assert client.inserted["rows"] == rows
 
@@ -412,7 +412,7 @@ def test_module_compiles_with_standalone_import() -> None:
     """
     assert isinstance(vs_mod.vector_store, VectorStore)
     assert vs_mod.vector_store._client is None
-    # alias 属性已随本体侧迁移删除（共享客户端统一走 get_client()）。
+    # alias 属性已删除：客户端统一经 get_client() 惰性获取（无别名机制）。
     assert not hasattr(vs_mod.vector_store, "alias")
 
 
@@ -423,5 +423,5 @@ def test_singleton_uses_project_config() -> None:
         None；断言失败说明单例未走统一配置。
     """
     singleton = vs_mod.vector_store
-    assert singleton.collection_name == "rag_chunks"
+    assert singleton.collection_name == "chunks"
     assert singleton.metric_type == "IP"

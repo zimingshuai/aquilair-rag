@@ -23,6 +23,8 @@ MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
 MOCK_PROJECT_ID_2 = "11111111-1111-1111-1111-111111111111"
 # DEFAULT_INDEXED_TYPES：临时配置默认写入的入库元素类型（当前部署的取值）。
 DEFAULT_INDEXED_TYPES = "rule,action,function"
+# MOCK_DATABASE_NAME：测试用本体 Milvus database 名（假值，符合 Milvus 命名约束）。
+MOCK_DATABASE_NAME = "ontology_db_test"
 # TOKEN_ENV_NAME：本体平台接口令牌的环境变量名（被测模块约定的注入口）。
 TOKEN_ENV_NAME = "RAG_METADATA_API_TOKEN"
 
@@ -34,6 +36,7 @@ def _write_ini(
     base_url=MOCK_BASE_URL,
     project_id=MOCK_PROJECT_ID,
     indexed_types=DEFAULT_INDEXED_TYPES,
+    database_name=MOCK_DATABASE_NAME,
 ) -> str:
     """写出临时 INI 配置文件；必填项默认写假值，传 None 去掉对应行。
 
@@ -46,12 +49,15 @@ def _write_ini(
             该行。需要多项目配置时经 ``ontology_lines`` 传 ``project_ids`` 行。
         indexed_types: ``indexed_element_types`` 行的取值；None 表示不写
             该行（构造缺省报错场景）。
+        database_name: ``database_name`` 行的取值；None 表示不写该行。
     Returns:
         临时配置文件的绝对路径字符串。
     """
     text = "[logger]\nlog_file = logs/app.log\n"
     if ontology_lines is not None:
         text += "[ontology]\n"
+        if database_name is not None:
+            text += f"database_name = {database_name}\n"
         if base_url is not None:
             text += f"platform_base_url = {base_url}\n"
         if project_id is not None:
@@ -77,6 +83,7 @@ def test_missing_section_reports_all_required_fields(tmp_path) -> None:
     with pytest.raises(ValueError) as excinfo:
         OntologyConfig(_write_ini(tmp_path))
     message = str(excinfo.value)
+    assert "database_name 未配置" in message
     assert "platform_base_url 未配置" in message
     assert "project_ids 未配置" in message
     assert "indexed_element_types 未配置" in message
@@ -110,6 +117,21 @@ def test_blank_project_ids_reports_not_configured(tmp_path) -> None:
     assert "project_ids 未配置" in str(excinfo.value)
 
 
+def test_missing_database_name_reports_not_configured(tmp_path) -> None:
+    """验证 database_name 键缺失时报「database_name 未配置」。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；缺失被静默放行或误报其他必填项即失败。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        OntologyConfig(_write_ini(tmp_path, "", database_name=None))
+    message = str(excinfo.value)
+    assert "database_name 未配置" in message
+    assert "platform_base_url 未配置" not in message
+
+
 # ===========三、默认值与令牌==========
 def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     """验证只写两个必填项时各调参项取默认值，令牌缺失不报错。
@@ -126,9 +148,11 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     assert config.PROJECT_ID == MOCK_PROJECT_ID
     # 入库元素类型：默认写当前部署取值（rule/action/function）。
     assert config.INDEXED_ELEMENT_TYPES == ("rule", "action", "function")
-    # 集合名默认值：规格规定的调参默认（rag_ontology / rag_ontology_ledger）。
-    assert config.COLLECTION_NAME == "rag_ontology"
-    assert config.LEDGER_COLLECTION_NAME == "rag_ontology_ledger"
+    # 集合名默认值：规格规定的调参默认（elements / ledger）。
+    assert config.COLLECTION_NAME == "elements"
+    assert config.LEDGER_COLLECTION_NAME == "ledger"
+    # database 名取夹具假值（必填项由配置注入，代码无默认值）。
+    assert config.DATABASE_NAME == MOCK_DATABASE_NAME
     assert config.METRIC_TYPE == "IP"
     assert config.RETRIEVAL_K == 5
     assert config.RECALL_RATIO == 3
@@ -167,6 +191,19 @@ def test_ledger_collection_name_read_from_ini(tmp_path) -> None:
     path = _write_ini(tmp_path, "ledger_collection_name = test-ledger-collection")
     config = OntologyConfig(path)
     assert config.LEDGER_COLLECTION_NAME == "test-ledger-collection"
+
+
+def test_database_name_read_from_ini(tmp_path) -> None:
+    """验证 database_name 配置行被读取为 DATABASE_NAME。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；读取值不符即失败。
+    """
+    path = _write_ini(tmp_path, "", database_name="custom_ontology_db")
+    config = OntologyConfig(path)
+    assert config.DATABASE_NAME == "custom_ontology_db"
 
 
 def test_trailing_slashes_stripped(tmp_path) -> None:

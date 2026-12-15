@@ -27,6 +27,7 @@ from ontology.store import OntologyStore
 # STORE_PARAMS：存储层构造参数（替身环境示例值，非生产配置）。
 STORE_PARAMS = {
     "collection_name": "ontology_elements_test",
+    "database_name": "ontology_db_test",
     "metric_type": "IP",
     "fusion_strategy": "rrf",
     "dense_weight": 0.7,

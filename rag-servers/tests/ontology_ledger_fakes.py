@@ -23,6 +23,8 @@ MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
 # LEDGER_COLLECTION / ELEMENT_COLLECTION：测试用集合名（假值，经配置注入）。
 LEDGER_COLLECTION = "test-ontology-ledger"
 ELEMENT_COLLECTION = "test-ontology-elements"
+# MOCK_DATABASE_NAME：测试用本体 Milvus database 名（假值，经配置注入）。
+MOCK_DATABASE_NAME = "ontology_db_test"
 # OTHER_PROJECT_ID：隔离用第二个本体项目 ID（假值）。
 OTHER_PROJECT_ID = "11111111-1111-1111-1111-111111111111"
 
@@ -326,6 +328,7 @@ def write_config(tmp_path, project_id: str = MOCK_PROJECT_ID) -> OntologyConfig:
         读取临时配置的 ``OntologyConfig`` 实例。
     """
     text = "[logger]\nlog_file = logs/app.log\n[ontology]\n"
+    text += f"database_name = {MOCK_DATABASE_NAME}\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
     text += f"project_id = {project_id}\n"
     text += "indexed_element_types = rule,action,function\n"

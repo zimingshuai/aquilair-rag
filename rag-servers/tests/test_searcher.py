@@ -23,7 +23,7 @@ class _FakeVectorStore:
         ``get_client()`` 返回占位对象，``collection_name`` 固定集合名。
     """
 
-    collection_name = "rag_chunks"
+    collection_name = "chunks"
 
     @staticmethod
     def get_client():
@@ -82,7 +82,7 @@ def test_hybrid_search_passes_group_by_field(monkeypatch) -> None:
         group_by_field="parent_id",
     )
     assert result == []
-    assert captured["collection_name"] == "rag_chunks"
+    assert captured["collection_name"] == "chunks"
     # limit = top_k × recall_ratio（语义为「服务端分组组数」）。
     assert captured["limit"] == 9
     assert captured["group_by_field"] == "parent_id"

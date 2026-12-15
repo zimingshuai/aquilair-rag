@@ -240,6 +240,8 @@ def _write_ini(tmp_path, encode_batch_size=2, project_ids=None,
         临时配置文件的绝对路径字符串。
     """
     text = "[logger]\nlog_file = logs/app.log\n[ontology]\n"
+    # database_name：本体 Milvus database 名（必填项假值，符合 Milvus 命名约束）。
+    text += "database_name = ontology_db_test\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
     if project_ids is not None:
         text += f"project_ids = {project_ids}\n"
