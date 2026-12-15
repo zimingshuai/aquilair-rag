@@ -4,6 +4,8 @@
 > 部署主机：`192.168.1.150`（内网物理机，Ubuntu 22.04.5 LTS，主机名 `xhawk`，8 核 / 62GB 内存；Docker 29.6.1 + Compose v5.3.1）
 > 配套文档：`RAG设计文档.md`（§10.1 服务拓扑）、`Nessie 部署记录.md`
 > 说明：本文件记录 rag-servers 三个存储组件（向量库 Milvus、原始文件存储 MinIO、元数据库 PostgreSQL）及 Milvus 可视化界面 Attu 的部署与连接参数。其中 MinIO 与 PostgreSQL 为**复用** 150 上既有实例（与 Nessie 同实例但独立桶/独立库），Milvus 与 Attu 为本项目**新建**。
+>
+> **现状注记（2026-12-15）**：rag-servers 已不再使用 PostgreSQL——文档库与本体账本迁到 Milvus 集合 `rag_document_ledger` 与 `rag_ontology_ledger`，`[postgres]` 配置、`RAG_PG_PASSWORD`、`storage/postgres_*` 已从代码删除；`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。
 
 ---
 
@@ -14,7 +16,7 @@
 | Milvus | 向量库（稠密+稀疏混合检索），standalone v3.0.7 | `192.168.1.150:19530` | 无鉴权（内网） | 本项目新建（docker compose） |
 | Attu | Milvus 可视化管理界面，v3.0.0 | `http://192.168.1.150:3001` | 本地登录；引导管理员 `admin`，密码见 Attu 目录 `.env` | 本项目新建（docker compose），见第六节 |
 | MinIO | 原始文件存储 | `192.168.1.150:19000`（API）/ `19001`（控制台） | 见 `.env`：`RAG_MINIO_ACCESS_KEY` / `RAG_MINIO_SECRET_KEY` | 复用既有实例，新建桶 `rag-docs` |
-| PostgreSQL | 元数据库账本 | `192.168.1.150:5432` | `postgres` / 见 `.env`：`RAG_PG_PASSWORD` | 复用既有实例，新建库 `rag_meta` |
+| PostgreSQL | 元数据库账本（**2026-12-15 起本项目不再使用**） | `192.168.1.150:5432` | `postgres` / 见 `.env`：`RAG_PG_PASSWORD`（已从本项目 `.env` 移除） | 复用既有实例，库 `rag_meta` 保留未删 |
 
 > 拓扑说明：MinIO 与 PostgreSQL 是 150 上已存在的公共存储实例（Nessie 同款），按设计文档 §4.2/§4.3 约定「新建独立数据库/独立桶，勿与 Nessie 混用」。150 是多业务共享主机（另有 Dify、Nessie、StarRocks、DolphinScheduler、SeaTunnel、ELK、RocketMQ、Nacos、APM 等），本项目新增容器时必须配置资源限制。
 
@@ -233,10 +235,12 @@ docker compose config --quiet
 | 对象 | 名称 | 说明 |
 | --- | --- | --- |
 | 数据库 | `rag` | rag-servers 专属库，手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务） |
-| Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；当前为空集合 |
-| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；默认 `FLAT` + `IP`，另有标量索引 `model_id`、`element_type`；当前为空集合 |
+| Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；2026-12-15 联调清理后为空（查询 0 行） |
+| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；默认 `FLAT` + `IP`，另有标量索引 `model_id`、`element_type`；2026-12-15 联调后 507 行 |
+| Collection | `rag_ontology_ledger` | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；2026-12-15 联调后 1 行 |
+| Collection | `rag_document_ledger` | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；2026-12-15 联调后 0 行 |
 
-两个集合由服务启动时的存储层自动创建（`vector_store.create_collection_if_not_exists()` 与 `OntologyStore.ensure_collection()`）。
+四个集合由服务启动或首次访问时的存储层自动创建（`vector_store.create_collection_if_not_exists()`、`OntologyStore.ensure_collection()`、`ontology/ledger.py` 与 `storage/document_ledger.py` 的 `ensure_collection()`）。
 
 Collection `rag_chunks` 关键结构：
 
@@ -301,6 +305,8 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 
 ## 四、PostgreSQL（复用既有实例，新建库）
 
+> **2026-12-15 注记**：本节记录的是历史账本部署。rag-servers 现已不用 PostgreSQL（账本迁到 Milvus 的 `rag_ontology_ledger` / `rag_document_ledger` 两个集合，见第二节），`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。旧账本表只作历史参考。
+
 ### 实例信息
 
 | 项 | 值 |
@@ -340,6 +346,7 @@ host = 192.168.1.150
 port = 19530
 database_name = rag
 collection_name = rag_chunks
+document_ledger_collection_name = rag_document_ledger
 
 [minio]
 endpoint = 192.168.1.150:19000
@@ -348,20 +355,15 @@ secret_key =
 secure = false
 bucket = rag-docs
 default_knowledge_id = kb-supplychain-001
-
-[postgres]
-host = 192.168.1.150
-port = 5432
-user = postgres
-password =
-database = rag_meta
 ```
 
-> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` 读取，各 storage 层封装（`storage/minio_client.py`、`storage/postgres_client.py`、`core/vector_store.py`）据此连接。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
+> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` 读取，各 storage 层封装（`storage/minio_client.py`、`storage/document_ledger.py`、`core/vector_store.py`）据此连接；`[postgres]` 段已随 2026-12-15 去 PostgreSQL 删除。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
 
 ---
 
 ## 六、Milvus 可视化组件 Attu（本项目新建）
+
+> 与 Milvus 3.0.x 内置 WebUI（`9091/webui`，访问方式见第二节「管理端口与 WebUI」）的分工：Attu 偏数据库管理与操作任务（集合与数据浏览、增删改查、导入导出）；WebUI 偏系统可观测性与维护（Home / Collections / Query / Tasks / Slow requests / Configurations / Tools，慢请求阈值 `proxy.slowQuerySpanInSeconds`，显示最近 15 分钟）。
 
 ### 选型与版本
 
