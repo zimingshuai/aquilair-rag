@@ -7,15 +7,17 @@
 
 职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码
 与混合检索力学委托 ``core`` 既有组件，元素行的向量存取委托
-``ontology/store.py``（Milvus），元素精确查询委托 ``ontology/ledger.py``
-（元素集合的标量查询）。项目范围：默认检索全部配置项目
-（``config.PROJECT_IDS``），可传 ``project_id`` 限定单一项目（须在配置
-列表内）；records 与精简列举均携带 ``model_id`` 标注来源项目。元素
-类型范围：只接受配置 ``INDEXED_ELEMENT_TYPES`` 内的类型（当前只入库
-规则/动作/函数，三类 ``parent_id`` 都是自身、不做服务端分组），传入
-实体、属性、关系等未入库类型直接报错。分数口径与 ``core/rag_system.py``
-一致：融合分归一化（``fusion_normalized``）；编码与向量检索失败则原样
-抛出。
+``ontology/store.py``（Milvus，按项目独立集合），元素精确查询委托
+``ontology/ledger.py``（按项目集合的标量查询）。项目范围：语义检索
+面向**单个项目**——缺省查默认项目（``config.DEFAULT_PROJECT_ID``），
+可传 ``project_id`` 指定其他项目（须在配置列表内），不存在「默认检索
+全部项目」；元素精确列举与单元素查询保留「None = 全部配置项目」的
+管理/运维面语义（逐项目集合查询后合并）。records 与精简列举均携带
+``model_id`` 标注来源项目。元素类型范围：只接受配置
+``INDEXED_ELEMENT_TYPES`` 内的类型（当前只入库规则/动作/函数，三类
+``parent_id`` 都是自身、不做服务端分组），传入实体、属性、关系等未
+入库类型直接报错。分数口径与 ``core/rag_system.py`` 一致：融合分归一化
+（``fusion_normalized``）；编码与向量检索失败则原样抛出。
 """
 
 from base.create_logger import logger
@@ -58,7 +60,7 @@ class OntologyRetriever:
         """装配配置与协作组件（缺省单例/既有方式构造，测试可全量替身）。
 
         Args:
-            config: 本体检索配置（含项目 ID 列表、集合名与检索调参项）。
+            config: 本体检索配置（含项目 ID 列表、默认检索项目与检索调参项）。
             store: Milvus 存储层；缺省按 ``OntologyConfig`` + 全局
                 ``[retrieval]`` 融合参数构造 ``OntologyStore``。
             embedder: 双向量编码客户端；缺省取项目包级单例。
@@ -67,10 +69,14 @@ class OntologyRetriever:
             None。
         """
         self.config = config
-        # project_ids：默认检索范围（全部配置项目，构造时固化）。
+        # project_ids：全部配置项目（元素集合按项目独立；精确列举的聚合
+        # 范围与集合预初始化都遍历它，构造时固化）。
         self.project_ids = tuple(config.PROJECT_IDS)
         # project_id：主项目 ID（首个；兼容单项目语义的引用入口）。
         self.project_id = config.PROJECT_ID
+        # default_project_id：语义检索缺省目标项目（显式传 project_id 时以
+        # 显式值为准；构造时固化）。
+        self.default_project_id = config.DEFAULT_PROJECT_ID
         self.logger = logger
         # 协作组件：Milvus 存储层、双向量编码与 Milvus 账本。
         self.store = store or self._build_store(config)
@@ -99,12 +105,14 @@ class OntologyRetriever:
                 ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅检索启用元素。
             score_threshold: 可选分数阈值（0~1），低于阈值的记录被丢弃。
-            project_id: 可选项目过滤；None 时检索全部配置项目，非 None
-                时须在 ``config.PROJECT_IDS`` 内。
+            project_id: 可选目标项目；None 时检索默认项目
+                （``config.DEFAULT_PROJECT_ID``），非 None 时须在
+                ``config.PROJECT_IDS`` 内。本体检索只查单个项目。
         Returns:
             records 列表，每项含 ``element_id``/``element_type``/``ref_code``/
-            ``model_id``（来源项目）/``name``/``enabled``/``parent_id``/
-            ``score``/``score_source``/``content``/``payload``，按分数降序。
+            ``model_id``（来源项目 = 目标项目）/``name``/``enabled``/
+            ``parent_id``/``score``/``score_source``/``content``/``payload``，
+            按分数降序。
         Raises:
             ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
                 top_k 或阈值非法时抛出。
@@ -115,7 +123,9 @@ class OntologyRetriever:
         if query is None or not str(query).strip():
             raise ValueError("查询不可为空（去空白后为空串）")
         trimmed_query = str(query).strip()  # 实际送编码与日志的查询文本
-        self._check_project_id(project_id)
+        # target_project：目标项目（显式 project_id 优先，缺省取默认项目）。
+        target_project = project_id if project_id is not None else self.default_project_id
+        self._check_project_id(target_project)
         if element_types is not None:
             # invalid_types：不在已入库类型集合内的取值（点名报错，列出可选）。
             invalid_types = [
@@ -139,16 +149,17 @@ class OntologyRetriever:
         #   2. 编码查询：取稠密与稀疏向量（失败直接抛出，不吞）。
         dense_vectors, sparse_vectors = self.embedder.encode([trimmed_query])
 
-        #   3. 集合就绪（本进程只执行一次）后混合检索，召回量按 top_k 放大；
-        #      入库类型（规则/动作/函数）的 parent_id 都是自身，无需服务端
-        #      分组（不传 group_by_field）。
+        #   3. 集合就绪（本进程只执行一次，覆盖全部配置项目）后在目标项目
+        #      集合内混合检索，召回量按 top_k 放大；入库类型（规则/动作/函数）
+        #      的 parent_id 都是自身，无需服务端分组（不传 group_by_field）。
         recall_limit = final_k * self.config.RECALL_RATIO
         self._ensure_collection()
         hits = self.store.search(
+            target_project,
             dense_vectors[0],
             sparse_vectors[0],
             limit=recall_limit,
-            expr=self._build_expr(element_types, include_disabled, project_id),
+            expr=self._build_expr(element_types, include_disabled, target_project),
         )
 
         #   4. 融合分归一化 → 阈值过滤与 top_k 截断。
@@ -285,41 +296,40 @@ class OntologyRetriever:
         return OntologyStore.from_config(config)
 
     def _ensure_collection(self) -> None:
-        """确保本体元数据集合已初始化（本进程只执行一次，失败透传）。
+        """确保全部配置项目的元素集合已初始化（本进程只执行一次，失败透传）。
+
+        集合按项目独立：遍历 ``project_ids`` 逐项目 ``ensure_collection``；
+        新增项目会在下一次进程启动/首次调用时补建集合。
 
         Returns:
             None。
         Raises:
-            Exception: 集合准备失败时透传存储层异常。
+            Exception: 任一项目集合准备失败时透传存储层异常。
         """
         if self._collection_ready:
             return
-        self.store.ensure_collection()
+        for project_id in self.project_ids:
+            self.store.ensure_collection(project_id)
         self._collection_ready = True
 
     def _build_expr(
         self,
         element_types: list[str] | tuple[str, ...] | None,
         include_disabled: bool,
-        project_id: str | None = None,
+        project_id: str,
     ) -> str:
         """构造项目隔离 + 类型过滤 + 启用状态的 Milvus 过滤表达式。
 
         Args:
             element_types: 可选元素类型列表；非空时用 ``json_list`` 序列化。
             include_disabled: True 时不追加启用状态条件。
-            project_id: 可选项目过滤；None 时范围 = 全部配置项目（
-                ``model_id in [...]``），非 None 时限定单项目（``==``）。
+            project_id: 目标项目（检索只查单项目集合，项目子句恒为等值）。
         Returns:
             以 ``and`` 连接的条件表达式（未启用的段自动省略）。
         """
-        if project_id is not None:
-            # 单项目过滤：字符串字面量按 Milvus 规则转义后做等值比较。
-            clauses = [f'model_id == "{escape_expr(project_id)}"']
-        else:
-            # 全部配置项目：列表经 json_list 序列化（JSON 转义与 Milvus
-            # 字符串字面量规则一致，同 element_type in 的既有写法）。
-            clauses = [f"model_id in {json_list(list(self.project_ids))}"]
+        # 单项目等值过滤：字符串字面量按 Milvus 规则转义（集合已按项目
+        # 物理隔离，项目子句是语义冗余的防御条件）。
+        clauses = [f'model_id == "{escape_expr(project_id)}"']
         if element_types:
             clauses.append(f"element_type in {json_list(list(element_types))}")
         if not include_disabled:

@@ -13,10 +13,12 @@
 坐标 ``position`` 不参与哈希）→ 模型校验（对完整工作区模型做，引用
 完整性需要看全量）→ 单元化 → 按入库类型过滤（只保留
 ``indexed_element_types`` 内的单元）→ 契约校验（仅对过滤后单元）→
-集合就绪 → 分批编码 → 写 Milvus（按项目先删旧再插新，旧的全类型行
-被删掉、只写入选中类型）→ 写账本（整行替换模型行）。任何环节失败都
-先按当前项目 ``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败
-后继续写本项目；``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。
+该项目集合就绪（元素集合按项目独立）→ 分批编码 → 写 Milvus（在项目
+集合内先删旧再插新，旧的全类型行被删掉、只写入选中类型）→ 写账本
+（整行替换模型行，账本共享、每项目一行）。任何环节失败都先按当前项目
+``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败后继续写本项目；
+``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。项目移除后的集合
+清理不走本链路（由管理端点 / 人工 drop）。
 """
 
 import hashlib
@@ -297,19 +299,19 @@ class OntologyIndexer:
         except Exception as exc:
             self._mark_failed(project_id, f"本体元素单元化失败：{exc}")
             raise
-        #   7. 集合就绪：字段 / 索引不一致时存储层抛错拒绝服务。
+        #   7. 集合就绪：按项目独立集合建表/校验，字段 / 索引不一致时存储层抛错拒绝服务。
         try:
-            self.store.ensure_collection()
+            self.store.ensure_collection(project_id)
         except Exception as exc:
             self._mark_failed(project_id, f"本体元数据集合准备失败：{exc}")
             raise
         #   8. 分批编码：按配置批大小切批，逐批编码并校验返回数量。
         dense_vectors, sparse_vectors = self._encode_batches(elements, project_id)
-        #   9. 写 Milvus：先删旧再插新（按项目全量替换语义）。
+        #   9. 写 Milvus：在该项目集合内先删旧再插新（全量替换语义）。
         rows = self._build_rows(elements, dense_vectors, sparse_vectors)
         try:
             self.store.delete_by_model(project_id)
-            self.store.insert(rows)
+            self.store.insert(project_id, rows)
         except Exception as exc:
             self._mark_failed(project_id, f"本体元素写入 Milvus 失败：{exc}")
             raise

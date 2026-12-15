@@ -7,9 +7,10 @@ Claude Desktop 等）。
 
 门面同时暴露两类能力：供应链国标文档库（search_knowledge 等工具，
 共用 ``rag_system`` 检索底座）与本体管理平台工作区模型的元数据检索
-（search_ontology，委托 ``ontology.retriever`` 编排层，默认检索
-``[ontology] project_ids`` 全部项目，可用 ``project_id`` 参数限定
-单一项目）。本体只入库规则、动作、函数三类
+（search_ontology，委托 ``ontology.retriever`` 编排层，只查单个本体
+项目——缺省查默认项目 ``[ontology] default_project_id``，可用
+``project_id`` 参数指定其他已配置项目；元素集合按项目物理隔离）。
+本体只入库规则、动作、函数三类
 （``[ontology] indexed_element_types``），语义检索是唯一检索方式，
 records 已含可读全文与完整定义；元素精确列举与单元素详情归管理端点
 （运维用，不暴露给 LLM）。
@@ -71,7 +72,8 @@ TOOL_NAMES = (
 )
 
 # mcp：MCP 服务实例；instructions 是面向客户端 LLM 的全局说明，
-# 按调研 §6.1 规范写成「内容范围 + 适用问题类型」。
+# 按调研 §6.1 规范写成「内容范围 + 适用问题类型」；本体检索的项目
+# 范围（默认项目与可选项目）从配置动态拼入。
 mcp = MCPServer(
     "rag-servers-knowledge",
     instructions=(
@@ -83,7 +85,9 @@ mcp = MCPServer(
         "另收录本体管理平台工作区模型中的规则、动作、函数三类定义，"
         "适用于「有哪些动作/函数、它们做什么、入参与调用关系是什么」"
         "类问题。search_ontology 语义检索三类元素（带相关度、可读全文"
-        "与完整定义）。"
+        "与完整定义）；本体检索只查单个本体项目，缺省查默认项目 "
+        f"{ontology_config.DEFAULT_PROJECT_ID}，可用 project_id 指定"
+        f"其他项目（可选：{','.join(ontology_config.PROJECT_IDS)}）。"
     ),
 )
 
@@ -189,8 +193,7 @@ def _project_id_error(project_id: str | None) -> str | None:
     """校验本体工具的项目过滤参数，非法时返回错误消息文本。
 
     Args:
-        project_id: 工具入参的项目 ID；None 表示不限定项目（检索全部
-            已配置项目）。
+        project_id: 工具入参的项目 ID；None 表示不指定项目（检索默认项目）。
     Returns:
         非法时的错误消息（列出已配置项目）；合法或未传返回 None。
     """
@@ -287,10 +290,10 @@ def _search_ontology_impl(
             列表透传）。
         score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
         include_disabled: 是否包含已停用元素。
-        project_id: 可选项目过滤（须在配置项目内）；None 检索全部项目。
+        project_id: 可选目标项目（须在配置项目内）；None 检索默认项目。
     Returns:
         ``{model_id, query, count, elements}``；model_id 为指定的项目或
-        主项目（未指定时），elements 为本体元素 records（含 score/
+        默认项目（未指定时），elements 为本体元素 records（含 score/
         score_source/model_id/content/payload）。
     """
     if not query or not query.strip():
@@ -310,7 +313,7 @@ def _search_ontology_impl(
         project_id=project_id,
     )
     return {
-        "model_id": project_id or ontology_config.PROJECT_ID,
+        "model_id": project_id or ontology_config.DEFAULT_PROJECT_ID,
         "query": query,
         "count": len(records),
         "elements": records,
@@ -405,8 +408,9 @@ def search_ontology(
             function 之一（仅这三类入库）。
         score_threshold: 相关度阈值 0~1，低于阈值的元素被丢弃。
         include_disabled: 是否包含已停用元素，默认仅返回启用元素。
-        project_id: 可选，限定某一个本体项目；缺省检索全部已配置项目
-            （结果中每条元素的 model_id 标注其来源项目）。
+        project_id: 可选，指定某一个本体项目；缺省只查默认项目（默认
+            项目与可选项目见服务说明；结果中每条元素的 model_id 标注
+            其来源项目）。
     """
     return _safe_call(
         "search_ontology",
@@ -434,9 +438,10 @@ def main() -> None:
         None。
     """
     logger.info(
-        "====MCP 服务启动==: transport=%s 默认知识库=%s 本体项目=%s 工具=%s",
+        "====MCP 服务启动==: transport=%s 默认知识库=%s 本体默认项目=%s 可选项目=%s 工具=%s",
         config.MCP_TRANSPORT,
         DEFAULT_KNOWLEDGE_ID,
+        ontology_config.DEFAULT_PROJECT_ID,
         ",".join(ontology_config.PROJECT_IDS),
         len(TOOL_NAMES),
     )

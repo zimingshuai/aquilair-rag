@@ -1,16 +1,19 @@
-"""本体元数据管理端点：触发同步、查询模型状态与列举/查询单个元素。
+"""本体元数据管理端点：触发同步、查询模型状态、列举/查询单个元素与项目下线清理。
 
 主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、模型
 状态查询（支持全部项目聚合或单项目过滤）、元素列举（类型 / 关键字 /
-项目 / 停用开关 / 条数上限）与单元素引用码（可带项目限定）。
+项目 / 停用开关 / 条数上限）、单元素引用码（可带项目限定）与已移除
+项目的清理删除。
 主要 Output：§8.3 统一信封——同步触发回执、本体模型账本行（聚合列表
-或单项目行）、精简元素列表（带来源项目 model_id）与元素全量账本行。
+或单项目行）、精简元素列表（带来源项目 model_id）、元素全量账本行与
+项目清理回执（集合删除 + 账本行删除）。
 
 职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体
 同步的唯一写入链路是 ``ontology/indexer.py``（逐项目：拉取→校验→编码
 →写 Milvus→写账本），管理接口只投递同步意图并立即返回；模型与元素
-读取全部委托 ``ontology/ledger`` 账本（Milvus）。查询失败返回明确错误
-码并记日志，不吞异常返回空数据冒充成功。
+读取全部委托 ``ontology/ledger`` 账本（Milvus）；项目下线清理委托
+``ontology/store``（drop 该项目元素集合）与账本 ``delete_model``。查询
+失败返回明确错误码并记日志，不吞异常返回空数据冒充成功。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。触发式同步
 把 ``OntologyIndexer.sync`` 放进后台守护线程后立即返回，进度经模型状态
@@ -31,6 +34,7 @@ from base.create_logger import logger
 from ontology.config import OntologyConfig
 from ontology.indexer import OntologyIndexer
 from ontology.ledger import OntologyLedger
+from ontology.store import OntologyStore
 
 
 # ===========一、模块常量==========
@@ -57,9 +61,11 @@ LIST_ELEMENT_FIELDS = (
 
 
 # ===========二、依赖惰性构造==========
-# _ledger / _indexer：首次使用时构造并缓存的账本与编排器实例（None 表示未构造）。
+# _ledger / _indexer / _store：首次使用时构造并缓存的账本、编排器与
+# 存储层实例（None 表示未构造）。
 _ledger: OntologyLedger | None = None
 _indexer: OntologyIndexer | None = None
+_store: OntologyStore | None = None
 
 
 def _get_ledger() -> OntologyLedger:
@@ -84,6 +90,21 @@ def _get_indexer() -> OntologyIndexer:
     if _indexer is None:
         _indexer = OntologyIndexer(ontology_config)
     return _indexer
+
+
+def _get_store() -> OntologyStore:
+    """获取本体存储层单例（首次调用构造；测试替换本函数注入替身）。
+
+    与索引/检索编排共用 ``OntologyStore.from_config`` 统一构造入口；
+    仅项目下线清理端点（drop 元素集合）使用，import 期不构造、不连 Milvus。
+
+    Returns:
+        ``OntologyStore`` 实例。
+    """
+    global _store
+    if _store is None:
+        _store = OntologyStore.from_config(ontology_config)
+    return _store
 
 
 # ===========三、请求模型==========
@@ -301,5 +322,46 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         if element is None:
             return error(404, f"本体元素不存在: {ref_code}")
         return ok(element)
+
+    @router.delete("/api/ontology/projects/{project_id}", response_model=None)
+    def delete_ontology_project(project_id: str) -> dict | JSONResponse:
+        """下线项目清理：删除该项目的元素集合与账本模型行（幂等）。
+
+        只允许清理已从配置 ``project_ids`` 移除的项目——项目仍在配置内
+        时返回 409（先改 config.ini 再清理），防止误删在用项目。元素集合
+        按项目独立，删除经存储层 ``drop_collection``；账本行删除经账本
+        ``delete_model``。集合或账本行本就不存在时同样返回成功（幂等）。
+
+        Args:
+            project_id: 待清理的本体项目 ID（路径参数）。
+        Returns:
+            成功信封携带 ``{project_id, dropped_collection, ledger_deleted}``；
+            项目仍在配置内 409；Milvus 操作失败 500。
+        """
+        #   1. 在用项目保护：仍出现在配置列表内的项目一律拒绝清理。
+        if project_id in ontology_config.PROJECT_IDS:
+            return error(
+                409,
+                f"项目 {project_id!r} 仍在配置 project_ids 内，"
+                "请先从 config.ini [ontology] project_ids 移除后再清理",
+            )
+        try:
+            # dropped_collection：该项目元素集合是否实际删除（False = 本就不存在）。
+            dropped = _get_store().drop_collection(project_id)
+            _get_ledger().delete_model(project_id)
+        except Exception:
+            logger.exception("====本体项目清理失败==: 项目 %s", project_id)
+            return error(500, "本体项目清理失败，请检查 Milvus 可用性")
+        logger.info(
+            "====本体项目清理完成==: 项目 %s，集合删除=%s", project_id, dropped
+        )
+        return ok(
+            {
+                "project_id": project_id,
+                "dropped_collection": dropped,
+                "ledger_deleted": True,
+            },
+            message="本体项目已清理（元素集合与账本模型行已删除，集合不存在时幂等跳过）",
+        )
 
     return router
