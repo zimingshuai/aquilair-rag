@@ -78,7 +78,7 @@ def test_decision_unknown_keys_fidelity() -> None:
     content = "\n".join(render_decision_lines(decision, _index()))
     assert '- 其余：{"customNode":"节点备注"}' in content  # node 层（无缩进）
     assert '  - 其余：{"customOut":"输出备注"}' in content  # output 层（两空格）
-    assert '  - 其余：{"customCond":"条件备注"}' in content  # 条件单元层（与行对齐）
+    assert '  - 其余（金额）：{"customCond":"条件备注"}' in content  # 条件单元层（列名定位）
 
 
 def test_decision_non_dict_parts_fidelity() -> None:

@@ -28,6 +28,7 @@ from ontology.element_text import (
     rest_json_line,
     search_text_header,
 )
+from ontology.element_text_extra import operand_extra_lines
 from ontology.model import (
     STEP_TYPE_ALGORITHM,
     STEP_TYPE_DATA,
@@ -60,6 +61,10 @@ _STEP_CONFIG_KNOWN_KEYS = {
 # _ASSIGNMENT_KNOWN_KEYS / _MAPPING_KNOWN_KEYS：赋值项与入参映射项的已知键。
 _ASSIGNMENT_KNOWN_KEYS = ("propertyRefCode", "assignValue")
 _MAPPING_KNOWN_KEYS = ("inputName", "source")
+# _STEP_KNOWN_KEYS：步骤对象本身的已知键（含四类步骤配置键）；其余键保真。
+_STEP_KNOWN_KEYS = (
+    "orderIndex", "stepType", "name", "warningStatus", "notification", "data", "function", "algorithm"
+)
 
 
 # ===========一、步骤排序与通用细节==========
@@ -131,6 +136,7 @@ def _step_detail_lines(step_type: str, config: dict, index: ModelIndex | None) -
             prop_text = property_ref_display(assignment.get("propertyRefCode"), index)
             assign_text = render_operand(assignment.get("assignValue"), index)
             lines.append(f"{prefix}- 赋值：{prop_text} ← {assign_text}")
+            lines.extend(operand_extra_lines(assignment.get("assignValue"), prefix))
             rest_line = rest_json_line(assignment, _ASSIGNMENT_KNOWN_KEYS, "其余", prefix)
             if rest_line:
                 lines.append(rest_line)
@@ -141,6 +147,8 @@ def _step_detail_lines(step_type: str, config: dict, index: ModelIndex | None) -
                 continue
             text = render_value(config[key]) if key == "channel" else render_operand(config[key], index)
             lines.append(f"{prefix}- {label}：{text}")
+            if key != "channel":
+                lines.extend(operand_extra_lines(config[key], prefix))
     elif step_type == STEP_TYPE_FUNCTION:
         # 函数步骤：函数、函数版本、部署包、逐条入参映射
         if not is_blank(config.get("functionRefCode")):
@@ -168,6 +176,9 @@ def _mapping_lines(config: dict, prefix: str, index: ModelIndex | None) -> list[
         lines.append(f"{prefix}- 入参：{_input_mapping_text(mapping, index)}")
         if not isinstance(mapping, dict):
             continue
+        lines.extend(
+            operand_extra_lines(mapping.get("source"), prefix, subject=ref_or_missing(mapping.get("inputName")))
+        )
         rest_line = rest_json_line(mapping, _MAPPING_KNOWN_KEYS, "其余", prefix)
         if rest_line:
             lines.append(rest_line)
@@ -185,6 +196,9 @@ def _step_lines(rank: int, step: dict, index: ModelIndex | None) -> list[str]:
     lines.extend(_step_detail_lines(step_type, config if isinstance(config, dict) else {}, index))
     if not is_blank(step.get("warningStatus")):
         lines.append(f"  - 告警状态：{render_value(step['warningStatus'])}")
+    step_rest = rest_json_line(step, _STEP_KNOWN_KEYS, "其余", "  ")
+    if step_rest:
+        lines.append(step_rest)
     return lines
 
 

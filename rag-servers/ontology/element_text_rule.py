@@ -31,6 +31,7 @@ from ontology.element_text import (
     search_text_header,
 )
 from ontology.element_text_decision import render_decision_lines
+from ontology.element_text_extra import ast_extra_line, operand_extra_lines
 from ontology.model import ModelIndex, iter_rule_bindings
 from ontology.render import (
     json_compact,
@@ -95,6 +96,10 @@ def _binding_lines(then: object, index: ModelIndex | None, prefix: str = "") -> 
                 })
             head += f"：参数映射 {'，'.join(parts)}"
         lines.append(head)
+        for mapping in mappings if isinstance(mappings, list) else []:
+            if isinstance(mapping, dict):
+                param_text = ref_or_missing(mapping.get("paramName"))
+                lines.extend(operand_extra_lines(mapping.get("source"), f"{prefix}  ", subject=param_text))
         if merged_rest:
             lines.append(f"{prefix}  - 其余：{json_compact(merged_rest)}")
         # 绑定项本身（actionRefCode / parameterMappings 之外）的未知键保真
@@ -139,6 +144,10 @@ def _branch_lines(branches: object, index: ModelIndex | None) -> list[str]:
         branch_then = branch.get("then")
         # 结果表达式：公式行与引用明细行各占一行（AST 引用码与关系路径不丢）
         lines.extend(f"  {line}" for line in render_expression_lines(branch_then, index))
+        branch_ast = branch_then.get("expressionAst") if isinstance(branch_then, dict) else None
+        branch_extra = ast_extra_line(branch_ast, "  ")
+        if branch_extra:
+            lines.append(branch_extra)
         lines.extend(_binding_lines(branch_then, index, prefix="  "))
         # 分支 then 与分支项本身的其余未知键保真
         then_rest = _then_rest_line(branch_then, "  ")
@@ -202,6 +211,9 @@ def _rule_config_lines(rule: dict, index: ModelIndex | None) -> list[str]:
     if expression_lines:
         lines.append("## 表达式")
         lines.extend(expression_lines)  # 公式行与引用明细行（各自有则输出）
+        expression_extra = ast_extra_line(config.get("expressionAst"))
+        if expression_extra:
+            lines.append(expression_extra)
     branch_lines = _branch_lines(config.get("branches"), index)
     if branch_lines:
         lines.append("## 分支")
@@ -212,6 +224,9 @@ def _rule_config_lines(rule: dict, index: ModelIndex | None) -> list[str]:
     then = config.get("then")
     then_lines = []
     then_lines.extend(render_expression_lines(then, index))  # 公式行 + 引用明细行
+    then_extra = ast_extra_line(then.get("expressionAst") if isinstance(then, dict) else None)
+    if then_extra:
+        then_lines.append(then_extra)
     then_lines.extend(_binding_lines(then, index))
     then_rest = _then_rest_line(then, "  ")
     if then_rest:

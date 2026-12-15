@@ -22,6 +22,7 @@ from ontology.element_text import (
     render_value,
     rest_json_line,
 )
+from ontology.element_text_extra import ast_extra_line
 from ontology.model import MISSING_NAME, ModelIndex
 from ontology.render import json_compact, render_ast
 
@@ -95,6 +96,9 @@ def _input_lines(inputs: object, index: ModelIndex | None) -> list[str]:
         rest_line = rest_json_line(item, _INPUT_KNOWN_KEYS, "其余", "  ")
         if rest_line:
             lines.append(rest_line)
+        ast_line = ast_extra_line(ast_node, "    ")
+        if ast_line:
+            lines.append(ast_line)
     return lines
 
 
@@ -197,24 +201,57 @@ def _result_unit_text(column_id: object, unit: object, output_names: dict, index
     return f"{column_name} = {value_text}"
 
 
-def _unit_rest_lines(row: dict, known_keys: tuple[str, ...], section: str) -> list[str]:
-    """收集行内条件或结果单元的「其余」保真行（缩进与所在行对齐）。
+def _unit_rest_lines(row: dict, known_keys: tuple[str, ...], section: str, names: dict) -> list[str]:
+    """收集行内条件或结果单元的「其余（列名）」保真行（缩进与所在行对齐）。
 
     Args:
         row: 数据行 dict。
         known_keys: 条件或结果单元的已知键元组。
         section: "conditions" 或 "results"。
+        names: 本节点列 ID -> 列名映射（找不到列时原样输出列 ID）。
     Returns:
         保真行列表；单元无未知非空键时为空列表。
     """
     lines = []
     units = row.get(section)
     if isinstance(units, dict):
-        for unit in units.values():
+        for column_id, unit in units.items():
             if isinstance(unit, dict):
-                rest_line = rest_json_line(unit, known_keys, "其余", "  ")
+                column_name = names.get(column_id, column_id)
+                rest_line = rest_json_line(unit, known_keys, f"其余（{column_name}）", "  ")
                 if rest_line:
                     lines.append(rest_line)
+    return lines
+
+
+def _unit_extra_lines(
+    row: dict, section: str, ast_keys: tuple[str, ...], label: str, names: dict
+) -> list[str]:
+    """收集行内条件或结果单元语法树的附加字段行（带列名定位）。
+
+    Args:
+        row: 数据行 dict。
+        section: "conditions" 或 "results"。
+        ast_keys: 需要检查的语法树键名元组（按顺序逐个产出）。
+        label: 附加字段行中文字段名（条件附加字段 / 结果附加字段）。
+        names: 本节点列 ID -> 列名映射（找不到列时原样输出列 ID）。
+    Returns:
+        附加字段行列表；语法树无未知键或单元不是 dict 时为空列表。
+    """
+    lines = []
+    units = row.get(section)
+    if not isinstance(units, dict):
+        return lines
+    for column_id, unit in units.items():
+        if not isinstance(unit, dict):
+            continue
+        column_name = names.get(column_id, column_id)
+        for ast_key in ast_keys:
+            ast_node = unit.get(ast_key)
+            if isinstance(ast_node, dict):
+                extra_line = ast_extra_line(ast_node, "  ", f"{label}（{column_name}）")
+                if extra_line:
+                    lines.append(extra_line)
     return lines
 
 
@@ -253,8 +290,14 @@ def _row_lines(node: dict, index: ModelIndex | None) -> list[str]:
         if result_texts:
             parts.append("；".join(result_texts))
         lines.append(f"  - 第 {row_index} 行：{' → '.join(parts)}")
-        lines.extend(_unit_rest_lines(row, _CONDITION_UNIT_KNOWN_KEYS, "conditions"))
-        lines.extend(_unit_rest_lines(row, _RESULT_UNIT_KNOWN_KEYS, "results"))
+        lines.extend(_unit_rest_lines(row, _CONDITION_UNIT_KNOWN_KEYS, "conditions", input_names))
+        lines.extend(_unit_rest_lines(row, _RESULT_UNIT_KNOWN_KEYS, "results", output_names))
+        lines.extend(
+            _unit_extra_lines(
+                row, "conditions", ("rightExpressionAst", "expressionAst"), "条件附加字段", input_names
+            )
+        )
+        lines.extend(_unit_extra_lines(row, "results", ("expressionAst",), "结果附加字段", output_names))
         row_rest = rest_json_line(row, _ROW_KNOWN_KEYS, "其余", "  ")
         if row_rest:
             lines.append(row_rest)
