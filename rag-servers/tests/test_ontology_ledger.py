@@ -63,7 +63,7 @@ def _element_rows() -> list[dict]:
 
 # ===========二、账本集合定义==========
 def test_build_ledger_fields_matches_spec() -> None:
-    """字段名、主键、VARCHAR 字节上限与占位向量 dim=1 与规格一致。
+    """字段名、主键、VARCHAR 字节上限与占位向量 dim=2 与规格一致。
 
     Returns:
         None；字段缺失、类型或长度上限不符即失败。
@@ -99,7 +99,7 @@ def test_build_ledger_fields_matches_spec() -> None:
     assert fields["revision"].dtype == DataType.INT64
     assert fields["element_count"].dtype == DataType.INT64
     assert fields["placeholder_vector"].dtype == DataType.FLOAT_VECTOR
-    assert fields["placeholder_vector"].params["dim"] == 1
+    assert fields["placeholder_vector"].params["dim"] == 2
 
 
 def test_ensure_collection_creates_with_placeholder_index_and_is_idempotent(tmp_path) -> None:
@@ -197,7 +197,7 @@ def test_replace_model_writes_ingested_row_and_reads_back(tmp_path, caplog) -> N
     stored = client.collections[LEDGER_COLLECTION]["rows"][MOCK_PROJECT_ID]
     assert stored["status"] == ONTOLOGY_STATUS_INGESTED
     assert stored["error_msg"] == ""
-    assert stored["placeholder_vector"] == [0.0]
+    assert stored["placeholder_vector"] == [0.0, 0.0]
     assert datetime.fromisoformat(stored["synced_at"])
     assert stored["updated_at"] == stored["synced_at"]
     assert stored["content_hash"] == model["content_hash"]
@@ -255,7 +255,7 @@ def test_mark_failed_inserts_failed_row_when_absent(tmp_path, caplog) -> None:
     assert row["synced_at"] == ""
     assert datetime.fromisoformat(row["updated_at"])
     stored = client.collections[LEDGER_COLLECTION]["rows"][MOCK_PROJECT_ID]
-    assert stored["placeholder_vector"] == [0.0]
+    assert stored["placeholder_vector"] == [0.0, 0.0]
     assert "====本体模型账本标记失败==" in caplog.text
 
 

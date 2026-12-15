@@ -419,7 +419,7 @@ def build_model_row(**overrides) -> dict:
         "error_msg": "",
         "synced_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:00:00+00:00",
-        "placeholder_vector": [0.0],
+        "placeholder_vector": [0.0, 0.0],
     }
     row.update(overrides)
     return row

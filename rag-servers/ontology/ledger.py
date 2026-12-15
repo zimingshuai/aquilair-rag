@@ -6,7 +6,7 @@
 
 设计约束（两条 Milvus 事实限制）：
 1. Milvus 集合必须至少有一个向量字段——账本集合的 ``placeholder_vector``
-   仅用于满足该约束，永不用于检索，写入时固定 ``[0.0]`` 并建 FLAT + IP 索引；
+   仅用于满足该约束，永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引；
 2. 工作区模型快照约 370 KB，超过 JSON 字段单行大小上限——账本不保存快照。
 """
 
@@ -42,12 +42,13 @@ LEDGER_VARCHAR_LIMITS = {
     "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
 }
 # PLACEHOLDER_VECTOR_FIELD：占位向量字段名——仅用于满足 Milvus
-# 「集合必须至少有一个向量字段」的约束，永不用于检索，写入固定 [0.0]。
+# 「集合必须至少有一个向量字段」的约束，永不用于检索，写入固定 [0.0, 0.0]。
 PLACEHOLDER_VECTOR_FIELD = "placeholder_vector"
-# PLACEHOLDER_VECTOR_DIM：占位向量的维度（固定 1 维）。
-PLACEHOLDER_VECTOR_DIM = 1
+# PLACEHOLDER_VECTOR_DIM：占位向量的维度（固定 2 维）。Milvus 服务端要求稠密
+# 向量维度落在 2~32768 之间，1 维会被拒绝（create_collection 报 invalid dimension）。
+PLACEHOLDER_VECTOR_DIM = 2
 # PLACEHOLDER_VECTOR_VALUE：每次写入占位向量字段的固定取值。
-PLACEHOLDER_VECTOR_VALUE = [0.0]
+PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
 # PLACEHOLDER_INDEX_TYPE / PLACEHOLDER_METRIC_TYPE：占位向量的索引类型与度量
 # （FLAT + IP，仅保证集合可加载，不参与任何相似度检索）。
 PLACEHOLDER_INDEX_TYPE = "FLAT"
@@ -102,7 +103,7 @@ def build_ledger_fields() -> list[FieldSchema]:
         - ``error_msg``：最近一次失败原因（VARCHAR 4096 字节）；
         - ``synced_at``：最近一次成功同步时间 ISO 8601 UTC（VARCHAR 64 字节）；
         - ``updated_at``：最近一次更新时间 ISO 8601 UTC（VARCHAR 64 字节）；
-        - ``placeholder_vector``：占位向量（FLOAT_VECTOR dim=1），仅满足
+        - ``placeholder_vector``：占位向量（FLOAT_VECTOR dim=2），仅满足
           「集合必须至少有一个向量字段」约束，永不参与检索。
     """
     # limits：VARCHAR 字段字节上限查找表（长度常量单一来源）。
@@ -148,7 +149,7 @@ def build_ledger_fields() -> list[FieldSchema]:
             max_length=limits["updated_at"],
         ),
         # 占位向量：仅用于满足 Milvus「集合必须至少有一个向量字段」的约束，
-        # 永不用于检索；写入固定 [0.0]，建 FLAT + IP 索引。
+        # 永不用于检索；写入固定 [0.0, 0.0]，建 FLAT + IP 索引。
         FieldSchema(
             name=PLACEHOLDER_VECTOR_FIELD,
             dtype=DataType.FLOAT_VECTOR,
