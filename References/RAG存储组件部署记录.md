@@ -42,7 +42,7 @@ docker compose，standalone 模式（单机单节点），服务端 **v3.0.7**�
 
 | 容器 | 镜像 | 说明 |
 | --- | --- | --- |
-| `milvus-standalone` | `milvusdb/milvus:v3.0.7` | Milvus 主服务，对外端口 19530（gRPC）；9091（健康检查 / WebUI）只绑定 `127.0.0.1` |
+| `milvus-standalone` | `milvusdb/milvus:v3.0.7` | Milvus 主服务，对外端口 19530（gRPC）；9091（健康检查 / WebUI）绑定 `0.0.0.0`（2026-12-15 由 `127.0.0.1` 放开，内网可达；无鉴权，150 的 ufw 未启用） |
 | `milvus-etcd` | `quay.io/coreos/etcd:v3.5.25` | 元数据存储（仅容器网络） |
 | `milvus-minio` | `milvusdb/minio:RELEASE.2024-12-18T13-15-44Z` | Milvus 自用的内部对象存储（仅容器网络，不发布端口） |
 | `milvus-milvus-volume-init-1` | 同 Milvus 镜像 | 一次性任务：把数据目录属主改成镜像内的 `milvus` 用户（uid 999）后退出，状态 `Exited (0)` 属正常 |
@@ -55,7 +55,7 @@ docker compose，standalone 模式（单机单节点），服务端 **v3.0.7**�
 
 1. 镜像标签按官方安装文档改为 `v3.0.7`（仓库源文件里写的是发布流程改写前的上一个补丁号）。
 2. 内部 MinIO 去掉端口发布（官方文件会占用宿主机 9000 / 9001）；凭据不再用官方默认值，改为随机生成后放同目录 `.env`，变量缺失时编排拒绝启动。
-3. `9091` 改为只绑定 `127.0.0.1`。
+3. `9091` 原改为只绑定 `127.0.0.1`；2026-12-15 改回 `0.0.0.0:9091:9091`（使内网其他机器可直接访问 WebUI；改前备份为 `docker-compose.yml.bak.<时间戳>`，改后 `docker compose up -d standalone` 重建容器）。
 4. 三个常驻服务加资源上限、`restart: unless-stopped` 与日志轮转；网络名沿用 `milvus_milvus`（Attu 经该网络按容器名连接）。
 
 ### docker-compose.yml（`/opt/milvus/docker-compose.yml`）
@@ -64,7 +64,7 @@ docker compose，standalone 模式（单机单节点），服务端 **v3.0.7**�
 # Milvus standalone v3.0.7
 # 来源：官方仓库 v3.0.7 标签下的 deployments/docker/standalone/docker-compose.yml
 #       （镜像标签按官方安装文档改为 v3.0.7）。
-# 本机调整：内部 MinIO 不发布端口、凭据取自同目录 .env；9091 仅绑定 127.0.0.1；
+# 本机调整：内部 MinIO 不发布端口、凭据取自同目录 .env；9091 绑定 0.0.0.0（2026-12-15 起）；
 #           三个常驻服务加资源上限、自动重启与日志轮转；网络名沿用 milvus_milvus。
 x-milvus-image: &milvus-image milvusdb/milvus:v3.0.7
 
@@ -172,7 +172,7 @@ services:
       retries: 3
     ports:
       - "19530:19530"
-      - "127.0.0.1:9091:9091"
+      - "0.0.0.0:9091:9091"
     depends_on:
       milvus-volume-init:
         condition: service_completed_successfully
@@ -215,7 +215,7 @@ docker compose up -d
 # 查看状态：三个常驻服务应为 healthy，初始化任务为 Exited (0)
 docker compose ps -a
 
-# 健康检查（9091 只在本机回环可达，须在 150 上执行）
+# 健康检查（150 本机；9091 自 2026-12-15 起内网可达）
 curl -f http://127.0.0.1:9091/healthz    # 返回 OK
 
 # 日志
@@ -227,16 +227,16 @@ docker compose config --quiet
 
 ### 管理端口与 WebUI
 
-- `9091`（健康检查、指标、WebUI）只绑定 `127.0.0.1`，内网其他机器访问不到；rag-servers 只连 `19530`，不依赖 `9091`。
-- 要在浏览器里看 Milvus 自带的 WebUI，先建 SSH 隧道 `ssh -L 9091:127.0.0.1:9091 <登录用户>@192.168.1.150`，再打开 `http://127.0.0.1:9091/webui/`。
+- `9091`（健康检查、指标、WebUI）绑定 `0.0.0.0`（2026-12-15 由 `127.0.0.1` 改为所有地址，内网其他机器可直接访问）；rag-servers 只连 `19530`，不依赖 `9091`。
+- 浏览器直接打开 `http://192.168.1.150:9091/webui/`（WebUI 无鉴权；150 的 ufw 为 inactive，同网段任意来源可访问——如需限制来源网段，另配 iptables/ufw）。
 
 ### 已初始化的库与 Collection
 
 | 对象 | 名称 | 说明 |
 | --- | --- | --- |
 | 数据库 | `rag` | rag-servers 专属库，手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务） |
-| Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；2026-12-15 联调清理后为空（查询 0 行） |
-| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；默认 `FLAT` + `IP`，另有标量索引 `model_id`、`element_type`；2026-12-15 联调后 507 行 |
+| Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；2026-12-15 重建为 AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
+| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；2026-12-15 索引改为 AUTOINDEX + IP（原 FLAT），标量索引 `model_id`、`element_type`；507 行 |
 | Collection | `rag_ontology_ledger` | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；2026-12-15 联调后 1 行 |
 | Collection | `rag_document_ledger` | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；2026-12-15 联调后 0 行 |
 
@@ -254,7 +254,7 @@ Collection `rag_chunks` 关键结构：
 | `content_hash` | VARCHAR（chunk 文本哈希，删除同步比对用） |
 | `source` / `title` / `timestamp` | VARCHAR / VARCHAR / INT64 |
 
-索引：`dense_vector` 用 IVF_SQ8（IP，nlist 见 config.ini）；`sparse_vector` 用 SPARSE_INVERTED_INDEX（IP）。
+索引：`dense_vector` 用 AUTOINDEX（IP）；`sparse_vector` 用 SPARSE_INVERTED_INDEX（IP）；`knowledge_id`、`doc_id` 用 INVERTED。
 
 ### 后续升级注意
 

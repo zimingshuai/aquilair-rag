@@ -1,6 +1,6 @@
 # rag-servers
 
-供应链知识库 RAG 检索服务，通过 MCP 协议作为工具供 Dify Agent（1.6+）/ Cursor / Claude Desktop 接入；同时提供本体管理平台模型定义（实体、关系、规则、动作、算法、函数）的元数据检索。
+**本体知识库** RAG 检索服务（核心）：把本体管理平台的工作区模型（对象、属性、关系、规则、动作、算法、函数）同步进 Milvus，供 Agent 在忘记对象/属性/关系时来知识库检索、用 search 查 action/function/规则；经 MCP 协议作为工具供 Dify Agent（1.6+）/ Cursor / Claude Desktop 接入。另保留供应链文档库（国标 PDF 等资料）检索，属非核心的补充数据。
 
 > 项目：Aquilair-dify-RAG（配套设计文档见 `../References/RAG设计文档.md`）
 
@@ -8,17 +8,16 @@
 
 | 关注点 | 选型 |
 | --- | --- |
-| 编排框架 | LlamaIndex（结构化索引/图编排）+ 底层 pymilvus（混合检索，框架无关） |
-| 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索）；四个集合：`rag_chunks`（文档分块）、`rag_ontology`（本体元数据元素）、`rag_ontology_ledger`（本体模型账本）、`rag_document_ledger`（文档库账本） |
+| 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；四个集合：`rag_chunks`（文档分块）、`rag_ontology`（本体元数据元素）、`rag_ontology_ledger`（本体模型账本）、`rag_document_ledger`（文档库账本） |
 | Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；arkruntime SDK 逐条并发调用，客户端 L2 归一化后写入）；文档库与本体检索共用 |
-| 重排序 | 无（2026-12-15 去掉重排层）；排序由 Milvus 混合检索融合分决定（`weighted` 默认 / `rrf` 可配），归一化后 `score_source` 恒为 `fusion_normalized` |
-| 对外接口 | MCP 门面（`mcp_server.py`，stdio/SSE/Streamable-HTTP 三传输，Dify 1.6+「工具 → MCP」接入），7 个工具（文档库 4 + 本体元数据 3） |
+| 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量 `metric_type`，默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；检索按 `parent_id` 由 Milvus 服务端分组（`group_by_field`）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒 `fusion_normalized` |
+| 对外接口 | MCP 门面（`mcp_server.py`，stdio/SSE/Streamable-HTTP 三传输，Dify 1.6+「工具 → MCP」接入），7 个工具（本体元数据 3 + 文档库 4） |
 
 **核心边界（重要）**：
 
-- **混合检索（稠密+稀疏）** 直接用底层 `pymilvus.hybrid_search`，**框架无关**（绕开 LlamaIndex 对 Milvus 稀疏向量支持弱的问题）。
-- **结构化索引/图**（术语、引用关系、摘要树，见设计文档 §12）用 LlamaIndex。
-- **单一事实源**：chunk + 稠密/稀疏向量只存一份在 Milvus，由 pymilvus 统一读写；LlamaIndex 不碰混合检索 collection。
+- **核心是本体知识库**：本体对象/属性/关系/规则/动作/算法/函数按「元素单元」入库（不切分、每个元素完整可读全文），Agent 经 `search_ontology`（自然语言 → dense+sparse 向量相似度召回）/ `list_ontology_elements` / `get_ontology_element` 取得。
+- **文档库**（供应链国标 PDF）是另一类资料，父子块检索保留，但不是核心（分块/摘要等文档增强优先级低于本体检索）。
+- **单一事实源**：向量只存一份在 Milvus，读写统一走 `MilvusClient`；父子块切分用普通字典结构承载（原 LlamaIndex 中转层已于 2026-12-15 移除）。
 
 ## 目录结构
 
@@ -26,40 +25,42 @@
 rag-servers/
 ├── config.ini                  # 配置（Milvus / 豆包向量模型 / 检索参数 / 本体检索）
 ├── pyproject.toml              # 依赖定义（uv 管理，2026-08-31 收编 requirements.txt）
-├── uv.lock                     # 依赖锁定（314 包闭包；uv sync 按此复现环境）
+├── uv.lock                     # 依赖锁定（298 包闭包；uv sync 按此复现环境）
 ├── .python-version             # 解释器版本锚（3.12，实测锁定组合的前提）
 ├── base/
-│   ├── config.py               # 配置管理
+│   ├── config.py               # 配置管理（初始化 fail-fast 校验）
+│   ├── hashing.py              # SHA-1 哈希工具（MinIO 内容哈希 / 文件哈希 / 分块文本哈希共用）
 │   └── create_logger.py        # 日志
 ├── core/
-│   ├── embedding_client.py     # 【完成】封装火山方舟豆包向量模型（多模态向量接口 dense+sparse）
-│   ├── document_processor.py   # 【完成】LangChain 加载器 + LlamaIndex 父子节点编排
-│   ├── vector_store.py         # 【完成】Milvus 存储层：连接/建表/索引维护/写入删除（检索已移出）
+│   ├── embedding_client.py     # 【完成】封装火山方舟豆包向量模型（多模态向量接口 dense+sparse；单条查询 LRU 缓存）
+│   ├── document_processor.py   # 【完成】LangChain 加载器 + 语义/Markdown 结构/递归三层切分的父子块（普通字典结构）
+│   ├── vector_store.py         # 【完成】Milvus 存储层（MilvusClient）：连接/建表(AUTOINDEX+标量索引)/写入删除（检索已移出）
 │   ├── sync_service.py         # 【完成】MinIO 到 Milvus 增量同步（ETag 指纹比对，临时文件即用即删）
 │   ├── sync_helpers.py         # 【完成】同步流程纯数据转换（对象键解析、分块行组装）
 │   ├── pdf_flag.py             # 【完成】PDF 扩展名判断辅助
-│   ├── searcher.py             # 【完成】检索力学门面：混合检索(融合策略可配)+查询期IVF+父块去重
+│   ├── searcher.py             # 【完成】检索力学门面：混合检索(融合策略可配)+父块服务端分组（group_by_field）
 │   ├── hybrid_search.py        # 【完成】共享混合检索执行与融合分归一化（文档库与本体检索共用）
 │   ├── llm_client.py           # 【完成】查询改写用 OpenAI 兼容 LLM 客户端（requests 直连，[llm] 配置）
 │   ├── prompts.py              # 【完成】检索编排层提示词（策略选择/HyDE/子查询/回溯）
 │   ├── strategy_selector.py    # 【完成】LLM 检索策略选择，失败回退直接检索
 │   ├── filters.py              # 【完成】metadata_condition → Milvus 表达式翻译（含否定路径）
 │   └── rag_system.py           # 【完成】检索编排（策略改写调度 + 过滤契约 + records 组装）
-├── ontology/                   # 【完成】本体元数据检索（配置速查见 1e；2026-12-15 真实联调通过）
-│   ├── config.py               #   [ontology] 段配置（初始化即校验）
-│   ├── metadata_client.py      #   本体平台工作区模型接口客户端
+├── ontology/                   # 【完成】本体知识库（核心；配置速查见 1e；2026-12-15 真实联调通过）
+│   ├── config.py               #   [ontology] 段配置（project_ids 多项目、初始化即校验）
+│   ├── metadata_client.py      #   本体平台工作区模型接口客户端（按项目 ID 拉取）
 │   ├── model.py                #   工作区模型索引（正向 / 反向引用索引）
 │   ├── operands.py             #   动作步骤的引用扫描
 │   ├── validate.py             #   引用完整性校验（错误拒绝入库 / 警告知会）
+│   ├── element_contract.py     #   元素契约校验（validate_elements 与契约常量，自 indexer 拆出）
 │   ├── render.py               #   操作数、条件、表达式、语法树的可读文本渲染
 │   ├── element_text*.py        #   七类元素的可读全文与编码文本渲染（7 个模块；*_extra 未知字段保真、*_decision 决策表可读渲染）
 │   ├── schema.py               #   本体 Milvus 集合的字段定义与长度上限
-│   ├── store.py                #   本体元素集合存储层（字段 / 索引一致性校验、混合检索委托）
-│   ├── ledger.py               #   本体账本（Milvus 集合 rag_ontology_ledger：每项目一行，读操作强一致）
+│   ├── store.py                #   本体元素集合存储层（MilvusClient，AUTOINDEX+标量索引，字段/索引一致性校验）
+│   ├── ledger.py               #   本体账本（Milvus 集合 rag_ontology_ledger：每项目一行，读操作强一致；跨项目精确查）
 │   ├── element_payload.py      #   元素载荷（定义 + 反向关联）与哈希
 │   ├── elements.py             #   检索单元构建（标识、按字节长度校验）
-│   ├── indexer.py              #   同步编排（拉取 → 校验 → 单元化 → 编码 → 写库 → 写账本）
-│   └── retriever.py            #   检索编排（语义检索 / 精确列举 / 精确取元素）
+│   ├── indexer.py              #   同步编排（逐项目拉取 → 校验 → 单元化 → 编码 → 写库 → 写账本，结果汇总）
+│   └── retriever.py            #   检索编排（语义检索 / 精确列举 / 精确取元素；project_id 过滤）
 ├── api/
 │   ├── admin.py                # 【完成】内部管理接口（§8.2 知识库/文档运维 + 触发式同步 + §8.3 统一信封）
 │   ├── envelope.py             # 【完成】管理接口共用信封与 Bearer 鉴权判定
@@ -81,10 +82,10 @@ rag-servers/
 
 ## 已知问题与处理记录
 
-- **检索质量观察**（2026-12-15，真实库联调时发现）：本体真实库 507 个单元里属性占 360 个，语义检索结果里属性占比偏高。可选调整方向（待负责人决定）：属性全文带所属实体与描述、降低稀疏权重、MCP 按元素类型过滤。
+- **检索质量观察**（2026-12-15，真实库联调时发现）：本体真实库 507 个单元里属性占 360 个，语义检索结果里属性占比偏高。可选调整方向：属性全文带所属实体与描述、降低稀疏权重、MCP 按元素类型过滤；按「先评估、再调参」原则，待建评估集后用 RAGAS 对比决定（本体是核心定位，优先处理）。
 - **PostgreSQL 已整体移除**（2026-12-15）：文档库账本（`document` / `knowledge_base` 表）与本体账本（`ontology_model` / `ontology_element` 表）均迁到 Milvus 集合（`rag_document_ledger` / `rag_ontology_ledger`）；`chunk_map` 表取消（分块信息在 `rag_chunks` 字段里）；`storage/postgres_*` 模块、`psycopg2-binary` 依赖、`[postgres]` 配置段、`RAG_PG_PASSWORD` 一并删除。150 上 `rag_meta` 库三张空表未删（共享实例，由负责人决定）。账本集合用 `MilvusClient` 接口、默认强一致；受 Milvus 约束集合带 2 维占位向量 `placeholder_vector`（`[0.0, 0.0]`，不参与检索）。
 - **无重排层**（2026-12-15）：不再有重排模型/服务，`[rerank]` 配置与 `score_source=rerank` 已删除；分数只有 `fusion_normalized` 一套（见 9)）。`[ontology] rerank_enabled` 同删。
-- **代码规模口径澄清**（2026-08-26）：「单文件不超过 300 行」按**纯代码行**统计（非空、非注释、不计 docstring；中文说明与分段注释不受限）。当前贴近上限的文件：`tests/test_admin_api.py` 298、`ontology/element_text_rule.py` 297、`ontology/validate.py` 296、`ontology/ledger.py` 290、`tests/ontology_ledger_fakes.py` 290；改动前先拆分。口径由 `tests/test_code_standards.py` 固化并检查文件头说明。
+- **代码规模口径澄清**（2026-08-26）：「单文件不超过 300 行」按**纯代码行**统计（非空、非注释、不计 docstring；中文说明与分段注释不受限）。当前贴近上限的文件：`tests/test_admin_api.py` 298、`ontology/element_text_rule.py` 297、`ontology/validate.py` 296、`mcp_server.py` 291、`tests/ontology_ledger_fakes.py` 290、`storage/document_ledger.py` 286；改动前先拆分。口径由 `tests/test_code_standards.py` 固化并检查文件头说明。
 - **DRM 毒化文本层 PDF**（2026-08-26）：本批国标 PDF 经书生阅读器 DRM 处理，`get_text()` 提取的是被 ToUnicode 投毒的乱码（变体一：拉丁字母→康熙部首字如"犌犅/犜"；变体二：全文散布格拉哥里文/卡纳达文等生僻码点；变体三：仅吞标点的干净来源文件不判毒走快速路径）。渲染像素层完好。`OCRPDFLoader` 已内置双规则毒化检测（部首区计数 + 有效字符占比）+ 整页渲染 OCR 兜底路径。
 - **豆包视觉 OCR 引擎**（2026-08-26，当日升级为唯一 OCR 引擎）：`config.ini [ocr]`（火山方舟接入点）+ `.env RAG_ARK_API_KEY`。PDF 毒化页整页转写、Word 段落与表格内嵌图、PPT 图片、独立图片**全部走豆包视觉**，RapidOCR 及 onnxruntime 依赖已移除；整页版面还原优于本地 OCR（标准号空格、Markdown 层级、图题识别），单页约 11s。识别失败不回退：抛 `RuntimeError` → 同步链路标记文档 failed → 下一轮自动重试。注意：Seed 系列默认开启深度思考，必须带 `thinking: {"type": "disabled"}`，否则单页延迟恶化到分钟级超时。
 - **递归切分器字符级兜底**（2026-08-26）：OCR 文本可能完全无标点无换行，分隔符全部落空时原实现会把整篇当一个块输出（曾撞穿 Milvus `text` VARCHAR(8192) 上限导致入库失败），已在默认分隔符表尾补 `""` 字符级兜底，保证任何输入都能切成 `chunk_size` 内的块。
@@ -98,31 +99,29 @@ rag-servers/
 | --- | --- | --- |
 | 豆包向量模型（火山方舟） | SDK 调用：`arkruntime` 客户端，`config.ini [embedding] base_url` + 模型 `[embedding] model` | 多模态向量接口 `/embeddings/multimodal`（OpenAI 兼容 `/embeddings` 对该模型返回 400）；一次请求只产一个向量、稀疏恒开；密钥 `.env RAG_EMBEDDING_API_KEY`（缺省回退 `RAG_ARK_API_KEY`） |
 | 本体平台工作区模型接口 | `config.ini [ontology] platform_base_url` + `/v1/api/ontology/metadata/projects/{project_id}/agent/workspace-model` | Bearer 登录态 JWT（约 12 小时过期，过期后同步在拉取一步 401）；接口文档在平台 `/metadata/doc.html` |
-| Milvus WebUI（内置） | `http://192.168.1.150:9091/webui` | Milvus 3.0.7 内置运维面板（Home / Collections / Query / Tasks / Slow requests / Configurations / Tools）；150 上 9091 只绑 `127.0.0.1`：先 `ssh -L 9091:127.0.0.1:9091 <用户>@192.168.1.150`，再开 `http://127.0.0.1:9091/webui/`。偏系统可观测性与维护（慢请求阈值 `proxy.slowQuerySpanInSeconds`，显示最近 15 分钟） |
+| Milvus WebUI（内置） | `http://192.168.1.150:9091/webui` | Milvus 3.0.7 内置运维面板（Home / Collections / Query / Tasks / Slow requests / Configurations / Tools）；2026-12-15 起 150 上 `9091` 绑定 `0.0.0.0`（原 `127.0.0.1`），内网直接访问（WebUI 无鉴权，150 ufw 未启用，同网段可访问；要限制来源另配防火墙）。偏系统可观测性与维护（慢请求阈值 `proxy.slowQuerySpanInSeconds`，显示最近 15 分钟） |
 | Attu（Milvus 可视化） | `http://192.168.1.150:3001` | 独立部署（v3.0.0，登录方式与资源配置见部署记录）；面向数据库管理与操作任务（集合/数据浏览、增删改查）；与 WebUI 分工互补 |
 
 ## 配置速查表（改哪个文件、哪个字段）
 
 **总规则**：运行参数只改 `rag-servers/config.ini`；密钥只改 `.env`（模板见 `.env.example`）。`base/config.py` 只在**新增字段**时改动（读取 config.ini 并暴露为 `Config.XXX` 属性）。代码内仅保留两类常量：字段白名单（如 `FILTERABLE_FIELDS`）与 Milvus 事实性约束（如 `vector_schema` 的合法枚举与参数区间），其余调参项已全部配置化。
 
-**配置 fail-fast**：`Config` 初始化即校验枚举与数值（拼错 `fusion_strategy = weigthed` 会直接抛 `ValueError`，不再静默回退 weighted 导致调参实验结论错误）；索引类型/度量/PQ/HNSW 的合法性由 `vector_schema.validate_dense_params` 在 `VectorStore` 构造时校验。
+**配置 fail-fast**：`Config` 初始化即校验枚举与数值（拼错 `fusion_strategy = weigthed` 会直接抛 `ValueError`，不再静默回退导致调参结论错误）；`metric_type`（IP/COSINE/L2）与本体侧 `metric_type` 均由 `Config`/`OntologyConfig` 校验；稠密索引已固定 `AUTOINDEX`，无索引家族调参项。
 
 ### 1) 检索链路（`core/searcher.py` + `core/rag_system.py`）
 
 | 参数 | 改哪里（文件 → 字段/常量） | 说明 |
 | --- | --- | --- |
 | 默认 top_k | `config.ini` → `[retrieval] retrieval_k` | 调用方未传条数时的返回数量 |
-| 召回放大倍数 | `config.ini` → `[retrieval] recall_ratio` | 粗排候选量 = top_k × 该值 |
-| **粗排融合策略** | `config.ini` → `[retrieval] fusion_strategy`（`weighted` 加权分数 / `rrf` 倒数排名融合） | weighted→`WeightedRanker(w1,w2)`；rrf→`RRFRanker(k)`；跨模型分数不可比时 rrf 更稳 |
+| 召回放大倍数 | `config.ini` → `[retrieval] recall_ratio` | 召回量 = top_k × 该值；服务端按 `parent_id` 分组时其语义为「分组组数」 |
+| **粗排融合策略** | `config.ini` → `[retrieval] fusion_strategy`（`rrf` 默认 / `weighted` 可配） | rrf→`RRFRanker(k)`（官方推荐：无特别侧重时用 RRF，两路分数尺度不可比时更稳）；weighted→`WeightedRanker(w1,w2)`（分数尺度差异大，权重需经验调） |
 | 融合权重（weighted 专用） | `config.ini` → `[retrieval] dense_weight / sparse_weight` | 仅 `fusion_strategy=weighted` 生效 |
 | RRF 平滑常数（rrf 专用） | `config.ini` → `[retrieval] rrf_k` | 越大越偏多路共同命中，经典值 60 |
-| 查询期搜索簇数 nprobe | `ivf_auto=true`：自动 ≈`nprobe_ratio`×nlist；`ivf_auto=false`：`config.ini` → `[retrieval] nprobe` | 仅 IVF 族生效 |
-| nprobe 缓存时长 | `config.ini` → `[retrieval] nprobe_cache_seconds` | 0 = 每次查询都按实体数重算 |
-| HNSW 查询候选队列 ef | `config.ini` → `[retrieval] hnsw_ef` | 仅 HNSW 生效，自动抬到 ≥ 召回量 |
+| 服务端父块分组 | 无本地配置：`core/rag_system.py` 常量 `GROUP_BY_PARENT_FIELD="parent_id"`；`searcher.search(..., group_by_field=...)` | Milvus `hybrid_search` 的 kwargs `group_by_field`：同父块只返回分值最佳 1 条（取代放大召回后的客户端去重）；过滤 `expr` 必须放每路 `AnnSearchRequest` 上并两路都带 |
 | 召回量上限/分数阈值 | 无本地字段——由调用方传入（MCP 工具参数 / 直接调用），经 `rag_system.retrieve(...)` 生效 | 参数不入 config.ini；阈值**逐条过滤**（不在首个低分处截断） |
 | 元数据过滤白名单 | `core/filters.py` → 常量 `FILTERABLE_FIELDS`（`rag_system` 兼容再导出） | 允许出现在 metadata_condition 的标量字段；比较符全集见同文件 `COMPARISON_OPERATORS` |
 | 查询改写策略开关 | `config.ini` → `[retrieval] query_rewrite_strategy` | false 时恒走直接检索 |
-| 子查询最大条数 | `config.ini` → `[retrieval] max_sub_queries` | 每路召回预算 = ⌈召回量 ÷ 子问题数⌉，合并后按 chunk id 去重 |
+| 子查询最大条数 | `config.ini` → `[retrieval] max_sub_queries` | 每路召回预算 = ⌈召回量 ÷ 子问题数⌉，多路并发执行，合并后按 chunk id 去重 |
 
 ### 1b) 内部管理接口（`api/admin.py`）
 
@@ -142,7 +141,7 @@ rag-servers/
 | --- | --- | --- |
 | 传输方式 | `config.ini` → `[mcp] transport`（`stdio` / `sse` / `streamable-http`） | stdio=本地 IDE/Cursor（无端口）；sse=Dify「工具 → MCP」（端点 `/sse`）；streamable-http=新协议（端点 `/mcp`） |
 | 监听地址 / 端口 | `config.ini` → `[mcp] host / port` | SSE/HTTP 传输用（默认 8800，避开检索 8000 / 管理 8001）；stdio 忽略 |
-| 工具面 | `mcp_server.py` → `@mcp.tool` 注册区；清单常量 `TOOL_NAMES` | 文档库 4 个：`search_knowledge`（检索四元组，`doc_id` 可限定单文档）/ `list_documents` / `get_document_status` / `health`；本体元数据 3 个：`search_ontology`（语义检索，可按单个元素类型过滤）/ `list_ontology_elements`（按类型与关键字精确列举）/ `get_ontology_element`（按引用码取完整定义）。说明文字即 LLM 可见的工具描述 |
+| 工具面 | `mcp_server.py` → `@mcp.tool` 注册区；清单常量 `TOOL_NAMES` | 本体知识库 3 个（核心）：`search_ontology`（语义检索；可按单个元素类型过滤，可选 `project_id` 限定项目，缺省检索全部配置项目）/ `list_ontology_elements`（按类型与关键字精确列举，可选 `project_id`，返回含 `model_id`）/ `get_ontology_element`（按引用码取完整定义，可选 `project_id`；不传且跨项目重复时报歧义错误）；文档库 4 个：`search_knowledge`（检索四元组，`doc_id` 可限定单文档）/ `list_documents` / `get_document_status` / `health`。说明文字即 LLM 可见的工具描述 |
 | 本体检索默认条数 | `config.ini` → `[ontology] retrieval_k` | `search_ontology` 的 `top_k` 默认值取自配置，上限沿用 `MAX_TOP_K` |
 | 本体列举默认 / 上限条数 | `mcp_server.py` → 常量 `DEFAULT_ONTOLOGY_LIST_LIMIT` / `MAX_ONTOLOGY_LIST_LIMIT` | 默认 50、最大 200（防一次拉全量拖挂 LLM 上下文） |
 | 依赖 | `pyproject.toml` → `mcp[cli]>=2.1,<3` | mcp 2.0 起 FastMCP 更名 `MCPServer`（`mcp.server.mcpserver`） |
@@ -169,23 +168,21 @@ rag-servers/
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
 | **平台接口根地址** | `config.ini` → `[ontology] platform_base_url` | **必填**，网关前缀（不含 `/v1/...`）；缺失或协议非法时初始化即报错，代码无默认值 |
-| **本体项目 ID** | `config.ini` → `[ontology] project_id` | **必填**；检索范围与账本归属都按它隔离 |
+| **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔，支持多个；旧键 `project_id` 兼容单项目） | **必填**；检索默认范围为全部配置项目，可传 `project_id` 限定单个（须在列表内）；同步与账本逐项目各自执行 |
 | 平台接口令牌 | `.env` → `RAG_METADATA_API_TOKEN` | 登录态 JWT（不含 `Bearer` 前缀），过期后需更换；缺失不在启动时报错，同步在拉取一步以鉴权失败结束 |
 | 本体 Milvus 集合名 | `config.ini` → `[ontology] collection_name` | 默认 `rag_ontology`；现存集合的字段 / 索引与定义或配置不一致时拒绝服务（抛错并提示删除集合重建），不做「沿用现状继续跑」 |
 | 本体账本集合名 | `config.ini` → `[ontology] ledger_collection_name` | 默认 `rag_ontology_ledger`；每项目一行（修订号、状态、快照哈希 `content_hash`、失败原因），不存快照原文；带 2 维占位向量（Milvus 要求集合必须有向量字段），读操作强一致 |
-| 稠密索引类型 / 度量 | `config.ini` → `[ontology] dense_index_type`（`FLAT` / `IVF_FLAT` / `HNSW`）与 `metric_type`（`IP` / `COSINE` / `L2`） | 元数据规模小，默认 `FLAT` + `IP` 精确检索；参数合法性委托 `core/vector_schema.validate_dense_params` |
-| IVF_FLAT 参数 | `config.ini` → `[ontology] nlist / nprobe` | 仅 `IVF_FLAT` 生效，须 `nprobe ≤ nlist` |
-| HNSW 参数 | `config.ini` → `[ontology] hnsw_m / hnsw_ef_construction / hnsw_ef` | 仅 `HNSW` 生效 |
-| 融合策略与权重 | 沿用 `[retrieval] fusion_strategy / dense_weight / sparse_weight / rrf_k` | 本体集合与文档库共用同一组融合参数（`OntologyStore.from_config` 统一构造） |
-| 检索默认条数 / 召回放大倍数 | `config.ini` → `[ontology] retrieval_k / recall_ratio` | 默认 5 / 3；召回量 = 条数 × 倍数，按父元素去重、按融合分排序归一化后截断（无重排层，`score_source` 恒为 `fusion_normalized`，口径同 9)） |
-| 编码批大小 | `config.ini` → `[ontology] encode_batch_size` | 同步时每批送编码的元素条数，默认 64；豆包向量接口一次请求只产一个向量，批内逐条并发（`[embedding] max_workers`） |
+| 稠密索引 / 度量 | `config.ini` → `[ontology] metric_type`（`IP` / `COSINE` / `L2`） | 稠密索引固定 `AUTOINDEX`（该度量）、稀疏固定 `SPARSE_INVERTED_INDEX + IP`、标量 `model_id`/`element_type` INVERTED；无索引家族调参项，不一致时拒绝服务 |
+| 融合策略与权重 | 沿用 `[retrieval] fusion_strategy / dense_weight / sparse_weight / rrf_k` | 本体集合与文档库共用同一组融合参数（默认 `rrf`；`OntologyStore.from_config` 统一构造） |
+| 检索默认条数 / 召回放大倍数 | `config.ini` → `[ontology] retrieval_k / recall_ratio` | 默认 5 / 3；召回量 = 条数 × 倍数（服务端按 `parent_id` 分组，单位为组数），按融合分排序归一化后截断（无重排层，`score_source` 恒为 `fusion_normalized`，口径同 9)） |
+| 编码批大小 | `config.ini` → `[ontology] encode_batch_size` | 同步时每批送编码的元素条数，默认 64；豆包向量接口一次请求只处理一条文本（同时返回该条的稠密+稀疏向量），批内逐条并发（`[embedding] max_workers`） |
 | 平台接口超时 | `config.ini` → `[ontology] timeout_seconds` | 默认 30 |
 | 字符串长度上限 | `ontology/schema.py` → `*_MAX_LENGTH` 常量 | **按 UTF-8 字节计**（Milvus VARCHAR 口径，中文每字 3 字节）；标识与名称超限直接报错，可读全文超限截断并标注 |
 | 管理端点列举上限 | `api/ontology.py` → 常量 `MAX_LIST_LIMIT` / `DEFAULT_LIST_LIMIT` | 管理面默认 50、最大 200 |
 
-> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。链路：拉取 → 快照哈希变更检测（画布坐标 `position` 不参与哈希；与账本行 `content_hash` 相同且修订号一致则跳过）→ 引用完整性校验（任一错误即拒绝入库）→ 单元化与契约校验 → 分批编码 → 写元素集合 `rag_ontology`（先删旧再插新）→ 写账本集合 `rag_ontology_ledger`（全量替换该项目的行；无事务）。任一步失败都会在账本标记失败并原样抛出。**查询**：`GET /api/ontology/elements`（类型 / 关键字 / 停用开关 / 条数）与 `GET /api/ontology/elements/{ref_code}`（全量，含可读全文与载荷），走元素集合标量查询、不依赖账本。
+> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。逐项目执行：拉取 → 快照哈希变更检测（画布坐标 `position` 不参与哈希；与账本行 `content_hash` 相同且修订号一致则跳过）→ 引用完整性校验（任一错误即拒绝入库）→ 单元化与契约校验 → 分批编码 → 写元素集合 `rag_ontology`（按项目先删旧再插新）→ 写账本集合 `rag_ontology_ledger`（该项目一行；无事务）。单项目失败只在该项目账本标记失败并继续其它项目；单项目部署失败仍原样抛出。**查询**：`GET /api/ontology/model`（不带 `project_id` 返回 `{projects: [...], count}` 全部项目账本行；带 `project_id` 返回单项目行）；`GET /api/ontology/elements`（类型 / 关键字 / 停用开关 / 条数 / `project_id`）与 `GET /api/ontology/elements/{ref_code}`（全量，含可读全文与载荷；`project_id` 可选，跨项目引用码重复时报 400 要求指定），走元素集合标量查询、不依赖账本。
 >
-> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；属性单元的父元素是所属实体（检索按父元素去重，同一实体下只留最相关的一个命中）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。元素集合 `rag_ontology` 存编码文本、可读全文与载荷（含可读全文与编码文本，精确查询不依赖向量库）；账本集合 `rag_ontology_ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）。
+> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；属性单元的父元素是所属实体（检索按父元素去重，同一实体下只留最相关的一个命中）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。元素集合 `rag_ontology` 存编码文本、可读全文与载荷（含可读全文与编码文本，精确查询不依赖向量库，返回带 `model_id`）；账本集合 `rag_ontology_ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）。
 
 ### 2) 向量库与索引（`core/vector_store.py` + `core/vector_schema.py`）
 
@@ -193,16 +190,9 @@ rag-servers/
 | --- | --- | --- |
 | Milvus 连接 | `config.ini` → `[milvus] host / port / database_name / collection_name` | 地址、端口、库 `rag`、集合 `rag_chunks` |
 | 文档库账本集合名 | `config.ini` → `[milvus] document_ledger_collection_name` | 默认 `rag_document_ledger`；文档行（`kind=document`，每文档一行：状态 / ETag 指纹 / 分块数 / 错误信息）与知识库行（`kind=knowledge`）同集合；带 2 维占位向量，读操作强一致 |
-| **度量方法 metric_type** | `config.ini` → `[retrieval] metric_type`（`IP` 内积 / `COSINE` 余弦 / `L2` 欧氏距离） | 向量客户端已 L2 归一化，建议 IP（与余弦等价）；改动后需重建索引才生效 |
-| **稠密索引类型** | `config.ini` → `[retrieval] dense_index_type`（`FLAT` 暴力精确 / `IVF_FLAT` / `IVF_SQ8` 当前线上 / `IVF_PQ` 极致省内存有损 / `HNSW` 图索引高召回低延迟） | 改动后**必须** `vector_store.rebuild_dense_index()`；未重建时按下一行策略处置 |
-| **存量索引错配处置** | `config.ini` → `[retrieval] index_mismatch_action`（`fail_fast` 默认 / `use_existing`） | `fail_fast`=启动抛 `DenseIndexMismatchError` 拒绝服务；`use_existing`=查询期按存量索引真实类型与度量构造参数，服务不中断 |
-| IVF_PQ 专属参数 | `config.ini` → `[retrieval] pq_m / pq_bits` | pq_m 必须整除 1024 维（默认 32）；pq_bits ∈ [1,16]。删旧索引前本地全量校验 |
-| HNSW 建图参数 | `config.ini` → `[retrieval] hnsw_m / hnsw_ef_construction` | M ∈ [2,2048]、efConstruction ∈ [8,4096]，越界启动即报错 |
-| 建索引 nlist（IVF 族） | `ivf_auto=true`（默认）：自动 ≈`ivf_list_scale`×√N；`ivf_auto=false`：`config.ini` → `[retrieval] nlist` | 规则系数见下一行；nlist ∈ [1,65536]，手动模式还校验 nprobe ≤ nlist |
-| IVF 动态规则系数 | `config.ini` → `[retrieval] ivf_list_scale / ivf_points_per_list / ivf_max_nlist / nprobe_ratio` | 原为 `vector_schema` 代码常量，现全部配置化（函数默认值仅作兜底） |
-| 索引过期告警阈值 | `config.ini` → `[retrieval] ivf_stale_factor` | 存量 nlist 与推荐值偏差超过该倍数时启动告警（≥2） |
-| 显式重建入口 | Python 调用 `vector_store.rebuild_dense_index()` | 改度量/索引类型/nlist 后统一走它：**先本地校验 → 再删旧索引 → 创建失败自动用旧参数回滚**；稀疏索引不动（固定 `SPARSE_INVERTED_INDEX + IP`，Milvus 稀疏仅支持内积） |
-| 分块 Schema 字段 | `core/vector_schema.py` → `build_chunk_fields()` | 加字段需同步改 document_processor 输出并全量重建 |
+| **度量方法 metric_type** | `config.ini` → `[retrieval] metric_type`（`IP` 内积 / `COSINE` 余弦 / `L2` 欧氏距离） | 向量客户端已 L2 归一化，建议 IP（与余弦等价）；稠密索引固定 `AUTOINDEX` 即用此度量；改动后需删索引/重建才生效 |
+| 索引固定口径 | `core/vector_store.py` 常量 `DENSE_INDEX_TYPE="AUTOINDEX"` / `SPARSE_INDEX_TYPE="SPARSE_INVERTED_INDEX"` / `SCALAR_INDEX_FIELDS=("knowledge_id","doc_id")` | 无索引调参项：稠密 `AUTOINDEX`（服务端自选，实测与 `group_by_field` 兼容）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`knowledge_id`/`doc_id` 标量 `INVERTED`。改索引需删集合或索引后重建（代码不自动重建） |
+| 分块 Schema 字段 | `core/vector_schema.py` → `build_chunk_fields()` | 返回 `(字段名, 类型, kwargs)` 描述，由 `vector_store` 用 `client.create_schema()` 构造；加字段需同步改 document_processor 输出并全量重建 |
 
 ### 3) 向量模型客户端（`core/embedding_client.py`，火山方舟豆包）
 
@@ -211,7 +201,8 @@ rag-servers/
 | 模型 / 服务地址 | `config.ini` → `[embedding] model / base_url` | 默认 `doubao-embedding-vision-251215` 与 `https://ark.cn-beijing.volces.com/api/v3`；构造校验非空 |
 | 稠密维度 | `config.ini` → `[embedding] dimensions` | 须等于 `core/vector_schema.py` 的 `DENSE_DIM`（1024），否则初始化报错；稀疏向量恒随多模态请求返回 |
 | 单次请求超时 | `config.ini` → `[embedding] timeout_seconds` | 传给 `arkruntime.Ark(...)` 客户端（默认 60 秒） |
-| 批内并发 | `config.ini` → `[embedding] max_workers` | 豆包多模态接口一次请求只产出一个向量，批量按条并发（默认 8） |
+| 批内并发 | `config.ini` → `[embedding] max_workers` | 豆包多模态接口一次请求只处理一条文本（同时返回该条的稠密与稀疏向量），批量按条并发（默认 8） |
+| 查询编码缓存 | `config.ini` → `[embedding] query_cache_size` | 单条查询文本编码的 LRU 缓存条数（默认 256；0=禁用）；命中时不调 SDK；批量写入不查不写缓存；返回值为新 list/dict 与缓存隔离 |
 | API Key | `.env` → `RAG_EMBEDDING_API_KEY`（`[embedding] api_key` 可覆盖） | 缺省回退 `RAG_ARK_API_KEY`；两者皆空时编码一步抛错 |
 
 > `[rerank]` 配置段与重排客户端已随 2026-12-15 去掉重排层一并删除。
@@ -224,6 +215,7 @@ rag-servers/
 | 父块切分策略 | `config.ini` → `[retrieval] parent_split_strategy`（semantic / recursive） | semantic 失败自动回退 recursive |
 | Markdown 结构切分扩展名 | `core/document_processor.py` → 常量 `STRUCTURAL_EXTENSIONS` | 目前 .md/.markdown |
 | 递归切分分隔符 | `edu_text_spliter/edu_chinese_recursive_text_splitter.py` 内部分隔符表 | 尾部保留 `""` 字符级兜底勿删 |
+| 父子块承载结构 | `core/document_processor.py`（普通 dict：`parent_id`/`parent_content`） | 2026-12-15 起移除 LlamaIndex 中转层，父子切分逻辑与字段不变 |
 
 ### 5) 查询改写 LLM（`core/llm_client.py`）
 
@@ -272,7 +264,7 @@ rag-servers/
 | --- | --- | --- |
 | 融合分归一化（唯一路径，无重排层） | 混合检索融合分**按本批最高分归一化**到 0~1 的相对分，仅本次请求内可比 | `fusion_normalized` |
 
-> 融合分原始尺度不满足调用方的 0~1 契约（weighted 权重和可 >1，RRF 约 1/(k+rank)），因此归一化前先按融合分重新排序（多路子查询拼接的候选不保证全局降序），再归一化并逐条阈值过滤。本体检索（`search_ontology`）沿用同一口径与同一组常量。
+> 融合分原始尺度不满足调用方的 0~1 契约（weighted 权重和可 >1，RRF 约 1/(k+rank)），因此归一化前先按融合分排序（多路子查询拼接的候选不保证全局降序），再归一化并逐条阈值过滤。默认 `fusion_strategy=rrf`。本体检索（`search_ontology`）沿用同一口径与同一组常量。
 
 ## 当前进度
 
@@ -314,6 +306,12 @@ rag-servers/
 - ✅ **去掉重排层**（2026-12-15，产品决策）：无重排模型资源后不再保留重排服务——`core/searcher.py` 删 HTTP 重排与解析、`core/rag_system.py` 与 `ontology/retriever.py` 只保留融合分路径，`score_source` 恒为 `fusion_normalized`（`rerank` 常量删除）；删除 `[rerank]` 配置段与 `[ontology] rerank_enabled`。测试 435 项通过
 - ✅ **本体账本迁到 Milvus**（2026-12-15，去 PostgreSQL 第一步）：新增 `ontology/ledger.py`——账本集合 `rag_ontology_ledger`（每项目一行：修订号 / 状态 / 快照哈希 / 错误信息，不存快照原文；带 2 维占位向量 `placeholder_vector` 满足 Milvus 集合必须有向量字段的约束；读操作强一致）；元素精确查询（列举 / 详情）改走元素集合标量查询、不再依赖账本表；`ontology/indexer.py` 变更检测比对账本行 `content_hash`；失败先标记再抛出。真实联调：`rag_ontology` 507 行、`rag_ontology_ledger` 1 行，二次同步 skipped，管理端点 200，MCP 三工具正常；清理测试残留后确认。测试 443 项通过
 - ✅ **文档库账本迁到 Milvus（去 PostgreSQL 完成）**（2026-12-15，第二步）：新增 `storage/document_ledger.py`——文档账本集合 `rag_document_ledger`（16 字段：文档行 `kind=document` 每文档一行：状态 / ETag 指纹 / 分块数 / 错误信息；知识库行 `kind=knowledge`；带 2 维占位向量；`knowledge_id`/`kind` INVERTED 标量索引；默认强一致）；`storage/doc_ids.py` 承接 `stable_doc_id`；`core/sync_service.py`、`api/admin.py`、`mcp_server.py` 改用文档账本，`chunk_map` 表取消（分块信息在 `rag_chunks` 字段里）；删除 `storage/postgres_*` 四模块、`psycopg2-binary` 依赖、`[postgres]` 配置段与 `RAG_PG_PASSWORD`。文档状态机语义与旧 PG 账本一致。真实联调：上传测试 Markdown 文档 → `added=1`（2.6 秒）→ 账本行 `ingested` / 分块数正确 → 二次同步无变化 → MCP `list_documents`/`get_document_status` 与管理端点正常 → 删除后账本标 `deleted`、`rag_chunks` 查询 0 行；测试对象与账本行已清理。测试 458 项通过
+- ✅ **全链路迁 `MilvusClient` + AUTOINDEX + 服务端父块分组**（2026-12-15，简化改造第一批）：`core/vector_store.py`、`core/hybrid_search.py`、`core/searcher.py`、`core/rag_system.py` 全部改用 `MilvusClient`（删 ORM 与 `rerank`/`ranker` 兼容垫片、删 `flush()` 调用与 `get_collection()`）；稠密索引固定 `AUTOINDEX`（metric 可配）+ 稀疏 `SPARSE_INVERTED_INDEX+IP` + `knowledge_id`/`doc_id` 标量 INVERTED；检索按 `parent_id` 走 Milvus 服务端 `group_by_field` 分组（每父块 1 条）；删除整套索引家族调参/动态 nlist·nprobe/错配处置/重建回滚/过期告警与 16 个 `[retrieval]` 配置项；`metric_type` 枚举校验收进 `Config`。真实库：`rag_chunks` 重建（空集合）后确认为 AUTOINDEX + 两个 INVERTED 索引。测试 469 项通过
+- ✅ **本体侧迁 `MilvusClient` + AUTOINDEX + 服务端父元素分组**（2026-12-15）：`ontology/store.py` 改 MilvusClient（`create_schema` + `IndexParams` 固定索引、字段/索引一致性 fail-fast、标量索引幂等补建）；`ontology/config.py` 删 6 个索引调参项；`ontology/retriever.py` 传 `group_by_field="parent_id"` 并删客户端去重；`core/vector_schema.py` 删本体不再用的索引校验/构造函数（`validate_dense_params` 等）。真实库 `rag_ontology` 重建索引为 AUTOINDEX/IP（507 行保留），新检索/列举/详情验证通过。测试 466 项通过
+- ✅ **移除 LlamaIndex 中转层**（2026-12-15）：`core/document_processor.py` 改普通 dict 承载父子块（父子切分、id 规则、输出字段不变）；`pyproject.toml`/`uv.lock` 移除 `llama-index-core` 及其独占传递依赖；新增 `tests/test_document_processor.py`。测试 471 项通过
+- ✅ **检索调整 + 账本 partial_update + 哈希合一**（2026-12-15）：默认融合策略改 `rrf`（k=60，`weighted` 可切回）；子查询多路并发（线程池、保序、异常上抛）；`searcher.search` 编码失败改为抛错（MCP 转 `{"error"}`）；`[embedding] query_cache_size` 单条查询 LRU 缓存；文档账本 `update_document_etag`/`mark_document_status`/`delete_document_rows` 改 `upsert(partial_update=True)`（merge 模式只写变更字段，真实库验证通过）；新增 `base/hashing.py` 统一三处 SHA-1 实现。测试 483 项通过
+- ✅ **多项目本体支持**（2026-12-15）：`[ontology] project_ids` 多值（旧 `project_id` 兼容）；`ontology/indexer.py` 逐项目同步（单项目失败只记该项目账本并继续其它项目）；账本 `list_elements`/`get_element` 支持跨项目与歧义报错；`OntologyRetriever` 默认 `model_id in [全部项目]`、`project_id` 可选过滤；MCP 三工具新增 `project_id` 参数；`/api/ontology/model` 聚合返回 `{projects, count}`（可带 `project_id` 单项目）、元素端点加 `project_id`；列举与检索结果带 `model_id`；元素契约校验拆出 `ontology/element_contract.py`。真实库多项目表达式/端点验证通过。测试 509 项通过
+- ✅ **运维：Milvus WebUI 端口开放**（2026-12-15）：150 的 `/opt/milvus/docker-compose.yml` 9091 绑定 `127.0.0.1` → `0.0.0.0`（改前备份），重建 `milvus-standalone` 后 150 本机与内网其他机器访问 `http://192.168.1.150:9091/healthz`、`/webui/` 均 200；150 的 ufw 未启用（同网段可访问，WebUI 无鉴权）
 
 ## 快速开始（骨架验证）
 
