@@ -1,10 +1,10 @@
-"""验证本体检索编排：表达式拼接、去重、分数口径与账本委托（不连真实服务）。
+"""验证本体检索编排：表达式拼接、服务端分组透传、分数口径与账本委托（不连真实服务）。
 
 主要 Input：注入替身的 ``OntologyRetriever``（store/embedder/ledger
 全替身）与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID）。
-主要 Output：过滤表达式拼接与转义、参数校验、parent_id 去重、
-融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、list_elements 过滤
-与 get_element 透传的断言结果。
+主要 Output：过滤表达式拼接与转义、参数校验、parent_id 服务端分组
+字段透传、融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、
+list_elements 过滤与 get_element 透传的断言结果。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -42,9 +42,14 @@ class FakeStore:
         self.ensure_calls += 1
         return object()
 
-    def search(self, dense_vec, sparse_vec, limit, expr=None):
-        self.search_args = {"dense": dense_vec, "sparse": sparse_vec,
-                            "limit": limit, "expr": expr}
+    def search(self, dense_vec, sparse_vec, limit, expr=None, group_by_field=None):
+        self.search_args = {
+            "dense": dense_vec,
+            "sparse": sparse_vec,
+            "limit": limit,
+            "expr": expr,
+            "group_by_field": group_by_field,
+        }
         return list(self.hits)
 
 
@@ -245,12 +250,12 @@ def test_threshold_out_of_range_raises(tmp_path) -> None:
             retriever.search("查询", score_threshold=bad_value)
 
 
-# ===========五、召回与去重==========
+# ===========五、召回与服务端分组==========
 def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     """验证召回条数等于 top_k × RECALL_RATIO（默认放大倍数 3）。
 
     Args:
-        tmp_path: pytest 临时目录。
+        tmp_path: pytest 提供的临时目录。
     Returns:
         None；limit 未按放大倍数传入即失败。
     """
@@ -259,11 +264,44 @@ def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     assert store.search_args["limit"] == 6
 
 
+def test_search_passes_parent_group_by_field(tmp_path) -> None:
+    """验证检索请求固定携带服务端分组字段 parent_id（每组取最佳 1 条）。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；分组字段缺失或取值错误即失败。
+    """
+    store = FakeStore()
+    _retriever(tmp_path, store=store).search("查询")
+    assert store.search_args["group_by_field"] == "parent_id"
+
+
+def test_hits_are_scored_without_client_side_dedupe(tmp_path) -> None:
+    """验证命中不做客户端去重：同父元素的多条命中原样进入打分构建。
+
+    服务端分组后理论上不会返回同父多条命中；替身给出同父两条命中时
+    客户端应原样保留（分组职责已移交 Milvus），任何一条都不应被丢弃。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；出现客户端去重（同父命中被丢弃）即失败。
+    """
+    hits = [
+        _hit("prop_low", 0.5, parent_id="ent_1", element_type="property"),
+        _hit("prop_high", 0.9, parent_id="ent_1", element_type="property"),
+        _hit("act_c", 0.3, parent_id="ent_2"),
+    ]
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3)
+    assert [record["element_id"] for record in records] == ["prop_high", "prop_low", "act_c"]
+
+
 def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
     """验证查询去空白后送编码，双向量原样传入存储层检索。
 
     Args:
-        tmp_path: pytest 临时目录。
+        tmp_path: pytest 提供的临时目录。
     Returns:
         None；带空白查询未被清洗或向量变形即失败。
     """
@@ -273,23 +311,6 @@ def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
     assert embedder.texts == ["库存风险评估"]
     assert store.search_args["dense"] == MOCK_DENSE
     assert store.search_args["sparse"] == MOCK_SPARSE
-
-
-def test_dedupe_keeps_highest_score_per_parent(tmp_path) -> None:
-    """验证同一父元素只保留融合分最高的命中，不同父元素各自保留。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；低分命中挤占或跨父误并即失败。
-    """
-    hits = [
-        _hit("prop_low", 0.5, parent_id="ent_1", element_type="property"),
-        _hit("act_c", 0.3, parent_id="ent_2"),
-        _hit("prop_high", 0.9, parent_id="ent_1", element_type="property"),
-    ]
-    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询")
-    assert [record["element_id"] for record in records] == ["prop_high", "act_c"]
 
 
 def test_ensure_collection_called_once_across_searches(tmp_path) -> None:

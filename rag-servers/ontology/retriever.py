@@ -2,14 +2,16 @@
 
 主要 Input：检索查询（含元素类型过滤、分数阈值等可选参数）、列举过滤
 条件与平台引用码。
-主要 Output：去重并按融合分归一化排序后的本体元素 records 列表、账本
-精简列举结果与单元素详情（或 None）。
+主要 Output：按融合分归一化排序后的本体元素 records 列表、账本精简
+列举结果与单元素详情（或 None）。
 
-职责边界：本模块是编排层，只回答「怎么过滤、怎么去重、怎么打分」；
-双向量编码与混合检索力学委托 ``core`` 既有组件，元素行的向量存取委托
+职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码
+与混合检索力学委托 ``core`` 既有组件，元素行的向量存取委托
 ``ontology/store.py``（Milvus），元素精确查询委托 ``ontology/ledger.py``
-（元素集合的标量查询）。分数口径与 ``core/rag_system.py`` 一致：融合分
-归一化（``fusion_normalized``）；编码与向量检索失败则原样抛出。
+（元素集合的标量查询）。分组归服务端：``store.search`` 传
+``group_by_field="parent_id"``，由 Milvus 按父元素分组、每组取最佳 1 条。
+分数口径与 ``core/rag_system.py`` 一致：融合分归一化
+（``fusion_normalized``）；编码与向量检索失败则原样抛出。
 """
 
 from base.create_logger import logger
@@ -38,8 +40,8 @@ class OntologyRetriever:
         embedder（双向量编码客户端）与 ledger（Milvus 账本）；
         缺省取项目既有单例或按既有方式构造。
     Return:
-        ``search(...)`` 返回去重并按融合分归一化排序后的本体元素
-        records 列表；``list_elements(...)`` 返回账本精简列举；
+        ``search(...)`` 返回按融合分归一化排序后的本体元素 records
+        列表；``list_elements(...)`` 返回账本精简列举；
         ``get_element(...)`` 返回账本单元素详情（不存在时 None）。
     """
 
@@ -82,7 +84,7 @@ class OntologyRetriever:
         include_disabled: bool = False,
         score_threshold: float | None = None,
     ) -> list[dict]:
-        """语义检索本体元素：编码 → 混合召回 → 父块去重 → 融合分归一化裁剪。
+        """语义检索本体元素：编码 → 服务端分组混合召回 → 融合分归一化裁剪。
 
         Args:
             query: 检索查询（去空白后为空即报错）。
@@ -123,7 +125,8 @@ class OntologyRetriever:
         #   2. 编码查询：取稠密与稀疏向量（失败直接抛出，不吞）。
         dense_vectors, sparse_vectors = self.embedder.encode([trimmed_query])
 
-        #   3. 集合就绪（本进程只执行一次）后混合检索，召回量按 top_k 放大。
+        #   3. 集合就绪（本进程只执行一次）后混合检索，召回量按 top_k 放大；
+        #      分组由服务端完成（group_by_field="parent_id"，每组取最佳 1 条）。
         recall_limit = final_k * self.config.RECALL_RATIO
         self._ensure_collection()
         hits = self.store.search(
@@ -131,16 +134,15 @@ class OntologyRetriever:
             sparse_vectors[0],
             limit=recall_limit,
             expr=self._build_expr(element_types, include_disabled),
+            group_by_field="parent_id",
         )
 
-        #   4. 父块去重 → 融合分归一化 → 阈值过滤与 top_k 截断。
-        deduped = self._dedupe_by_parent(hits)
-        records = self._score_and_build(deduped, final_k, score_threshold)
+        #   4. 融合分归一化 → 阈值过滤与 top_k 截断。
+        records = self._score_and_build(hits, final_k, score_threshold)
         self.logger.info(
-            "====本体检索完成==: query=%s, 召回 %s → 去重 %s → 返回 %s 条",
+            "====本体检索完成==: query=%s, 召回 %s → 返回 %s 条",
             trimmed_query[:LOG_QUERY_PREVIEW_CHARS],
             len(hits),
-            len(deduped),
             len(records),
         )
         return records
@@ -271,55 +273,28 @@ class OntologyRetriever:
             clauses.append("enabled == true")
         return " and ".join(clauses)
 
-    def _dedupe_by_parent(self, hits: list[dict]) -> list[dict]:
-        """命中按分数降序遍历，同一 parent_id 只保留分数最高的一个。
-
-        属性单元的 ``parent_id`` 是所属实体单元 ID，其余元素等于自身 ID，
-        因此去重效果是同一实体下只留最相关的一个命中（对齐
-        ``core/searcher.py`` 的父块去重语义）。
-
-        Args:
-            hits: 混合检索命中列表（``id``/``score``/``entity`` 字典）。
-        Returns:
-            保持分数降序的去重命中列表。
-        """
-        ordered = sorted(
-            hits, key=lambda hit: float(hit.get("score") or 0.0), reverse=True
-        )
-        kept: list[dict] = []
-        seen_parent_ids: set[str] = set()
-        for hit in ordered:
-            entity = hit.get("entity") or {}
-            # parent_id：属性为所属实体 ID，其余为自身 ID；主键缺失兜底。
-            parent_id = entity.get("parent_id") or str(hit.get("id"))
-            if parent_id in seen_parent_ids:
-                continue
-            seen_parent_ids.add(parent_id)
-            kept.append(hit)
-        return kept
-
     def _score_and_build(
         self,
-        deduped: list[dict],
+        hits: list[dict],
         top_k: int,
         score_threshold: float | None,
     ) -> list[dict]:
         """按归一化融合分排序并组装最终 records。
 
         Args:
-            deduped: 去重后的命中列表。
+            hits: 混合检索命中列表（服务端已按父元素分组）。
             top_k: 返回条数上限。
             score_threshold: 可选分数阈值（0~1）。
         Returns:
             records 列表；``score_source`` 恒为融合分来源
             （``fusion_normalized``），与 ``core/rag_system.py`` 口径一致。
         """
-        if not deduped:
+        if not hits:
             self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
             return []
         # 融合分线性压到 0~1（保序，最高分记 1.0），按分数配对降序。
-        scores = normalize_scores([float(hit.get("score") or 0.0) for hit in deduped])
-        paired = sorted(zip(deduped, scores), key=lambda pair: pair[1], reverse=True)
+        scores = normalize_scores([float(hit.get("score") or 0.0) for hit in hits])
+        paired = sorted(zip(hits, scores), key=lambda pair: pair[1], reverse=True)
         records = []
         for hit, score in paired:
             if len(records) >= top_k:
