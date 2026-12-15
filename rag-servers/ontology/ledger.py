@@ -33,7 +33,7 @@ ERROR_MSG_MAX_LENGTH = 1000
 # LEDGER_VARCHAR_LIMITS：账本集合各 VARCHAR 字段的长度上限（UTF-8 字节口径）。
 LEDGER_VARCHAR_LIMITS = {
     "id": 64,             # 本体项目 ID（主键）
-    "name": 512,          # 项目名称（平台未返回时可为空串 / None）
+    "name": 512,          # 项目名称（平台未返回时为空串）
     "platform_url": 512,  # 平台接口根地址
     "status": 16,         # 同步状态：ingested / failed
     "content_hash": 64,   # 快照内容哈希

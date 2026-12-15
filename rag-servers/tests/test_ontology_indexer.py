@@ -67,12 +67,12 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
         assert row["dense_vector"] == [float(index % 2), 0.1]  # 替身向量按批内序号
         assert row["sparse_vector"] == {5: 0.5}
         assert isinstance(row["timestamp"], int)
-    #   5. 账本模型行：封闭键集逐字段比较（name 为 None、不携带 snapshot）。
+    #   5. 账本模型行：封闭键集逐字段比较（name 为空串、不携带 snapshot）。
     assert len(stack.replaced) == 1
     model_row = stack.replaced[0]
     assert model_row == {
         "id": MOCK_PROJECT_ID,
-        "name": None,
+        "name": "",
         "platform_url": MOCK_BASE_URL,
         "revision": 1,
         "element_count": 3,

@@ -327,7 +327,7 @@ class OntologyIndexer:
         #   10. 写账本：整行写入模型行（元素行已在上一步写入元素集合）。
         model_row = {
             "id": self.project_id,              # 本体项目 ID
-            "name": None,                       # 接口不返回项目名，置空
+            "name": "",                         # 接口不返回项目名，写空串（账本字段不接受空值）
             "platform_url": self.platform_url,  # 平台接口根地址
             "revision": model.revision,         # 工作区修订号
             "element_count": len(elements),     # 元素数量
