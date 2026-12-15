@@ -2,9 +2,14 @@
 
 主要 Input：本体项目模型行（项目 ID、名称、平台地址、修订号、元素数、
 快照哈希）与元素精确查询条件（项目 ID、元素类型、启用开关、引用码）。
-主要 Output：模型账本行、失败标记结果、元素列举结果与单元素详情。
+主要 Output：模型账本行、失败标记结果、账本行删除与元素列举 / 单元素
+详情（元素精确查询面向按项目独立的元素集合）。
 
-设计约束（两条 Milvus 事实限制）：
+集合布局：模型账本集合共享（每项目一行）；元素集合按项目物理隔离，
+集合名 = ``[ontology] collection_prefix`` 前缀 + 项目 ID 规范化（命名
+单一来源 ``ontology.schema.project_collection_name``）——同名/同引用码的
+元素绝不超过项目边界互相混入。跨项目精确查询按配置项目逐集合查询后
+合并。设计约束（两条 Milvus 事实限制）：
 1. Milvus 集合必须至少有一个向量字段——账本集合的 ``placeholder_vector``
    仅用于满足该约束，永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引；
 2. 工作区模型快照约 370 KB，超过 JSON 字段单行大小上限——账本不保存快照。
@@ -20,6 +25,7 @@ from base.config import Config
 from base.create_logger import logger
 from core.filters import escape_expr
 from ontology.config import OntologyConfig
+from ontology.schema import project_collection_name
 
 
 # ===========一、模块常量==========
@@ -129,13 +135,14 @@ def build_ledger_fields() -> list[FieldSchema]:
 
 # ===========三、Milvus 账本==========
 class OntologyLedger:
-    """维护本体模型账本集合（Milvus）并提供元素集合的精确查询委托。
+    """维护本体模型账本集合（Milvus）并提供按项目元素集合的精确查询委托。
 
     Input:
         可选的 ``OntologyConfig``（缺省构造读取 config.ini）与可选的
         MilvusClient 替身（缺省首次使用时惰性构造真实客户端）。
     Return:
-        模型行查询、账本替换、失败标记与元素列举 / 单元素查询能力。
+        模型行查询、账本替换、失败标记、账本行删除与元素列举 / 单元素
+        查询能力（元素精确查询面向按项目独立的元素集合）。
     """
 
     def __init__(
@@ -362,23 +369,39 @@ class OntologyLedger:
         )
         self.logger.info("====本体模型账本标记失败==: 项目 %s", model_id)
 
-    def _ensure_element_collection(self, client: Any) -> None:
-        """确保元素集合存在并已完成加载（账本不创建元素集合）。
+    def _ensure_element_collection(self, client: Any, collection_name: str) -> None:
+        """确保指定项目的元素集合存在并已完成加载（账本不创建元素集合）。
 
         Args:
             client: 当前使用的 Milvus 客户端。
+            collection_name: 目标项目的元素集合名。
         Returns:
             None。
         Raises:
             RuntimeError: 元素集合不存在时抛出（创建由 ``ontology/store.py`` 负责）。
             Exception: Milvus 查询存在性或加载失败时透传客户端异常。
         """
-        collection_name = self.config.COLLECTION_NAME
         if not client.has_collection(collection_name):
             raise RuntimeError(
                 f"本体元素集合 {collection_name} 不存在；请先执行本体元数据同步创建集合"
             )
         client.load_collection(collection_name)
+
+    def _resolve_project_collections(self, project_id: str | None) -> list[tuple[str, str]]:
+        """解析精确查询的目标集合：指定项目查该项目集合，None 遍历全部配置项目。
+
+        Args:
+            project_id: 本体项目 ID；None 表示全部配置项目（管理/运维面的
+                聚合查询）。
+        Returns:
+            ``(项目 ID, 元素集合名)`` 二元组列表，按配置项目顺序排列。
+        """
+        # target_ids：目标项目列表（指定时单项目；None 时全部配置项目）。
+        target_ids = [project_id] if project_id is not None else list(self.config.PROJECT_IDS)
+        return [
+            (pid, project_collection_name(self.config.COLLECTION_PREFIX, pid))
+            for pid in target_ids
+        ]
 
     def list_models(self) -> list[dict]:
         """列举账本集合中的全部本体项目模型行（多项目状态聚合视图）。
@@ -408,86 +431,113 @@ class OntologyLedger:
         element_type: str | None = None,
         include_disabled: bool = False,
     ) -> list[dict]:
-        """对元素集合做标量查询，列举本体项目的元素行。
+        """对按项目独立的元素集合做标量查询，列举本体元素。
 
         Args:
-            project_id: 本体项目 ID；None 时不按项目过滤（列出全部配置
-                项目的元素，多项目部署下的聚合列举）。
+            project_id: 本体项目 ID；指定时查该项目集合，None 时遍历全部
+                配置项目的集合后合并（管理/运维面的聚合列举）。
             element_type: 可选元素类型过滤；为 None 时不过滤类型。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
         Returns:
             元素字段字典列表（见 ``ELEMENT_OUTPUT_FIELDS``），按 ``id`` 升序。
         Raises:
-            RuntimeError: 元素集合不存在时抛出。
+            RuntimeError: 任一目标元素集合不存在时抛出。
             Exception: Milvus 加载或查询失败时透传客户端异常。
         """
         client = self._get_client()
-        self._ensure_element_collection(client)
-        # clauses：按条件依次拼接的过滤子句（字符串值写进表达式前完成转义；
-        # project_id 为 None 时不加项目子句，即跨项目聚合）。
-        clauses = []
-        if project_id is not None:
-            clauses.append(f'model_id == "{escape_expr(project_id)}"')
-        if element_type is not None:
-            clauses.append(f'element_type == "{escape_expr(element_type)}"')
-        if not include_disabled:
-            clauses.append("enabled == true")
-        expression = " and ".join(clauses)
+        # rows：全部目标集合的命中合并（逐集合查询后统一排序）。
         rows: list[dict] = []
-        iterator = client.query_iterator(
-            collection_name=self.config.COLLECTION_NAME,
-            batch_size=QUERY_ITERATOR_BATCH_SIZE,
-            filter=expression,
-            output_fields=list(ELEMENT_OUTPUT_FIELDS),
-        )  # 迭代器按批拉取，避免单次查询结果过大
-        try:
-            while True:
-                batch = iterator.next()
-                if not batch:
-                    break
-                rows.extend(batch)
-        finally:
-            iterator.close()
+        for pid, collection_name in self._resolve_project_collections(project_id):
+            self._ensure_element_collection(client, collection_name)
+            # clauses：按条件依次拼接的过滤子句（字符串值写进表达式前完成
+            # 转义；项目子句恒携带——单集合语义上的隔离冗余但无害）。
+            clauses = [f'model_id == "{escape_expr(pid)}"']
+            if element_type is not None:
+                clauses.append(f'element_type == "{escape_expr(element_type)}"')
+            if not include_disabled:
+                clauses.append("enabled == true")
+            iterator = client.query_iterator(
+                collection_name=collection_name,
+                batch_size=QUERY_ITERATOR_BATCH_SIZE,
+                filter=" and ".join(clauses),
+                output_fields=list(ELEMENT_OUTPUT_FIELDS),
+            )  # 迭代器按批拉取，避免单次查询结果过大
+            try:
+                while True:
+                    batch = iterator.next()
+                    if not batch:
+                        break
+                    rows.extend(batch)
+            finally:
+                iterator.close()
         projected = [self._project_row(row, ELEMENT_OUTPUT_FIELDS) for row in rows]
         projected.sort(key=lambda row: row["id"])
         return projected
 
     def get_element(self, project_id: str | None, ref_code: str) -> dict | None:
-        """按项目与引用码精确查询单个元素（项目缺省时跨项目查）。
+        """按引用码精确查询单个元素（面向按项目独立的元素集合）。
 
         Args:
-            project_id: 本体项目 ID；None 时跨全部项目按引用码查询
-                （命中多个项目时抛 ``ValueError`` 要求指定项目）。
+            project_id: 本体项目 ID；指定时查该项目集合，None 时遍历全部
+                配置项目集合（命中 0 返回 None，命中多个项目抛歧义错误）。
             ref_code: 平台稳定引用标识。
         Returns:
             元素字段字典（见 ``ELEMENT_OUTPUT_FIELDS``）；不存在时返回 ``None``。
         Raises:
             ValueError: 引用码在多个项目命中且未指定项目时抛出（消息列出
                 命中的 ``model_id``，提示需指定 project_id）。
-            RuntimeError: 元素集合不存在时抛出。
+            RuntimeError: 任一目标元素集合不存在时抛出。
             Exception: Milvus 加载或查询失败时透传客户端异常。
         """
         client = self._get_client()
-        self._ensure_element_collection(client)
-        # clauses：项目子句（None 时不限定项目）+ 引用码子句。
-        clauses = []
-        if project_id is not None:
-            clauses.append(f'model_id == "{escape_expr(project_id)}"')
-        clauses.append(f'ref_code == "{escape_expr(ref_code)}"')
-        # limit 取 2：命中多于 1 条即可判定歧义（无需拉全量）。
-        rows = client.query(
-            collection_name=self.config.COLLECTION_NAME,
-            filter=" and ".join(clauses),
-            output_fields=list(ELEMENT_OUTPUT_FIELDS),
-            limit=2,
-        )
-        if len(rows) > 1:
-            # model_ids：命中的项目 ID 去重列表（跨项目歧义时点名来源）。
-            model_ids = sorted({row.get("model_id", "") for row in rows})
+        # matches：各目标集合的命中（每集合 limit=2 用于集合内歧义判定）。
+        matches: list[dict] = []
+        for pid, collection_name in self._resolve_project_collections(project_id):
+            self._ensure_element_collection(client, collection_name)
+            # clauses：项目子句 + 引用码子句（值转义后嵌入表达式）。
+            clauses = [
+                f'model_id == "{escape_expr(pid)}"',
+                f'ref_code == "{escape_expr(ref_code)}"',
+            ]
+            rows = client.query(
+                collection_name=collection_name,
+                filter=" and ".join(clauses),
+                output_fields=list(ELEMENT_OUTPUT_FIELDS),
+                limit=2,
+            )
+            if len(rows) > 1:
+                # model_ids：命中行来源项目（同集合多行同引用码属数据异常，
+                # 与跨项目歧义共用同一文案点名来源）。
+                model_ids = sorted({row.get("model_id", "") for row in rows})
+                raise ValueError(
+                    f"引用码 {ref_code!r} 在多个项目存在（model_id={model_ids}），"
+                    "请指定 project_id 后查询"
+                )
+            if rows:
+                matches.append(self._project_row(rows[0], ELEMENT_OUTPUT_FIELDS))
+        if len(matches) > 1:
+            # model_ids：命中元素来源项目去重列表（跨项目歧义时点名来源）。
+            model_ids = sorted({row.get("model_id", "") for row in matches})
             raise ValueError(
                 f"引用码 {ref_code!r} 在多个项目存在（model_id={model_ids}），"
                 "请指定 project_id 后查询"
             )
-        if not rows:
-            return None
-        return self._project_row(rows[0], ELEMENT_OUTPUT_FIELDS)
+        return matches[0] if matches else None
+
+    def delete_model(self, model_id: str) -> None:
+        """从账本集合删除指定项目的模型行（项目下线清理用，幂等）。
+
+        Args:
+            model_id: 本体项目 ID（账本集合主键；行不存在时删除无效果）。
+        Returns:
+            None。
+        Raises:
+            Exception: 集合准备或 Milvus 删除失败时透传客户端异常。
+        """
+        self.ensure_collection()
+        # expression：主键等值过滤（值转义后嵌入表达式）。
+        expression = f'id == "{escape_expr(model_id)}"'
+        self._get_client().delete(
+            collection_name=self.config.LEDGER_COLLECTION_NAME, filter=expression
+        )
+        self.logger.info("====本体模型账本行删除==: 项目 %s", model_id)
