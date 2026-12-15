@@ -32,7 +32,6 @@ from ontology_api_fakes import (
     _install_ledger,
     _model_row,
 )
-from ontology.schema import ELEMENT_TYPES
 
 @pytest.fixture()
 def client(monkeypatch) -> TestClient:
@@ -312,7 +311,7 @@ def test_elements_passthrough_trim_and_fields(client, monkeypatch) -> None:
     """
     rows = [
         _element_row("ref-1"),
-        _element_row("ref-2", element_type="property"),
+        _element_row("ref-2", element_type="function"),
         _element_row("ref-3", name="另一个"),
     ]
     ledger = _StubLedger(elements=rows)
@@ -325,7 +324,7 @@ def test_elements_passthrough_trim_and_fields(client, monkeypatch) -> None:
     assert all(set(item) == set(LIST_ELEMENT_FIELDS) for item in trimmed["data"]["elements"])
     #   2. 类型与停用开关原样透传账本。
     filtered = client.get(
-        "/api/ontology/elements?element_type=property&include_disabled=true",
+        "/api/ontology/elements?element_type=function&include_disabled=true",
         headers=_auth_header(),
     ).json()
     assert filtered["data"]["total"] == 1
@@ -333,23 +332,29 @@ def test_elements_passthrough_trim_and_fields(client, monkeypatch) -> None:
     # 未传 project_id：账本按 None（全部配置项目）查询。
     assert ledger.list_calls == [
         (None, None, False),
-        (None, "property", True),
+        (None, "function", True),
     ]
 
 
-def test_elements_invalid_type_lists_allowed_values(client, monkeypatch) -> None:
-    """未知元素类型 400 且错误消息列出全部合法取值。
+def test_elements_unindexed_type_lists_allowed_values(client, monkeypatch) -> None:
+    """未入库元素类型（含七类全集内但未入库的）400 且消息列出已入库可选值。
 
     Args:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
     _install_ledger(monkeypatch, _StubLedger())
-    response = client.get("/api/ontology/elements", params={"element_type": "bogus"}, headers=_auth_header())
-    assert response.status_code == 400
-    assert response.json()["code"] == 400
-    for element_type in ELEMENT_TYPES:
-        assert element_type in response.json()["message"]
+    indexed = ontology_mod.ontology_config.INDEXED_ELEMENT_TYPES
+    for unindexed in ("entity", "property", "relation", "algorithm", "bogus"):
+        response = client.get(
+            "/api/ontology/elements", params={"element_type": unindexed}, headers=_auth_header()
+        )
+        assert response.status_code == 400, unindexed
+        assert response.json()["code"] == 400
+        # 错误消息列出已入库可选类型，且点名未入库取值。
+        for element_type in indexed:
+            assert element_type in response.json()["message"]
+        assert unindexed in response.json()["message"]
 
 
 def test_elements_limit_out_of_range_rejected(client, monkeypatch) -> None:

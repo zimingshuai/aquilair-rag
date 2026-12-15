@@ -31,7 +31,6 @@ from base.create_logger import logger
 from ontology.config import OntologyConfig
 from ontology.indexer import OntologyIndexer
 from ontology.ledger import OntologyLedger
-from ontology.schema import ELEMENT_TYPES
 
 
 # ===========一、模块常量==========
@@ -200,7 +199,8 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         """列举本体元素（精简字段，可按类型、项目与关键字过滤）。
 
         Args:
-            element_type: 可选元素类型过滤（须为 ``ELEMENT_TYPES`` 之一）。
+            element_type: 可选元素类型过滤（须为 ``INDEXED_ELEMENT_TYPES``
+                之一，即已入库类型；未入库类型 400）。
             keyword: 可选关键字；名称或引用码包含该关键字（不区分大小写）
                 的元素才会返回。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
@@ -212,9 +212,17 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
             数；model_id 为指定的项目或主项目；elements 每项带 model_id
             标注来源项目）；参数非法 400；账本查询失败 500。
         """
-        #   1. 参数校验：元素类型须在全集内、项目须在配置列表内，条数须在防御上限内。
-        if element_type is not None and element_type not in ELEMENT_TYPES:
-            return error(400, f"element_type 非法，可选：{', '.join(ELEMENT_TYPES)}")
+        #   1. 参数校验：元素类型须在已入库类型内、项目须在配置列表内，
+        #      条数须在防御上限内。
+        if (
+            element_type is not None
+            and element_type not in ontology_config.INDEXED_ELEMENT_TYPES
+        ):
+            return error(
+                400,
+                f"element_type={element_type!r} 未入库，可选："
+                f"{', '.join(ontology_config.INDEXED_ELEMENT_TYPES)}",
+            )
         if project_id is not None and project_id not in ontology_config.PROJECT_IDS:
             return error(
                 400,

@@ -10,10 +10,12 @@
 ``ontology/store.py``（Milvus），元素精确查询委托 ``ontology/ledger.py``
 （元素集合的标量查询）。项目范围：默认检索全部配置项目
 （``config.PROJECT_IDS``），可传 ``project_id`` 限定单一项目（须在配置
-列表内）；records 与精简列举均携带 ``model_id`` 标注来源项目。分组归
-服务端：``store.search`` 传 ``group_by_field="parent_id"``，由 Milvus
-按父元素分组、每组取最佳 1 条。分数口径与 ``core/rag_system.py`` 一致：
-融合分归一化（``fusion_normalized``）；编码与向量检索失败则原样抛出。
+列表内）；records 与精简列举均携带 ``model_id`` 标注来源项目。元素
+类型范围：只接受配置 ``INDEXED_ELEMENT_TYPES`` 内的类型（当前只入库
+规则/动作/函数，三类 ``parent_id`` 都是自身、不做服务端分组），传入
+实体、属性、关系等未入库类型直接报错。分数口径与 ``core/rag_system.py``
+一致：融合分归一化（``fusion_normalized``）；编码与向量检索失败则原样
+抛出。
 """
 
 from base.create_logger import logger
@@ -24,7 +26,6 @@ from core.rag_system import SCORE_SOURCE_FUSION
 from core.vector_schema import json_list
 from ontology.config import OntologyConfig
 from ontology.ledger import OntologyLedger
-from ontology.schema import ELEMENT_TYPES
 from ontology.store import OntologyStore
 
 
@@ -89,12 +90,13 @@ class OntologyRetriever:
         score_threshold: float | None = None,
         project_id: str | None = None,
     ) -> list[dict]:
-        """语义检索本体元素：编码 → 服务端分组混合召回 → 融合分归一化裁剪。
+        """语义检索本体元素：编码 → 混合召回 → 融合分归一化裁剪。
 
         Args:
             query: 检索查询（去空白后为空即报错）。
             top_k: 返回条数；缺省取 ``config.RETRIEVAL_K``，必须为正整数。
-            element_types: 可选元素类型过滤，每项须在 ``ELEMENT_TYPES`` 内。
+            element_types: 可选元素类型过滤，每项须在
+                ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅检索启用元素。
             score_threshold: 可选分数阈值（0~1），低于阈值的记录被丢弃。
             project_id: 可选项目过滤；None 时检索全部配置项目，非 None
@@ -104,7 +106,7 @@ class OntologyRetriever:
             ``model_id``（来源项目）/``name``/``enabled``/``parent_id``/
             ``score``/``score_source``/``content``/``payload``，按分数降序。
         Raises:
-            ValueError: 查询为空、元素类型非法、project_id 不在配置列表、
+            ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
                 top_k 或阈值非法时抛出。
             RuntimeError: 双向量编码失败时透传（不吞，链路不静默降级）。
             Exception: Milvus 检索失败时透传存储层异常。
@@ -115,11 +117,14 @@ class OntologyRetriever:
         trimmed_query = str(query).strip()  # 实际送编码与日志的查询文本
         self._check_project_id(project_id)
         if element_types is not None:
-            # invalid_types：不在元素类型全集内的非法取值（点名报错）。
-            invalid_types = [t for t in element_types if t not in ELEMENT_TYPES]
+            # invalid_types：不在已入库类型集合内的取值（点名报错，列出可选）。
+            invalid_types = [
+                t for t in element_types if t not in self.config.INDEXED_ELEMENT_TYPES
+            ]
             if invalid_types:
                 raise ValueError(
-                    f"element_types 含非法取值: {invalid_types}，可选：{ELEMENT_TYPES}"
+                    f"element_types 含未入库类型: {invalid_types}，"
+                    f"可选：{list(self.config.INDEXED_ELEMENT_TYPES)}"
                 )
         final_k = top_k if top_k is not None else self.config.RETRIEVAL_K
         if not isinstance(final_k, int) or isinstance(final_k, bool) or final_k <= 0:
@@ -135,7 +140,8 @@ class OntologyRetriever:
         dense_vectors, sparse_vectors = self.embedder.encode([trimmed_query])
 
         #   3. 集合就绪（本进程只执行一次）后混合检索，召回量按 top_k 放大；
-        #      分组由服务端完成（group_by_field="parent_id"，每组取最佳 1 条）。
+        #      入库类型（规则/动作/函数）的 parent_id 都是自身，无需服务端
+        #      分组（不传 group_by_field）。
         recall_limit = final_k * self.config.RECALL_RATIO
         self._ensure_collection()
         hits = self.store.search(
@@ -143,7 +149,6 @@ class OntologyRetriever:
             sparse_vectors[0],
             limit=recall_limit,
             expr=self._build_expr(element_types, include_disabled, project_id),
-            group_by_field="parent_id",
         )
 
         #   4. 融合分归一化 → 阈值过滤与 top_k 截断。
@@ -171,7 +176,8 @@ class OntologyRetriever:
         条数截断在内存中完成。
 
         Args:
-            element_type: 可选元素类型过滤；非 None 时须在 ``ELEMENT_TYPES`` 内。
+            element_type: 可选元素类型过滤；非 None 时须在
+                ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
             keyword: 可选关键字；非空时按「名称或引用码包含关键字
                 （不区分大小写）」过滤。
@@ -182,11 +188,14 @@ class OntologyRetriever:
             精简字段列表：``id``/``model_id``（来源项目）/``element_type``/
             ``ref_code``/``name``/``enabled``/``parent_id``。
         Raises:
-            ValueError: 元素类型、project_id 或 limit 非法时抛出。
+            ValueError: 元素类型未入库、project_id 或 limit 非法时抛出。
             Exception: 元素集合准备或账本查询失败时透传。
         """
-        if element_type is not None and element_type not in ELEMENT_TYPES:
-            raise ValueError(f"element_type={element_type!r} 非法，可选：{ELEMENT_TYPES}")
+        if element_type is not None and element_type not in self.config.INDEXED_ELEMENT_TYPES:
+            raise ValueError(
+                f"element_type={element_type!r} 未入库，可选："
+                f"{list(self.config.INDEXED_ELEMENT_TYPES)}"
+            )
         self._check_project_id(project_id)
         if limit is not None and (
             not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
@@ -326,7 +335,7 @@ class OntologyRetriever:
         """按归一化融合分排序并组装最终 records。
 
         Args:
-            hits: 混合检索命中列表（服务端已按父元素分组）。
+            hits: 混合检索命中列表（入库类型 parent_id 均为自身，无分组语义）。
             top_k: 返回条数上限。
             score_threshold: 可选分数阈值（0~1）。
         Returns:

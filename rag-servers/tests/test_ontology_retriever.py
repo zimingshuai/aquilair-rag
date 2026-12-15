@@ -1,9 +1,9 @@
-"""验证本体检索编排：表达式拼接、服务端分组透传、分数口径与账本委托（不连真实服务）。
+"""验证本体检索编排：表达式拼接、类型收窄校验、分数口径与账本委托（不连真实服务）。
 
 主要 Input：注入替身的 ``OntologyRetriever``（store/embedder/ledger
 全替身）与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID）。
-主要 Output：过滤表达式拼接与转义、参数校验、parent_id 服务端分组
-字段透传、融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、
+主要 Output：过滤表达式拼接与转义、参数校验、未入库类型拒绝且不传
+服务端分组字段、融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、
 list_elements 过滤与 get_element 透传的断言结果。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
@@ -29,10 +29,9 @@ SINGLE_PROJECT_IN = f'["{MOCK_PROJECT_ID}"]'
 # MOCK_DENSE / MOCK_SPARSE：编码替身返回的固定稠密与稀疏向量。
 MOCK_DENSE = [0.1, 0.2]
 MOCK_SPARSE = {7: 0.3}
-# RECORD_FIELDS / LIST_FIELDS：search 与 list_elements 的返回字段契约。
+# RECORD_FIELDS：search 返回记录的字段契约。
 RECORD_FIELDS = {"element_id", "model_id", "element_type", "ref_code", "name", "enabled",
                  "parent_id", "score", "score_source", "content", "payload"}
-LIST_FIELDS = {"id", "model_id", "element_type", "ref_code", "name", "enabled", "parent_id"}
 
 
 # ===========二、替身与辅助==========
@@ -89,7 +88,7 @@ class FakeLedger:
 
 
 def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
-    """写出临时 INI 配置（假值必填项）。
+    """写出临时 INI 配置（假值必填项；入库元素类型写当前部署取值）。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -106,22 +105,22 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
         text += f"project_ids = {project_ids}\n"
     else:
         text += f"project_id = {project_id}\n"
+    text += "indexed_element_types = rule,action,function\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
 
 
-def _hit(element_id, score, parent_id=None, element_type="action", enabled=True) -> dict:
+def _hit(element_id, score, element_type="action", enabled=True) -> dict:
     """构造与 ``store.search`` 输出同构的命中（id/score/entity）。
 
     Args:
         element_id: 元素主键（同时是各字段取值的取样来源）。
         score: 混合检索融合分。
-        parent_id: 父元素 ID；None 时取自身 id（属性以外的元素约定）。
         element_type: 元素类型。
         enabled: 是否启用。
     Returns:
-        ``{"id", "score", "entity"}`` 命中字典。
+        ``{"id", "score", "entity"}`` 命中字典（parent_id 取自身 id）。
     """
     return {
         "id": element_id,
@@ -130,7 +129,7 @@ def _hit(element_id, score, parent_id=None, element_type="action", enabled=True)
             "element_type": element_type,
             "ref_code": f"ref_{element_id}", "name": f"元素_{element_id}",
             "enabled": enabled, "model_id": MOCK_PROJECT_ID,
-            "parent_id": parent_id or element_id, "content": f"内容_{element_id}",
+            "parent_id": element_id, "content": f"内容_{element_id}",
             "payload": {"ref": element_id}, "content_hash": f"hash_{element_id}",
         },
     }
@@ -205,7 +204,7 @@ def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
 
 # ===========四、参数校验==========
 def test_invalid_element_type_raises_named_value(tmp_path) -> None:
-    """验证非法元素类型抛 ValueError 且点名非法值，编码与检索不发生。
+    """验证未入库元素类型抛 ValueError 且点名非法值，编码与检索不发生。
 
     Args:
         tmp_path: pytest 临时目录。
@@ -220,6 +219,27 @@ def test_invalid_element_type_raises_named_value(tmp_path) -> None:
         )
     assert embedder.texts is None
     assert store.search_args is None
+
+
+def test_unindexed_element_type_raises_listing_options(tmp_path) -> None:
+    """验证七类全集内但未入库的类型（如实体）同样被拒绝且列出可选类型。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；未入库类型被放行或错误消息缺可选值即失败。
+    """
+    retriever = _retriever(tmp_path)
+    for unindexed in ("entity", "property", "relation", "algorithm"):
+        with pytest.raises(ValueError, match=unindexed):
+            retriever.search("查询", element_types=[unindexed])
+        with pytest.raises(ValueError, match=unindexed):
+            retriever.list_elements(element_type=unindexed)
+    # 错误消息列出已入库可选类型（rule/action/function）。
+    with pytest.raises(ValueError) as excinfo:
+        retriever.search("查询", element_types=["entity"])
+    for legal_type in ("rule", "action", "function"):
+        assert legal_type in str(excinfo.value)
 
 
 def test_empty_query_raises(tmp_path) -> None:
@@ -264,7 +284,7 @@ def test_threshold_out_of_range_raises(tmp_path) -> None:
             retriever.search("查询", score_threshold=bad_value)
 
 
-# ===========五、召回与服务端分组==========
+# ===========五、召回与无分组检索==========
 def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     """验证召回条数等于 top_k × RECALL_RATIO（默认放大倍数 3）。
 
@@ -278,37 +298,38 @@ def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     assert store.search_args["limit"] == 6
 
 
-def test_search_passes_parent_group_by_field(tmp_path) -> None:
-    """验证检索请求固定携带服务端分组字段 parent_id（每组取最佳 1 条）。
+def test_search_does_not_pass_group_by_field(tmp_path) -> None:
+    """验证检索不再携带服务端分组字段（入库类型 parent_id 都是自身）。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
-        None；分组字段缺失或取值错误即失败。
+        None；store.search 收到 group_by_field 即失败。
     """
     store = FakeStore()
     _retriever(tmp_path, store=store).search("查询")
-    assert store.search_args["group_by_field"] == "parent_id"
+    assert store.search_args["group_by_field"] is None
 
 
 def test_hits_are_scored_without_client_side_dedupe(tmp_path) -> None:
-    """验证命中不做客户端去重：同父元素的多条命中原样进入打分构建。
+    """验证命中不做客户端去重：重复命中原样进入打分构建。
 
-    服务端分组后理论上不会返回同父多条命中；替身给出同父两条命中时
-    客户端应原样保留（分组职责已移交 Milvus），任何一条都不应被丢弃。
+    入库类型的 parent_id 都是自身、无分组语义；替身给出重复命中时
+    客户端应原样保留（同一条命中重复出现也可能来自召回放大），任何
+    一条都不应被丢弃。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
-        None；出现客户端去重（同父命中被丢弃）即失败。
+        None；出现客户端去重（重复命中被丢弃）即失败。
     """
     hits = [
-        _hit("prop_low", 0.5, parent_id="ent_1", element_type="property"),
-        _hit("prop_high", 0.9, parent_id="ent_1", element_type="property"),
-        _hit("act_c", 0.3, parent_id="ent_2"),
+        _hit("fn_low", 0.5, element_type="function"),
+        _hit("fn_high", 0.9, element_type="function"),
+        _hit("act_c", 0.3),
     ]
     records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3)
-    assert [record["element_id"] for record in records] == ["prop_high", "prop_low", "act_c"]
+    assert [record["element_id"] for record in records] == ["fn_high", "fn_low", "act_c"]
 
 
 def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
@@ -618,13 +639,9 @@ def test_search_records_carry_model_id_from_hits(tmp_path) -> None:
     Returns:
         None；model_id 缺失或取值错误即失败。
     """
-    hits = [
-        _hit("act_a", 0.8),  # 替身命中的 entity.model_id = MOCK_PROJECT_ID
-        dict(_hit("act_b", 0.6), **{}) ,
-    ]
-    # 第二条命中改写来源项目为第二项目。
+    # hits：两条命中（第一条来源主项目，第二条改写来源为第二项目）。
+    hits = [_hit("act_a", 0.8), _hit("act_b", 0.6)]
     hits[1]["entity"]["model_id"] = MOCK_PROJECT_ID_2
-    hits[1]["entity"]["ref_code"] = "ref_act_b"
     records = _retriever(
         tmp_path,
         store=FakeStore(hits),
