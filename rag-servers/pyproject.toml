@@ -26,6 +26,7 @@ dependencies = [
 
     # ---- HTTP 客户端（embedding / rerank / 方舟 LLM 调用）----
     "requests>=2.31",
+    "arkruntime>=0.28,<1",  # 火山方舟官方 SDK：向量模型（多模态向量接口）
 
     # ---- 向量库 / 对象存储 / 元数据库 ----
     "pymilvus>=3.0.4,<3.1",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
