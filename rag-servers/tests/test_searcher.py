@@ -4,10 +4,13 @@
 主要 Output：参数透传、多路去重排序、父块去重与溯源字段透传的验证结果。
 
 覆盖口径：``hybrid_search`` 把 client/集合名/度量/融合策略/分组字段
-透传给共享检索力学；``search`` 编码失败返回空列表（降级不中断）；
-多路合并按 chunk id 去重并恢复全局分数降序；父块去重保持融合分序并
-透传 title/content_hash/chunk_id 等溯源字段。不连 Milvus。
+透传给共享检索力学；``search`` 查询编码失败记录错误日志后向上抛出
+（不返回空列表，由 MCP ``_safe_call`` 转结构化错误）；多路合并按 chunk id
+去重并恢复全局分数降序；父块去重保持融合分序并透传 title/content_hash/
+chunk_id 等溯源字段。不连 Milvus。
 """
+
+import pytest
 
 from core.searcher import searcher
 
@@ -116,13 +119,14 @@ def test_hybrid_search_defaults_without_grouping(monkeypatch) -> None:
     assert captured["limit"] == 6
 
 
-def test_search_returns_empty_on_encode_failure(monkeypatch) -> None:
-    """验证向量编码失败时返回空列表（检索链路降级不中断）。
+def test_search_raises_on_encode_failure(monkeypatch, caplog) -> None:
+    """验证查询向量编码失败时记录错误日志并向上抛出（不做空结果降级）。
 
     Args:
         monkeypatch: pytest 属性替换工具。
+        caplog: pytest 日志捕获夹具。
     Returns:
-        None；断言失败说明编码异常会中断检索链路。
+        None；断言失败说明编码异常被吞掉或错误日志缺失。
     """
 
     def _raise_encode(texts):
@@ -136,7 +140,9 @@ def test_search_returns_empty_on_encode_failure(monkeypatch) -> None:
         raise RuntimeError("向量服务不可用")
 
     monkeypatch.setattr(searcher.embedding_client, "encode", _raise_encode)
-    assert searcher.search("查询", "expr", 3) == []
+    with pytest.raises(RuntimeError, match="向量服务不可用"):
+        searcher.search("查询", "expr", 3)
+    assert "====查询向量编码失败==" in caplog.text
 
 
 def test_search_passes_group_by_field(monkeypatch) -> None:

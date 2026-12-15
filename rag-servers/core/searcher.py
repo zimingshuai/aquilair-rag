@@ -128,14 +128,18 @@ class Searcher:
             group_by_field: 可选的服务端分组字段（如 ``parent_id``），
                 透传 ``hybrid_search``。
         Returns:
-            混合检索命中列表（``id``/``score``/``entity`` 字典）；
-            向量编码失败时返回空列表（检索链路降级不中断）。
+            混合检索命中列表（``id``/``score``/``entity`` 字典）。
+        Raises:
+            Exception: 查询向量编码失败时记录错误日志后原样向上抛出；
+                Milvus 检索失败时透传客户端异常。编码失败不做「返回空
+                列表」降级，由 MCP 门面 ``_safe_call`` 捕获并转结构化
+                error（评估侧逐条 try/except 兜底），调用方须可处理异常。
         """
         try:
             dense_vectors, sparse_vectors = self.embedding_client.encode([query_text])
         except Exception as exc:
             self.logger.error("====查询向量编码失败==: %s", exc)
-            return []
+            raise
         return self.hybrid_search(
             dense_vectors[0],
             sparse_vectors[0],

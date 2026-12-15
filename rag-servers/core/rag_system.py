@@ -17,6 +17,7 @@
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from base.config import Config
 from base.create_logger import logger
@@ -191,6 +192,9 @@ class RAGSystem:
         Returns:
             按 chunk id 去重、按融合分降序的合并命中列表；
             拆分失败时回退原始查询直接检索。
+        Raises:
+            Exception: 任一路检索失败时原样向上抛出（不吞异常，由 MCP
+                门面转结构化错误），不做静默降级。
         """
         self.logger.info("使用 子查询检索")
         try:
@@ -212,12 +216,20 @@ class RAGSystem:
         self.logger.info("====子问题列表==: %s", sub_queries)
         # per_query：每个子问题的召回预算，向上取整避免总量不足 limit。
         per_query = max(1, math.ceil(limit / len(sub_queries)))
-        # 每路按父块分组召回；合并后同一父块可能跨路再现，
-        # 由 retrieve() 的 dedupe_parents 做客户端去重。
-        groups = [
-            self.searcher.search(sub_query, expr, per_query, group_by_field=GROUP_BY_PARENT_FIELD)
-            for sub_query in sub_queries
-        ]
+        #   1. 子问题互相独立，线程池并发召回缩短多路总时延：
+        #      pool.map 保序，结果顺序与子问题列表一致；任一路抛出的
+        #      异常经 map 向上传递，不吞不降级。
+        #   2. 每路按父块分组召回；合并后同一父块可能跨路再现，
+        #      由 retrieve() 的 dedupe_parents 做客户端去重。
+        with ThreadPoolExecutor(max_workers=len(sub_queries)) as pool:
+            groups = list(
+                pool.map(
+                    lambda sub_query: self.searcher.search(
+                        sub_query, expr, per_query, group_by_field=GROUP_BY_PARENT_FIELD
+                    ),
+                    sub_queries,
+                )
+            )
         return self.searcher.merge_hits(groups)
 
     def _retrieve_with_backtracking(

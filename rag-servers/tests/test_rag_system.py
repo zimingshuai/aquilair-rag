@@ -6,10 +6,12 @@
 
 覆盖口径：融合分归一化到 Dify 要求的 0~1（候选由上游保证降序，
 ``_build_records`` 不再重复排序）；``score_threshold`` 过滤不在首个低分处
-break；子查询策略每路按 ``ceil(limit / 子问题数)`` 分摊预算，且所有召回
-路径都透传 ``group_by_field="parent_id"``（服务端按父块分组）。
+break；子查询策略每路按 ``ceil(limit / 子问题数)`` 分摊预算、线程池并发
+执行且合并结果与顺序版一致、任一路异常原样向上抛出；所有召回路径都
+透传 ``group_by_field="parent_id"``（服务端按父块分组）。
 """
 
+import pytest
 from core.rag_system import (
     GROUP_BY_PARENT_FIELD,
     SCORE_SOURCE_FUSION,
@@ -209,6 +211,82 @@ def test_sub_query_falls_back_to_direct_search(monkeypatch) -> None:
     )
     rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=7)
     assert calls == [("原始查询", 7, GROUP_BY_PARENT_FIELD)]
+
+
+def test_sub_query_concurrent_merge_matches_sequential(monkeypatch) -> None:
+    """验证并发召回路径的合并结果与顺序执行逐条一致。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；断言失败说明并发化改变了多路合并的产物或顺序。
+    """
+    monkeypatch.setattr(rag_system.llm, "generate", lambda prompt: "问一\n问二\n问三")
+
+    def _fake_search(
+        query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
+        """按子问题返回可区分的伪命中。
+
+        Args:
+            query_text: 子问题文本。
+            expr: 过滤表达式。
+            limit: 该路的召回预算。
+            group_by_field: 服务端分组字段。
+        Returns:
+            以子问题文本标记主键与父块的伪命中列表。
+        """
+        return [
+            {
+                "id": f"{query_text}-{index}",
+                "score": 0.9 - index * 0.1,
+                "entity": {"parent_id": f"p-{query_text}-{index}"},
+            }
+            for index in range(limit)
+        ]
+
+    monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
+    concurrent_hits = rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=9)
+
+    # 顺序版基线：同一 fake searcher 按子问题顺序逐路执行后合并。
+    sub_queries = ["问一", "问二", "问三"]
+    sequential_hits = rag_system.searcher.merge_hits(
+        [_fake_search(sub_query, "expr", 3, "parent_id") for sub_query in sub_queries]
+    )
+
+    assert [(hit["id"], hit["score"]) for hit in concurrent_hits] == [
+        (hit["id"], hit["score"]) for hit in sequential_hits
+    ]
+
+
+def test_sub_query_route_error_propagates(monkeypatch) -> None:
+    """验证子查询某一路检索异常时原样向上抛出（不吞不降级）。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；断言失败说明异常被静默吞掉或转为空结果。
+    """
+    monkeypatch.setattr(rag_system.llm, "generate", lambda prompt: "问一\n问二")
+
+    def _fake_search(
+        query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
+        """对任一路模拟向量服务故障。
+
+        Args:
+            query_text: 子问题文本。
+            expr: 过滤表达式。
+            limit: 该路的召回预算。
+            group_by_field: 服务端分组字段。
+        Raises:
+            RuntimeError: 固定模拟服务不可用。
+        """
+        raise RuntimeError("向量服务不可用")
+
+    monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
+    with pytest.raises(RuntimeError, match="向量服务不可用"):
+        rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=6)
 
 
 def test_direct_strategy_passes_group_by_field(monkeypatch) -> None:

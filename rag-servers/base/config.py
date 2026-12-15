@@ -135,6 +135,11 @@ class Config:
         self.EMBEDDING_MAX_WORKERS = self.cf.getint(
             "embedding", "max_workers", fallback=8
         )
+        # EMBEDDING_QUERY_CACHE_SIZE：查询编码 LRU 缓存条数上限（仅缓存
+        # 单条文本（查询）编码；0=禁用；批量写入不缓存）。
+        self.EMBEDDING_QUERY_CACHE_SIZE = self.cf.getint(
+            "embedding", "query_cache_size", fallback=256
+        )
 
         #   6. OCR 引擎配置（豆包视觉模型，项目唯一 OCR 引擎）
         # ARK_ENDPOINT：火山方舟推理接入点（豆包视觉模型）。
@@ -182,9 +187,11 @@ class Config:
         self.METRIC_TYPE = (
             self.cf.get("retrieval", "metric_type", fallback="IP").strip().upper()
         )
-        # FUSION_STRATEGY：粗排融合策略 weighted=加权分数融合 / rrf=倒数排名融合。
+        # FUSION_STRATEGY：粗排融合策略，默认 rrf=倒数排名融合（官方推荐：
+        # 没有特别侧重某一路时用 RRF，两路分数尺度不可比时更稳）；
+        # weighted=加权分数融合可切回（dense/sparse 权重仅 weighted 生效）。
         self.FUSION_STRATEGY = (
-            self.cf.get("retrieval", "fusion_strategy", fallback="weighted")
+            self.cf.get("retrieval", "fusion_strategy", fallback="rrf")
             .strip()
             .lower()
         )
@@ -357,6 +364,12 @@ class Config:
 
         if self.EVAL_MAX_WAIT < 0:
             violations.append(f"eval max_wait={self.EVAL_MAX_WAIT} 不可为负")
+
+        # query_cache_size 允许 0（禁用缓存），仅拒绝负数。
+        if self.EMBEDDING_QUERY_CACHE_SIZE < 0:
+            violations.append(
+                f"embedding query_cache_size={self.EMBEDDING_QUERY_CACHE_SIZE} 不可为负"
+            )
 
         if self.EMBEDDING_DIMENSIONS < 0:
             violations.append(

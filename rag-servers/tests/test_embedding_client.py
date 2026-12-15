@@ -1,7 +1,8 @@
-"""验证火山方舟向量客户端：参数校验、并发编码、归一化与失败语义。
+"""验证火山方舟向量客户端：参数校验、并发编码、归一化、失败与缓存语义。
 
 主要 Input：注入的 SDK 客户端替身与假配置参数。
-主要 Output：编码结果、请求参数与服务失败/响应异常校验结果。
+主要 Output：编码结果、请求参数、服务失败/响应异常校验与查询缓存命中
+（SDK 调用计数）的验证结果。
 
 隔离策略：全部使用进程内替身，不连接火山方舟或其他外部服务；
 模型 ID、接口地址与密钥均为假值。
@@ -293,7 +294,114 @@ def test_zero_vector_raises() -> None:
         client.encode([text])
 
 
-# ===========四、构造校验与惰性客户端==========
+# ===========四、查询编码缓存==========
+def test_query_cache_hits_sdk_once_for_same_text() -> None:
+    """验证同一文本两次单条编码只调用一次 SDK（缓存命中不重复请求）。
+
+    Returns:
+        None；断言失败说明查询缓存未生效或重复请求了 SDK。
+    """
+    text = "cached-query"
+    fake = FakeArk(vectors={text: _one_hot(0)}, sparse={text: [(1, 0.5)]})
+    client = _client(fake, query_cache_size=8)
+
+    first = client.encode([text])
+    second = client.encode([text])
+
+    assert first == second
+    assert len(fake.requests) == 1
+
+
+def test_query_cache_separates_distinct_texts() -> None:
+    """验证不同文本各自调用 SDK，互不命中缓存。
+
+    Returns:
+        None；断言失败说明不同文本被错误地共用缓存项。
+    """
+    fake = FakeArk(
+        vectors={"query-a": _one_hot(0), "query-b": _one_hot(1)},
+        sparse={"query-a": [(1, 0.5)], "query-b": [(2, 0.5)]},
+    )
+    client = _client(fake, query_cache_size=8)
+
+    dense_a, sparse_a = client.encode(["query-a"])
+    dense_b, sparse_b = client.encode(["query-b"])
+
+    assert dense_a == [_one_hot(0)]
+    assert dense_b == [_one_hot(1)]
+    assert len(fake.requests) == 2
+
+
+def test_batch_encode_bypasses_cache() -> None:
+    """验证批量 2 条编码不查不写缓存（每次都真实调用 SDK）。
+
+    Returns:
+        None；断言失败说明批量路径误用或写入了缓存。
+    """
+    texts = ["batch-1", "batch-2"]
+    fake = FakeArk(
+        vectors={text: _one_hot(index) for index, text in enumerate(texts)},
+        sparse={text: [(index + 1, 0.5)] for index, text in enumerate(texts)},
+    )
+    client = _client(fake, query_cache_size=8)
+
+    client.encode(texts)
+    client.encode(texts)
+
+    # 批量不走缓存：两次批量各 2 条 → 共 4 次 SDK 调用。
+    assert len(fake.requests) == 4
+
+
+def test_returned_vectors_are_isolated_from_cache() -> None:
+    """验证修改 encode 返回值后再读取，缓存内容不被污染。
+
+    Returns:
+        None；断言失败说明返回结构与缓存共享了可变对象。
+    """
+    text = "mutation-check"
+    fake = FakeArk(vectors={text: _one_hot(0)}, sparse={text: [(1, 0.5)]})
+    client = _client(fake, query_cache_size=8)
+
+    dense_first, sparse_first = client.encode([text])
+    # 调用方修改返回的稠密向量与稀疏字典。
+    dense_first[0][0] = 999.0
+    sparse_first[0][1] = 999.0
+
+    dense_second, sparse_second = client.encode([text])
+
+    assert dense_second[0][0] == 1.0
+    assert sparse_second[0] == {1: 0.5}
+    assert len(fake.requests) == 1
+
+
+def test_query_cache_disabled_zero_size() -> None:
+    """验证 ``query_cache_size=0`` 时禁用缓存，每次编码都调用 SDK。
+
+    Returns:
+        None；断言失败说明禁用配置未生效。
+    """
+    text = "no-cache"
+    fake = FakeArk(vectors={text: _one_hot(0)}, sparse={text: [(1, 0.5)]})
+    client = _client(fake, query_cache_size=0)
+
+    first = client.encode([text])
+    second = client.encode([text])
+
+    assert first == second
+    assert len(fake.requests) == 2
+
+
+def test_negative_query_cache_size_raises_value_error() -> None:
+    """验证缓存条数为负时构造即抛 ``ValueError``。
+
+    Returns:
+        None；断言失败说明负数缓存配置被接受。
+    """
+    with pytest.raises(ValueError, match="query_cache_size"):
+        _client(FakeArk(), query_cache_size=-1)
+
+
+# ===========五、构造校验与惰性客户端==========
 def test_dimensions_mismatch_raises_value_error() -> None:
     """验证构造时维度与 Milvus 集合维度不一致即抛 ``ValueError``。
 
