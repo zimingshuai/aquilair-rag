@@ -1,13 +1,12 @@
 """将本地文档【解析】并【切分】为可写入向量库的父子分块。
 
 主要 Input：文件路径、知识库标识、文档标识和来源元数据。
-主要 Output：与 Milvus 集合字段对应的分块字典列表，及 LlamaIndex 节点。
+主要 Output：与 Milvus 集合字段对应的子块字典列表，及父块字典列表。
 
 入库编排遵循设计文档 §2.1/§2.2：LangChain 加载器负责解析与 OCR，
-LlamaIndex 节点模型负责父子切分编排——Document 承载全文，
-父/子 TextNode 通过 PARENT/CHILD 关系互联并携带统一元数据；
-向量仍只由 pymilvus 写入 Milvus，LlamaIndex 不接触混合检索 collection
-（单一事实源原则），后续结构化索引（§12）可直接消费节点。
+父子块用普通字典承载——父块含 ``id``/``text``/``metadata`` 键，
+子块即 Milvus 行字典，通过 ``parent_id``/``parent_content`` 与父块对应；
+向量仍只由 pymilvus 写入 Milvus（单一事实源原则）。
 """
 
 import os
@@ -15,12 +14,6 @@ import time
 import unicodedata
 
 from langchain_core.document_loaders import BaseLoader
-from llama_index.core.schema import (
-    Document,
-    NodeRelationship,
-    RelatedNodeInfo,
-    TextNode,
-)
 
 from base.config import Config
 from base.create_logger import logger
@@ -70,7 +63,7 @@ class DocumentProcessor:
         self.parent_split_strategy = config.PARENT_SPLIT_STRATEGY
         self.logger = logger
 
-    # ===========二、内部私有（加载 / 归一化 / 切分 / 节点构建）==========
+    # ===========二、内部私有（加载 / 归一化 / 切分 / 分块构建）==========
     def _get_loader(self, file_path: str) -> BaseLoader:
         """根据文件扩展名选择 OCR 加载器。
 
@@ -250,35 +243,36 @@ class DocumentProcessor:
         return splitter.split_text(text)
 
     @staticmethod
-    def _build_parent_node(
+    def _build_parent_chunk(
         parent_id: str,
         parent_content: str,
         base_metadata: dict,
-    ) -> TextNode:
-        """构建单个父块节点。
+    ) -> dict:
+        """构建单个父块字典。
 
         Args:
             parent_id: 父块唯一标识。
             parent_content: 父块全文。
             base_metadata: 知识库/文档级溯源元数据。
         Returns:
-            携带业务元数据的父块 ``TextNode``。
+            含 ``id``、``text``、``metadata`` 键的父块字典，
+            ``metadata`` 为溯源元数据的拷贝。
         """
-        return TextNode(
-            id_=parent_id,
-            text=parent_content,
-            metadata=dict(base_metadata),
-        )
+        return {
+            "id": parent_id,
+            "text": parent_content,
+            "metadata": dict(base_metadata),
+        }
 
     @staticmethod
-    def _build_child_node(
+    def _build_child_chunk(
         child_id: str,
         parent_id: str,
         parent_content: str,
         child_text: str,
         base_metadata: dict,
-    ) -> TextNode:
-        """构建单个子块节点并与父块建立 PARENT 关系。
+    ) -> dict:
+        """构建单个子块的 Milvus 行字典，``parent_id``/``parent_content`` 体现父子对应。
 
         Args:
             child_id: 子块唯一标识。
@@ -287,43 +281,22 @@ class DocumentProcessor:
             child_text: 子块文本（用于 Embedding）。
             base_metadata: 知识库/文档级溯源元数据。
         Returns:
-            带 PARENT 关系和 ``parent_content`` 元数据的子块 ``TextNode``。
-        """
-        child_node = TextNode(
-            id_=child_id,
-            text=child_text,
-            metadata={**base_metadata, "parent_content": parent_content},
-        )
-        child_node.relationships[NodeRelationship.PARENT] = RelatedNodeInfo(
-            node_id=parent_id
-        )
-        return child_node
-
-    @staticmethod
-    def _child_to_chunk(child_node: TextNode) -> dict:
-        """把子块节点序列化为 Milvus 行字典。
-
-        Args:
-            child_node: 带 PARENT 关系和溯源元数据的子块节点。
-        Returns:
             与既有 Milvus 集合字段对应的分块字典：
             ``id`` 为子块标识，``parent_id`` 为父块标识，
             ``parent_content`` 为父块全文，``text`` 为子块文本，
             其余为知识库/文档溯源字段，``timestamp`` 为生成时间戳。
         """
-        metadata = child_node.metadata
-        parent_ref = child_node.relationships.get(NodeRelationship.PARENT)
         return {
-            "id": child_node.node_id,
-            "parent_id": getattr(parent_ref, "node_id", ""),
-            "parent_content": metadata.get("parent_content", ""),
-            "text": child_node.get_content(),
-            "knowledge_id": metadata.get("knowledge_id", ""),
-            "doc_id": metadata.get("doc_id", ""),
-            "object_key": metadata.get("object_key", ""),
-            "source": metadata.get("source", ""),
-            "title": metadata.get("title", ""),
-            "timestamp": metadata.get("timestamp"),
+            "id": child_id,
+            "parent_id": parent_id,
+            "parent_content": parent_content,
+            "text": child_text,
+            "knowledge_id": base_metadata.get("knowledge_id", ""),
+            "doc_id": base_metadata.get("doc_id", ""),
+            "object_key": base_metadata.get("object_key", ""),
+            "source": base_metadata.get("source", ""),
+            "title": base_metadata.get("title", ""),
+            "timestamp": base_metadata.get("timestamp"),
         }
 
     # ===========三、对外能力==========
@@ -341,19 +314,6 @@ class DocumentProcessor:
         documents = list(loader.lazy_load())
         return "\n".join(document.page_content for document in documents)
 
-    def load_document(self, file_path: str, metadata: dict) -> Document:
-        """加载文件并包装为携带统一元数据的 LlamaIndex Document。
-
-        Args:
-            file_path: 待解析的本地文件路径。
-            metadata: 附加到文档的溯源元数据字典。
-        Returns:
-            LlamaIndex ``Document`` 节点。
-        Raises:
-            ValueError: 文件类型不受支持时抛出。
-        """
-        return Document(text=self.load_text(file_path), metadata=dict(metadata))
-
     def process_nodes(
         self,
         file_path: str,
@@ -362,8 +322,8 @@ class DocumentProcessor:
         object_key: str,
         title: str,
         source: str = "",
-    ) -> tuple[list[TextNode], list[TextNode]]:
-        """加载文档并产出父子 TextNode。
+    ) -> tuple[list[dict], list[dict]]:
+        """加载文档并产出父子分块字典。
 
         Args:
             file_path: 待解析的本地文件路径。
@@ -373,10 +333,12 @@ class DocumentProcessor:
             title: 文档标题。
             source: 业务来源标识。
         Returns:
-            ``(parents, children)`` 二元组：父块与子块节点列表；
-            子块通过 PARENT 关系指向父块，父块通过 CHILD 关系回指子块，
-            双方共享同一套溯源元数据。提取文本先经全角→半角归一化
-            （设计文档 §12.1）。文档无文本内容时返回两个空列表。
+            ``(parents, children)`` 二元组：父块与子块字典列表。
+            父块含 ``id``/``text``/``metadata`` 键；子块即 ``process()``
+            返回的 Milvus 行字典，通过 ``parent_id``/``parent_content``
+            与父块对应，双方共享同一套溯源元数据。提取文本先经
+            全角→半角归一化（设计文档 §12.1）。文档无文本内容时
+            返回两个空列表。
         Raises:
             ValueError: 文件类型不受支持时抛出。
         """
@@ -387,47 +349,41 @@ class DocumentProcessor:
         )
 
         #   1. 加载全文并做全角→半角归一化（无有效文本时提前返回）
-        document = self.load_document(
-            file_path,
-            {
-                "knowledge_id": knowledge_id,
-                "doc_id": doc_id,
-                "object_key": object_key,
-                "title": title,
-                "source": source or knowledge_id,
-            },
-        )
-        full_text = self._normalize_text(document.get_content())
+        full_text = self._normalize_text(self.load_text(file_path))
         if not full_text.strip():
             self.logger.warning("====文档无文本内容==: %s", file_path)
             return [], []
 
         #   2. 按配置策略切分父块，并在每个父块内生成子块文本
         parent_blocks = self._split_parent(file_path, full_text)
-        parents: list[TextNode] = []
-        children: list[TextNode] = []
+        parents: list[dict] = []
+        children: list[dict] = []
 
-        #   3. 组装父子 TextNode 并建立双向关系
-        # generated_at：本批节点统一使用的 Unix 秒级时间戳。
+        #   3. 组装父块字典与子块 Milvus 行字典
+        # generated_at：本批分块统一使用的 Unix 秒级时间戳。
         generated_at = int(time.time())
-        # base_metadata：全部节点共享的知识库/文档级溯源元数据。
+        # base_metadata：全部分块共享的知识库/文档级溯源元数据。
         base_metadata = {
-            **document.metadata,
+            "knowledge_id": knowledge_id,
+            "doc_id": doc_id,
+            "object_key": object_key,
+            "title": title,
+            "source": source or knowledge_id,
             "timestamp": generated_at,
         }
 
         for parent_index, parent_content in enumerate(parent_blocks):
             # parent_id：按父块顺序编号生成的稳定标识。
             parent_id = f"doc_{doc_id}_parent_{parent_index}"
-            parent_node = self._build_parent_node(
-                parent_id, parent_content, base_metadata
+            parents.append(
+                self._build_parent_chunk(parent_id, parent_content, base_metadata)
             )
 
             child_texts = self._split_child(parent_content) or [parent_content]
             for child_index, child_text in enumerate(child_texts):
                 child_id = f"{parent_id}_child_{child_index}"
                 children.append(
-                    self._build_child_node(
+                    self._build_child_chunk(
                         child_id,
                         parent_id,
                         parent_content,
@@ -435,14 +391,6 @@ class DocumentProcessor:
                         base_metadata,
                     )
                 )
-
-            # 父块回指全部子块，形成双向可遍历的父子关系。
-            # 注意：llama-index 用单数 CHILD 承载反向关系列表。
-            parent_node.relationships[NodeRelationship.CHILD] = [
-                RelatedNodeInfo(node_id=f"{parent_id}_child_{child_index}")
-                for child_index in range(len(child_texts))
-            ]
-            parents.append(parent_node)
 
         self.logger.info(
             "====文档切片完成==: %s 个子块，%s 个父块",
@@ -462,10 +410,6 @@ class DocumentProcessor:
     ) -> list[dict]:
         """加载文档并生成向量入库所需的分块结构。
 
-        兼容契约方法：内部走 ``process_nodes`` 的 LlamaIndex 节点编排，
-        输出仍为既有同步链路（sync_service / vector_schema）消费的
-        分块字典列表。
-
         Args:
             file_path: 待解析的本地文件路径。
             knowledge_id: 分块所属知识库标识。
@@ -474,7 +418,7 @@ class DocumentProcessor:
             title: 文档标题。
             source: 业务来源标识。
         Returns:
-            分块字典列表；文档无文本内容时为空列表。
+            子块字典列表；文档无文本内容时为空列表。
         Raises:
             ValueError: 文件类型不受支持时抛出。
         """
@@ -486,7 +430,7 @@ class DocumentProcessor:
             title,
             source=source,
         )
-        return [self._child_to_chunk(child_node) for child_node in children]
+        return children
 
 
 # ===========四、模块导出==========
