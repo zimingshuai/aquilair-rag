@@ -1,11 +1,17 @@
 """Milvus 双向量混合检索执行与融合分归一化的共享力学函数。
 
-主要 Input：Milvus 集合句柄、稠密/稀疏查询向量、召回与融合策略参数、融合分列表。
+主要 Input：MilvusClient、集合名、稠密/稀疏查询向量、召回与融合策略参数、过滤表达式。
 主要 Output：融合排序后的命中列表（id/score/entity）与归一化到 0~1 的分数列表。
 
 检索力学与编排解耦的共享层：``core/searcher.py`` 与 ``core/rag_system.py``
 委托本模块完成请求构造、融合排序、命中解析与分数归一化；新增 Milvus
 集合（如本体元数据集合）可直接复用同一套逻辑，保证多集合检索行为一致。
+
+调用走 ``MilvusClient.hybrid_search``：过滤表达式放在每个
+``AnnSearchRequest`` 上（两路都带），返回 ``List[List[dict]]``，每个 hit
+是 dict（键为主键字段名 ``id``、``distance`` 与 ``entity`` 输出字段字典）；
+``group_by_field`` 经 kwargs 透传到服务端 rank_params，由 Milvus 在服务端
+按父块等标量字段分组取每组最佳。
 """
 
 from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
@@ -57,35 +63,40 @@ def normalize_scores(values: list[float]) -> list[float]:
 
 # ===========二、混合检索执行==========
 def execute_hybrid_search(
-    collection,
+    client,
+    collection_name: str,
     dense_vec: list[float],
     sparse_vec: dict[int, float],
     limit: int,
     expr: str | None,
     output_fields: list[str],
     metric_type: str,
-    dense_param: dict,
     fusion_strategy: str,
     dense_weight: float,
     sparse_weight: float,
     rrf_k: int,
+    group_by_field: str | None = None,
 ) -> list[dict]:
     """对给定集合执行稠密+稀疏双向量混合检索并解析命中。
 
     Args:
-        collection: 目标 Milvus 集合对象（须含 ``dense_vector`` 与
+        client: 已连接的 ``MilvusClient`` 实例。
+        collection_name: 目标集合名（须含 ``dense_vector`` 与
             ``sparse_vector`` 两个向量字段）。
         dense_vec: 查询的稠密向量。
         sparse_vec: ``{词元索引: 权重}`` 格式的查询稀疏向量。
         limit: 单路召回数量上限（已由调用方按 top_k 放大）。
-        expr: 可选的 Milvus 标量过滤表达式，两路请求共用。
+        expr: 可选的 Milvus 标量过滤表达式；过滤条件必须放在每个
+            ``AnnSearchRequest.expr`` 上并两路都带，否则另一路会召回
+            无关数据参与融合。
         output_fields: 需要随命中返回的字段名列表。
-        metric_type: 稠密向量度量方式（须与存量索引一致）。
-        dense_param: 稠密请求的查询期参数（如 IVF 的 ``nprobe``、HNSW 的 ``ef``）。
+        metric_type: 稠密向量度量方式（须与集合稠密索引一致）。
         fusion_strategy: 融合策略名（见 ``make_fusion_ranker``）。
         dense_weight: 稠密向量召回分数的融合权重。
         sparse_weight: 稀疏向量召回分数的融合权重。
         rrf_k: RRF 倒数排名融合的平滑常数 ``k``。
+        group_by_field: 可选的服务端分组字段名（如 ``parent_id``）；
+            提供时由 Milvus 按该字段分组、每组取分值最佳的 1 条。
     Returns:
         命中列表，每项为 ``{"id": 分块主键, "score": 混合检索分数,
         "entity": 返回字段字典}``，顺序即融合排序结果。
@@ -93,12 +104,12 @@ def execute_hybrid_search(
         Exception: Milvus 检索失败时透传客户端异常；调用前需已完成
             Milvus 连接与集合初始化。
     """
-    # dense_request / sparse_request：稠密与稀疏两路的检索请求；度量方式、
-    # 查询参数与过滤表达式由调用方按存量索引与业务过滤注入。
+    # dense_request / sparse_request：稠密与稀疏两路的检索请求；度量方式
+    # 与过滤表达式由调用方按集合索引与业务过滤注入（两路共用同一 expr）。
     dense_request = AnnSearchRequest(
         data=[dense_vec],
         anns_field="dense_vector",
-        param={"metric_type": metric_type, **dense_param},
+        param={"metric_type": metric_type},
         limit=limit,
         expr=expr,
     )
@@ -111,28 +122,30 @@ def execute_hybrid_search(
     )
 
     ranker = make_fusion_ranker(fusion_strategy, dense_weight, sparse_weight, rrf_k)
-    search_kwargs = {
-        "reqs": [dense_request, sparse_request],
-        "limit": limit,
-        "output_fields": output_fields,
-    }
-    try:
-        # 新版 pymilvus 将融合器参数更名为 rerank
-        search_results = collection.hybrid_search(rerank=ranker, **search_kwargs)
-    except TypeError:
-        # 兼容仍使用 ranker 参数名的旧版 pymilvus
-        search_results = collection.hybrid_search(ranker=ranker, **search_kwargs)
-    hits = []
-    # merged_result：hybrid_search 只返回一组融合后的检索结果。
-    merged_result = (
-        search_results[0] if isinstance(search_results, list) else search_results
+    # group_kwargs：服务端分组参数；group_by_field 经 kwargs 进 rank_params。
+    group_kwargs = {"group_by_field": group_by_field} if group_by_field else {}
+    search_results = client.hybrid_search(
+        collection_name=collection_name,
+        reqs=[dense_request, sparse_request],
+        ranker=ranker,
+        limit=limit,
+        output_fields=output_fields,
+        **group_kwargs,
     )
+    hits = []
+    # merged_result：hybrid_search 返回 List[List[dict]]（外层每项一个
+    # 查询），本服务每次只发一个查询，取第一组。
+    merged_result = search_results[0] if isinstance(search_results, list) else []
     for hit in merged_result:
-        # entity：命中实体转 dict（新版 pymilvus 提供 to_dict，旧版直接透传对象）。
-        entity = (
-            hit.entity.to_dict() if hasattr(hit.entity, "to_dict") else hit.entity
+        # hit 为 dict：主键字段名（id）、distance（融合分）、entity（输出
+        # 字段字典）；entity 缺失时以空字典兜底，保持上层结构稳定。
+        hits.append(
+            {
+                "id": hit["id"],
+                "score": hit["distance"],
+                "entity": hit.get("entity") or {},
+            }
         )
-        hits.append({"id": hit.id, "score": hit.score, "entity": entity})
     return hits
 
 

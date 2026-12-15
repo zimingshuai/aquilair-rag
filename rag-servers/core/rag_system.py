@@ -42,6 +42,9 @@ FILTERABLE_FIELDS = _FILTERABLE_FIELDS
 # SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
 # Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
 SCORE_SOURCE_FUSION = "fusion_normalized"
+# GROUP_BY_PARENT_FIELD：服务端分组字段——检索下放 Milvus 按 parent_id
+# 分组、每组只返回分值最佳的 1 条子块（客户端仍保留多路合并后去重）。
+GROUP_BY_PARENT_FIELD = "parent_id"
 
 
 # ===========二、检索编排==========
@@ -121,6 +124,7 @@ class RAGSystem:
         recall_limit = max(top_k * self.recall_ratio, top_k)
         strategy = self._select_strategy(query)
 
+        # 各策略统一走服务端按父块分组召回：recall_limit 语义为「分组组数」。
         if strategy == STRATEGY_HYDE:
             hits = self._retrieve_with_hyde(query, expr, recall_limit)
         elif strategy == STRATEGY_SUB_QUERY:
@@ -128,7 +132,9 @@ class RAGSystem:
         elif strategy == STRATEGY_BACKTRACKING:
             hits = self._retrieve_with_backtracking(query, expr, recall_limit)
         else:
-            hits = self.searcher.search(query, expr, recall_limit)
+            hits = self.searcher.search(
+                query, expr, recall_limit, group_by_field=GROUP_BY_PARENT_FIELD
+            )
 
         self.logger.info("====策略 '%s' 召回完成==: %s 个候选子块", strategy, len(hits))
         return hits
@@ -166,7 +172,9 @@ class RAGSystem:
         except Exception as exc:
             self.logger.warning("====HyDE 改写失败，回退直接检索==: %s", exc)
             search_text = query
-        return self.searcher.search(search_text, expr, limit)
+        return self.searcher.search(
+            search_text, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
+        )
 
     def _retrieve_with_sub_queries(
         self, query: str, expr: str, limit: int
@@ -197,13 +205,17 @@ class RAGSystem:
             sub_queries = []
 
         if not sub_queries:
-            return self.searcher.search(query, expr, limit)
+            return self.searcher.search(
+                query, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
+            )
 
         self.logger.info("====子问题列表==: %s", sub_queries)
         # per_query：每个子问题的召回预算，向上取整避免总量不足 limit。
         per_query = max(1, math.ceil(limit / len(sub_queries)))
+        # 每路按父块分组召回；合并后同一父块可能跨路再现，
+        # 由 retrieve() 的 dedupe_parents 做客户端去重。
         groups = [
-            self.searcher.search(sub_query, expr, per_query)
+            self.searcher.search(sub_query, expr, per_query, group_by_field=GROUP_BY_PARENT_FIELD)
             for sub_query in sub_queries
         ]
         return self.searcher.merge_hits(groups)
@@ -230,7 +242,9 @@ class RAGSystem:
         except Exception as exc:
             self.logger.warning("====回溯简化失败，回退直接检索==: %s", exc)
             search_text = query
-        return self.searcher.search(search_text, expr, limit)
+        return self.searcher.search(
+            search_text, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
+        )
 
     # ===========四、结果排序与组装==========
     def _build_records(
@@ -239,10 +253,10 @@ class RAGSystem:
         top_k: int,
         score_threshold: float | None,
     ) -> list[dict]:
-        """按融合分排序并组装最终 records。
+        """归一化融合分并组装最终 records（候选须已按融合分降序）。
 
         Args:
-            parents: 去重后的父块候选。
+            parents: 去重后的父块候选（已按 ``fusion_score`` 降序）。
             top_k: 返回条数上限。
             score_threshold: 可选分数阈值（归一化后的融合分 0~1）。
         Returns:
@@ -255,13 +269,10 @@ class RAGSystem:
             self.logger.warning("====没有检索到相似文档，返回空结果==")
             return []
 
-        # 候选可能来自多路子查询拼接，不保证全局降序，
-        # 先按融合分重排序再归一化，最后逐条过滤。
-        paired = sorted(
-            ((parent, parent["fusion_score"]) for parent in parents),
-            key=lambda pair: pair[1],
-            reverse=True,
-        )
+        # 候选已由上游保证按融合分降序：直接检索路来自 Milvus 服务端
+        # 排序，子查询路经 merge_hits 重排，dedupe_parents 保持原序；
+        # 此处只做归一化与逐条过滤，不再重复排序。
+        paired = [(parent, parent["fusion_score"]) for parent in parents]
         ordered = [parent for parent, _ in paired]
         ordered_scores = self._normalize_scores([score for _, score in paired])
 

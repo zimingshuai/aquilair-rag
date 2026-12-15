@@ -1,14 +1,20 @@
 """验证检索编排的分数契约、阈值过滤与子查询召回预算。
 
 主要 Input：伪造的父块候选与子查询召回结果。
-主要 Output：records 分数落在 0~1、阈值逐条过滤、子查询预算分摊的验证结果。
+主要 Output：records 分数落在 0~1、阈值逐条过滤、子查询预算分摊与
+服务端分组参数透传的验证结果。
 
-覆盖审查提出的缺口：融合分必须归一化到 Dify 要求的 0~1 且按融合分
-重新排序；``score_threshold`` 过滤不再在首个低分处 break；子查询策略
-每路按 ``ceil(limit / 子问题数)`` 分摊预算，使 recall_ratio 真正生效。
+覆盖口径：融合分归一化到 Dify 要求的 0~1（候选由上游保证降序，
+``_build_records`` 不再重复排序）；``score_threshold`` 过滤不在首个低分处
+break；子查询策略每路按 ``ceil(limit / 子问题数)`` 分摊预算，且所有召回
+路径都透传 ``group_by_field="parent_id"``（服务端按父块分组）。
 """
 
-from core.rag_system import SCORE_SOURCE_FUSION, rag_system
+from core.rag_system import (
+    GROUP_BY_PARENT_FIELD,
+    SCORE_SOURCE_FUSION,
+    rag_system,
+)
 
 
 # ===========一、测试辅助==========
@@ -30,16 +36,17 @@ def _parent(parent_id: str, fusion_score: float) -> dict:
 
 
 # ===========二、分数契约==========
-def test_fusion_scores_are_normalized_and_reordered() -> None:
-    """验证融合分归一化到 0~1 且重新按分数降序。
+def test_fusion_scores_are_normalized_in_order() -> None:
+    """验证候选按融合分降序传入时，归一化保持顺序且落在 0~1。
 
-    候选顺序刻意乱序（模拟子查询按子问题追加的拼接结果），
-    融合分刻意超出 1（加权权重和 1.7 的真实量级）。
+    候选按融合分降序构造（上游契约：直接检索路来自 Milvus 服务端排序，
+    子查询路经 merge_hits 重排）；融合分刻意超出 1（加权权重和 1.7 的
+    真实量级）。
 
     Returns:
         None；断言失败说明分数不满足 Dify 0~1 契约。
     """
-    parents = [_parent("p1", 0.4), _parent("p2", 1.6), _parent("p3", 0.8)]
+    parents = [_parent("p2", 1.6), _parent("p3", 0.8), _parent("p1", 0.4)]
     records = rag_system._build_records(parents, top_k=3, score_threshold=None)
 
     assert [record["metadata"]["parent_id"] for record in records] == [
@@ -90,32 +97,35 @@ def test_empty_parents_return_empty_records() -> None:
     assert rag_system._build_records([], top_k=3, score_threshold=None) == []
 
 
-# ===========四、子查询召回预算==========
+# ===========四、子查询召回预算与服务端分组==========
 def test_sub_query_budget_is_split_across_sub_queries(monkeypatch) -> None:
     """验证每个子问题分摊 ``ceil(limit / 子问题数)`` 的召回预算。
 
     Args:
-        monkeypatch: pytest 提供的属性替换工具。
+        monkeypatch: pytest 属性替换工具。
     Returns:
         None；断言失败说明 recall_ratio 对子查询策略仍不起作用。
     """
     monkeypatch.setattr(
         rag_system.llm, "generate", lambda prompt: "子问题一\n子问题二\n子问题三"
     )
-    # requested_limits：记录每路实际请求的召回条数。
-    requested_limits: list[int] = []
+    # requested：记录每路实际请求的（召回条数, 分组字段）。
+    requested: list[tuple[int, str | None]] = []
 
-    def _fake_search(query_text: str, expr: str, limit: int) -> list[dict]:
+    def _fake_search(
+        query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
         """记录召回预算并按预算返回同等数量的伪命中。
 
         Args:
             query_text: 子问题文本。
             expr: 过滤表达式。
             limit: 该路的召回预算。
+            group_by_field: 服务端分组字段。
         Returns:
             长度为 ``limit`` 的伪命中列表。
         """
-        requested_limits.append(limit)
+        requested.append((limit, group_by_field))
         return [
             {
                 "id": f"{query_text}-{index}",
@@ -128,7 +138,11 @@ def test_sub_query_budget_is_split_across_sub_queries(monkeypatch) -> None:
     monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
     hits = rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=9)
 
-    assert requested_limits == [3, 3, 3]
+    assert requested == [
+        (3, GROUP_BY_PARENT_FIELD),
+        (3, GROUP_BY_PARENT_FIELD),
+        (3, GROUP_BY_PARENT_FIELD),
+    ]
     assert len(hits) == 9
 
 
@@ -136,36 +150,39 @@ def test_sub_query_budget_rounds_up(monkeypatch) -> None:
     """验证预算向上取整，保证合并后候选量不少于 limit。
 
     Args:
-        monkeypatch: pytest 提供的属性替换工具。
+        monkeypatch: pytest 属性替换工具。
     Returns:
         None；断言失败说明 top_k=5 时可能返回不足 5 条。
     """
     monkeypatch.setattr(rag_system.llm, "generate", lambda prompt: "问一\n问二\n问三")
-    requested_limits: list[int] = []
+    requested: list[tuple[int, str | None]] = []
 
-    def _fake_search(query_text: str, expr: str, limit: int) -> list[dict]:
+    def _fake_search(
+        query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
         """仅记录召回预算。
 
         Args:
             query_text: 子问题文本。
             expr: 过滤表达式。
             limit: 该路的召回预算。
+            group_by_field: 服务端分组字段。
         Returns:
             空命中列表。
         """
-        requested_limits.append(limit)
+        requested.append((limit, group_by_field))
         return []
 
     monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
     rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=5)
-    assert requested_limits == [2, 2, 2]
+    assert requested == [(2, GROUP_BY_PARENT_FIELD)] * 3
 
 
 def test_sub_query_falls_back_to_direct_search(monkeypatch) -> None:
-    """验证子问题拆分失败时回退原始查询直接检索。
+    """验证子问题拆分失败时回退原始查询直接检索（带服务端分组）。
 
     Args:
-        monkeypatch: pytest 提供的属性替换工具。
+        monkeypatch: pytest 属性替换工具。
     Returns:
         None；断言失败说明降级路径不可用。
     """
@@ -181,11 +198,58 @@ def test_sub_query_falls_back_to_direct_search(monkeypatch) -> None:
         raise RuntimeError("LLM 401")
 
     monkeypatch.setattr(rag_system.llm, "generate", _raise)
-    calls: list[tuple[str, int]] = []
+    calls: list[tuple[str, int, str | None]] = []
     monkeypatch.setattr(
         rag_system.searcher,
         "search",
-        lambda query_text, expr, limit: calls.append((query_text, limit)) or [],
+        lambda query_text, expr, limit, group_by_field=None: calls.append(
+            (query_text, limit, group_by_field)
+        )
+        or [],
     )
     rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=7)
-    assert calls == [("原始查询", 7)]
+    assert calls == [("原始查询", 7, GROUP_BY_PARENT_FIELD)]
+
+
+def test_direct_strategy_passes_group_by_field(monkeypatch) -> None:
+    """验证直接检索路径透传 ``group_by_field="parent_id"``。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；断言失败说明服务端分组未在直接检索路径生效。
+    """
+    monkeypatch.setattr(rag_system, "_select_strategy", lambda query: "direct")
+    captured: dict = {}
+
+    def _fake_search(
+        query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
+        """记录直接检索的调用参数。
+
+        Args:
+            query_text: 查询文本。
+            expr: 过滤表达式。
+            limit: 召回预算。
+            group_by_field: 服务端分组字段。
+        Returns:
+            空命中列表。
+        """
+        captured.update(
+            {
+                "limit": limit,
+                "group_by_field": group_by_field,
+                "query_text": query_text,
+            }
+        )
+        return []
+
+    monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
+    hits = rag_system.retrieve_and_merge("原始查询", "expr", top_k=3)
+    assert hits == []
+    # recall_limit = top_k × recall_ratio = 3 × 3 = 9（语义为「分组组数」）。
+    assert captured == {
+        "limit": 9,
+        "group_by_field": GROUP_BY_PARENT_FIELD,
+        "query_text": "原始查询",
+    }

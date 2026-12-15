@@ -4,9 +4,8 @@
 主要 Output：混合检索命中列表或去重后的父块候选。
 
 检索侧统一门面——回答「怎么搜、怎么归并、怎么打分」：
-- 查询期索引类型与度量方式取 ``vector_store.effective_dense_index()``，而非直接用
-  config——配置改了但还没重建时，不会把新参数（如 HNSW 的 ef、COSINE 度量）
-  发给旧 IVF 索引
+- 检索走 ``MilvusClient`` 接口（``vector_store.get_client()``），度量方式
+  直接取 config（稠密索引固定 AUTOINDEX，无存量索引错配问题）
 
 - 涉及配置项及修改位置见 README「配置速查表」:
 （[embedding] 向量服务、[retrieval] 召回权重段）。
@@ -14,17 +13,11 @@
 api 层与后续 RAGAS 评估可直接复用。
 """
 
-import time
-
 from base.config import Config
 from base.create_logger import logger
 from core.embedding_client import embedding_client
 from core.hybrid_search import execute_hybrid_search, make_fusion_ranker
-from core.vector_schema import (
-    HYBRID_OUTPUT_FIELDS,
-    build_dense_search_param,
-    compute_ivf_params,
-)
+from core.vector_schema import HYBRID_OUTPUT_FIELDS
 from core.vector_store import vector_store
 
 
@@ -45,7 +38,7 @@ RECORD_META_FIELDS = (
 class Searcher:
     """面向向量库的检索工具集。
     Input:
-        ``Config`` 的召回权重与 IVF 开关。
+        ``Config`` 的召回权重与融合策略配置。
     Return:
         提供文本/向量两级混合检索与父块去重能力。
     """
@@ -58,33 +51,15 @@ class Searcher:
         config = Config()
         self.logger = logger
         self.embedding_client = embedding_client
-        # vector_store 仅借用其 get_collection() 句柄与连接生命周期。
+        # vector_store 借用其 get_client() 客户端、集合名与连接生命周期。
         self.vector_store = vector_store
-      
-        # 检索属性（config.ini [retrieval] 调参项）：度量方式、索引类型
-        # （决定查询期参数构造）、稠密:稀疏融合策略与权重、IVF 动态开关。
+
+        # 检索属性（config.ini [retrieval] 段）：度量方式与稠密:稀疏融合策略。
         self.metric_type = config.METRIC_TYPE
-        self.dense_index_type = config.DENSE_INDEX_TYPE
         self.fusion_strategy = config.FUSION_STRATEGY
         self.dense_weight = config.DENSE_WEIGHT
         self.sparse_weight = config.SPARSE_WEIGHT
         self.rrf_k = config.RRF_K
-        self.hnsw_ef = config.HNSW_EF
-        self.ivf_auto = config.IVF_AUTO
-        self.nprobe = config.NPROBE
-        self.ivf_rule = (
-            config.IVF_LIST_SCALE,
-            config.IVF_POINTS_PER_LIST,
-            config.IVF_MAX_NLIST,
-            config.NPROBE_RATIO,
-        )
-        self.cache_seconds = config.NPROBE_CACHE_SECONDS
-      
-        # _nprobe_cache：动态 nprobe 缓存 (时间戳, nprobe)。
-        self._nprobe_cache: tuple[float, int] | None = None
-      
-        # _index_cache：存量索引 (时间戳, (索引类型, 度量方式)) 缓存。
-        self._index_cache: tuple[float, tuple[str, str]] | None = None
 
     # ===========二 1、混合检索==========
     def _fusion_ranker(self):
@@ -97,50 +72,6 @@ class Searcher:
             self.fusion_strategy, self.dense_weight, self.sparse_weight, self.rrf_k
         )
 
-    def _query_nprobe(self, collection) -> int:
-        """取当前生效的查询期 nprobe（60s 缓存）。
-        Args:
-            collection: 目标集合对象（动态模式下用于读实体规模）。
-        Returns:
-            查询期 nprobe 数值；手动模式直接返回配置值。
-        """
-        if not self.ivf_auto:
-            return self.nprobe
-        now = time.time()
-        if self._nprobe_cache and now - self._nprobe_cache[0] < self.cache_seconds:
-            return self._nprobe_cache[1]
-        try:
-            _, nprobe = compute_ivf_params(collection.num_entities, *self.ivf_rule)
-        except Exception as exc:
-            self.logger.warning("====读取实体数失败，nprobe 取配置值==: %s", exc)
-            return self.nprobe
-        self._nprobe_cache = (now, nprobe)
-        return nprobe
-
-    def _query_index(self) -> tuple[str, str]:
-        """取查询期实际生效的 ``(索引类型, 度量方式)``（带缓存）。
-
-        以存量索引真实参数为准：配置改了但尚未重建时，避免把新配置的
-        查询参数发给旧索引（Milvus 会直接报 metric / param mismatch）。
-
-        Returns:
-            ``(index_type, metric_type)`` 二元组。
-        """
-        now = time.time()
-        if self._index_cache and now - self._index_cache[0] < self.cache_seconds:
-            return self._index_cache[1]
-        effective = self.vector_store.effective_dense_index()
-        if effective != (self.dense_index_type, self.metric_type):
-            self.logger.warning(
-                "====查询期按存量索引参数执行==: 存量 %s/%s ≠ 配置 %s/%s",
-                effective[0],
-                effective[1],
-                self.dense_index_type,
-                self.metric_type,
-            )
-        self._index_cache = (now, effective)
-        return effective
-
     def hybrid_search(
         self,
         dense_vec: list[float],
@@ -148,6 +79,7 @@ class Searcher:
         top_k: int,
         expr: str | None = None,
         recall_ratio: int = 3,
+        group_by_field: str | None = None,
     ) -> list[dict]:
         """执行 稠密与稀疏向量 混合检索（力学委托 ``core/hybrid_search.py``）。
 
@@ -156,54 +88,48 @@ class Searcher:
             sparse_dict: ``{词元索引: 权重}`` 格式的查询稀疏向量。
             top_k: 目标返回数量。
             expr: 可选的 Milvus 标量过滤表达式。
-            recall_ratio: 初始召回数量相对 ``top_k`` 的倍数。
+            recall_ratio: 初始召回数量相对 ``top_k`` 的倍数；
+                传 ``group_by_field`` 时该数量语义变为「服务端分组组数」。
+            group_by_field: 可选的服务端分组字段（如 ``parent_id``）；
+                提供时 Milvus 每组只返回分值最佳的 1 条。
         Returns:
             命中列表:``id`` 为分块主键，``score``: 为混合检索分数，``entity``: 包含文本、父块和溯源元数据。
         Raises:
             Exception: Milvus 检索失败时透传客户端异常；调用前需已完成``vector_store.connect()`` 与集合初始化。
         """
-        collection = self.vector_store.get_collection()
         limit = max(top_k * recall_ratio, top_k)
-
-        # 查询期参数按存量索引真实类型构造：IVF 族动态 nprobe，HNSW 用 ef，
-        # FLAT 为空；度量方式同样取存量索引真实值。
-        index_type, metric_type = self._query_index()
-        dense_param = build_dense_search_param(
-            index_type,
-            limit,
-            nprobe=(
-                self._query_nprobe(collection) if index_type.startswith("IVF") else None
-            ),
-            hnsw_ef=self.hnsw_ef if index_type == "HNSW" else None,
-        )
-
         # 请求构造、hybrid_search 调用与命中解析委托共享函数：
         # 本体元数据集合等第二个 Milvus 集合复用同一套检索力学。
         return execute_hybrid_search(
-            collection,
-            dense_vec,
-            sparse_dict,
-            limit,
-            expr,
-            HYBRID_OUTPUT_FIELDS,
-            metric_type,
-            dense_param,
-            self.fusion_strategy,
-            self.dense_weight,
-            self.sparse_weight,
-            self.rrf_k,
+            client=self.vector_store.get_client(),
+            collection_name=self.vector_store.collection_name,
+            dense_vec=dense_vec,
+            sparse_vec=sparse_dict,
+            limit=limit,
+            expr=expr,
+            output_fields=HYBRID_OUTPUT_FIELDS,
+            metric_type=self.metric_type,
+            fusion_strategy=self.fusion_strategy,
+            dense_weight=self.dense_weight,
+            sparse_weight=self.sparse_weight,
+            rrf_k=self.rrf_k,
+            group_by_field=group_by_field,
         )
 
-    def search(self, query_text: str, expr: str, limit: int) -> list[dict]:
+    def search(
+        self, query_text: str, expr: str, limit: int, group_by_field: str | None = None
+    ) -> list[dict]:
         """对查询文本做向量编码后执行混合检索。
 
         Args:
             query_text: 用于编码与检索的文本（可能是策略改写产物）。
             expr: Milvus 标量过滤表达式（由上层构造）。
             limit: 召回数量上限。
+            group_by_field: 可选的服务端分组字段（如 ``parent_id``），
+                透传 ``hybrid_search``。
         Returns:
             混合检索命中列表（``id``/``score``/``entity`` 字典）；
-            向量编码失败时返回空列表。
+            向量编码失败时返回空列表（检索链路降级不中断）。
         """
         try:
             dense_vectors, sparse_vectors = self.embedding_client.encode([query_text])
@@ -216,6 +142,7 @@ class Searcher:
             top_k=limit,
             expr=expr,
             recall_ratio=1,
+            group_by_field=group_by_field,
         )
 
     @staticmethod

@@ -155,12 +155,11 @@ class SyncService:
                 self.logger.warning("====文档未生成分块==: %s", object_key)
                 return
 
-            #   3. 生成向量并写入 Milvus
+            #   3. 生成向量并写入 Milvus（Milvus 3.0 无需显式 flush，可见性靠一致性级别）
             texts = [chunk["text"] for chunk in chunks]
             dense_vectors, sparse_vectors = embedding_client.encode(texts)
             rows = build_vector_rows(chunks, dense_vectors, sparse_vectors)
             vector_store.insert_chunks(rows)
-            vector_store.flush()
 
             #   4. 回填文档状态
             document_ledger.mark_document_status(doc_id, "ingested", len(chunks))
