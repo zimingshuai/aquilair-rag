@@ -1,15 +1,21 @@
-"""本体元数据 Milvus 集合的字段定义与 Milvus 事实性常量。
+"""本体元数据 Milvus 集合的字段定义、集合命名与 Milvus 事实性常量。
 
-主要 Input：无（纯常量表与字段描述构造函数）。
-主要 Output：本体元数据集合的字段描述列表、检索输出字段白名单与定义字段清单。
+主要 Input：集合前缀与本体项目 ID（派生按项目独立的集合名）。
+主要 Output：本体元数据集合的字段描述列表、检索输出字段白名单、定义
+字段清单与按项目独立的集合名（``project_collection_name``）。
 
-本模块是本体元数据集合（第二 Milvus 集合）的集合结构单一事实源：
-字段描述 ``build_ontology_fields()``、混合检索输出字段
-``ONTOLOGY_OUTPUT_FIELDS`` 与字段一致性校验基准 ``DEFINITION_FIELDS``
-均定义于此，供存储层（``ontology/store.py``）、元素生成与检索编排
-模块共用；元素类型全集 ``ELEMENT_TYPES`` 是平台协议常量，定义在
-``ontology/model.py``，本模块引入后一并对外提供。
+本模块是本体元数据集合（第二 Milvus 集合）的集合结构与集合命名的
+单一事实源：字段描述 ``build_ontology_fields()``、混合检索输出字段
+``ONTOLOGY_OUTPUT_FIELDS``、字段一致性校验基准 ``DEFINITION_FIELDS``
+与集合命名 ``project_collection_name()`` 均定义于此，供存储层
+（``ontology/store.py``）、账本精确查询（``ontology/ledger.py``）、
+元素生成与检索编排模块共用；元素类型全集 ``ELEMENT_TYPES`` 是平台
+协议常量，定义在 ``ontology/model.py``，本模块引入后一并对外提供。
+集合按本体项目物理隔离：每个项目一个独立集合（同名/同引用码的元素
+绝不互相混入检索结果），集合名 = 前缀 + 项目 ID 规范化。
 """
+
+import re
 
 from pymilvus import DataType
 
@@ -42,7 +48,38 @@ CONTENT_MAX_LENGTH = 65535
 HASH_MAX_LENGTH = 64
 
 
-# ===========二、检索输出与校验基准==========
+# ===========二、集合命名==========
+def project_collection_name(prefix: str, project_id: str) -> str:
+    """按前缀与项目 ID 派生该项目的元素集合名（集合命名单一来源）。
+
+    规则：项目 ID 中所有非 ``[A-Za-z0-9_]`` 字符替换为 ``_``（UUID 的
+    ``-`` → ``_``），再与前缀以下划线拼接，如
+    ``elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f``；结果必须满足
+    Milvus 集合名约束（字母/数字/下划线、不以数字开头），否则拒绝。
+
+    Args:
+        prefix: 元素集合名前缀（``[ontology] collection_prefix``）。
+        project_id: 本体项目 ID（原始形态，可含 ``-`` 等字符）。
+    Returns:
+        该项目独立的元素集合名。
+    Raises:
+        ValueError: 拼接结果为空或不符合 Milvus 集合名约束时抛出
+            （不硬编码任何项目 ID，前缀与项目 ID 全部来自调用方）。
+    """
+    # normalized：项目 ID 的集合名安全形态（非法字符统一替换为下划线）。
+    normalized = re.sub(r"[^A-Za-z0-9_]", "_", project_id)
+    # name：最终集合名（前缀与规范化项目 ID 以下划线连接）。
+    name = f"{prefix}_{normalized}"
+    if not prefix or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError(
+            f"本体项目集合名 {name!r} 非法（prefix={prefix!r}，"
+            f"project_id={project_id!r}）：前缀不可为空，且结果须为"
+            "字母/数字/下划线且不以数字开头"
+        )
+    return name
+
+
+# ===========三、检索输出与校验基准==========
 # SCALAR_INDEX_TYPE：标量过滤字段使用的 Milvus 倒排索引类型。
 SCALAR_INDEX_TYPE = "INVERTED"
 # SCALAR_INDEXED_FIELDS：需要建倒排索引的标量过滤字段全集（BOOL 字段
@@ -81,7 +118,7 @@ DEFINITION_FIELDS = (
 )
 
 
-# ===========三、字段描述构造==========
+# ===========四、字段描述构造==========
 def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
     """给出本体元数据集合的字段描述（供 MilvusClient schema 构造）。
 
