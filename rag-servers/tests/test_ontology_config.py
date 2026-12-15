@@ -18,8 +18,9 @@ from ontology.config import OntologyConfig
 # ===========一、测试常量==========
 # MOCK_BASE_URL：测试用平台根地址（假值，非真实服务；真实地址只进 config.ini）。
 MOCK_BASE_URL = "https://ontology-mock.example.com/metadata"
-# MOCK_PROJECT_ID：测试用本体项目 ID（全零 UUID 假值）。
+# MOCK_PROJECT_ID / MOCK_PROJECT_ID_2：测试用本体项目 ID（全零/全一 UUID 假值）。
 MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
+MOCK_PROJECT_ID_2 = "11111111-1111-1111-1111-111111111111"
 # TOKEN_ENV_NAME：本体平台接口令牌的环境变量名（被测模块约定的注入口）。
 TOKEN_ENV_NAME = "RAG_METADATA_API_TOKEN"
 
@@ -33,7 +34,8 @@ def _write_ini(tmp_path, ontology_lines=None, base_url=MOCK_BASE_URL, project_id
         ontology_lines: ``[ontology]`` 段内的额外配置行；为 None 时整个
             段都不写（用于构造「无段」场景）。
         base_url: ``platform_base_url`` 行的取值；None 表示不写该行。
-        project_id: ``project_id`` 行的取值；None 表示不写该行。
+        project_id: ``project_id``（旧键，单项目）行的取值；None 表示不写
+            该行。需要多项目配置时经 ``ontology_lines`` 传 ``project_ids`` 行。
     Returns:
         临时配置文件的绝对路径字符串。
     """
@@ -64,11 +66,11 @@ def test_missing_section_reports_both_required_fields(tmp_path) -> None:
         OntologyConfig(_write_ini(tmp_path))
     message = str(excinfo.value)
     assert "platform_base_url 未配置" in message
-    assert "project_id 未配置" in message
+    assert "project_ids 未配置" in message
 
 
 def test_missing_project_id_reports_not_configured(tmp_path) -> None:
-    """验证地址合法但缺 project_id 时只报 project_id 未配置。
+    """验证地址合法但缺项目配置时只报 project_ids 未配置。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -78,8 +80,21 @@ def test_missing_project_id_reports_not_configured(tmp_path) -> None:
     with pytest.raises(ValueError) as excinfo:
         OntologyConfig(_write_ini(tmp_path, "", project_id=None))
     message = str(excinfo.value)
-    assert "project_id 未配置" in message
+    assert "project_ids 未配置" in message
     assert "platform_base_url 未配置" not in message
+
+
+def test_blank_project_ids_reports_not_configured(tmp_path) -> None:
+    """验证 project_ids 只有空白与逗号时视为未配置（解析后为空）。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；空白值被当作有效项目即失败。
+    """
+    with pytest.raises(ValueError) as excinfo:
+        OntologyConfig(_write_ini(tmp_path, "project_ids = , ,, "))
+    assert "project_ids 未配置" in str(excinfo.value)
 
 
 # ===========三、默认值与令牌==========
@@ -234,3 +249,73 @@ def test_non_positive_encode_batch_size_raises(tmp_path) -> None:
         lines = f"encode_batch_size = {value}"
         with pytest.raises(ValueError, match="必须为正数"):
             OntologyConfig(_write_ini(tmp_path, lines))
+
+
+# ===========五、多项目解析==========
+def test_project_ids_multi_value_parsing(tmp_path) -> None:
+    """验证 project_ids 逗号分隔解析：去空白、去空段、去重保序。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；解析结果与 PROJECT_ID（首项）不符即失败。
+    """
+    lines = f"project_ids = {MOCK_PROJECT_ID_2} , {MOCK_PROJECT_ID} ,, {MOCK_PROJECT_ID_2}"
+    config = OntologyConfig(_write_ini(tmp_path, lines, project_id=None))
+    assert config.PROJECT_IDS == (MOCK_PROJECT_ID_2, MOCK_PROJECT_ID)
+    assert config.PROJECT_ID == MOCK_PROJECT_ID_2  # 首项即主项目
+
+
+def test_project_ids_single_value_matches_legacy_semantics(tmp_path) -> None:
+    """验证 project_ids 单值时与旧键 project_id 语义一致。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；PROJECT_IDS 或 PROJECT_ID 不符即失败。
+    """
+    config = OntologyConfig(_write_ini(tmp_path, f"project_ids = {MOCK_PROJECT_ID}", project_id=None))
+    assert config.PROJECT_IDS == (MOCK_PROJECT_ID,)
+    assert config.PROJECT_ID == MOCK_PROJECT_ID
+
+
+def test_project_ids_fallback_to_legacy_key(tmp_path) -> None:
+    """验证未配置 project_ids 时回退读旧键 project_id（向后兼容）。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；回退未生效或 PROJECT_ID 不符即失败。
+    """
+    config = OntologyConfig(_write_ini(tmp_path, ""))
+    assert config.PROJECT_IDS == (MOCK_PROJECT_ID,)
+    assert config.PROJECT_ID == MOCK_PROJECT_ID
+
+
+def test_project_ids_takes_precedence_over_legacy_key(tmp_path) -> None:
+    """验证 project_ids 与 project_id 同时存在时新键优先。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；误用旧键值即失败。
+    """
+    lines = f"project_ids = {MOCK_PROJECT_ID_2}"
+    config = OntologyConfig(_write_ini(tmp_path, lines))
+    assert config.PROJECT_IDS == (MOCK_PROJECT_ID_2,)
+
+
+def test_project_id_property_empty_when_ids_missing(tmp_path, monkeypatch) -> None:
+    """验证皆缺项目配置报错之外，PROJECT_ID 在解析空列表时为空串。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 属性替换工具（删除令牌环境变量）。
+    Returns:
+        None；空串语义丢失即失败（校验在 _validate 统一兜底）。
+    """
+    from ontology.config import parse_project_ids
+
+    monkeypatch.delenv(TOKEN_ENV_NAME, raising=False)
+    assert parse_project_ids("") == ()
+    assert parse_project_ids(" , ") == ()

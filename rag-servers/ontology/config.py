@@ -1,8 +1,8 @@
 """读取并校验本体元数据检索配置（config.ini ``[ontology]`` 段）。
 
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
-主要 Output：包含平台地址、项目标识、Milvus 集合名与检索调参项的
-``OntologyConfig`` 实例。
+主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、Milvus
+集合名与检索调参项的 ``OntologyConfig`` 实例。
 
 与 ``base/config.py`` 同构（初始化即校验，fail-fast）：非法值直接抛
 ``ValueError``，不做静默回退。``base/config.py`` 纯代码行余量已尽，
@@ -27,6 +27,26 @@ from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
 METADATA_API_TOKEN_ENV = "RAG_METADATA_API_TOKEN"
 
 
+# ===========一 A、项目 ID 解析==========
+def parse_project_ids(raw: str) -> tuple[str, ...]:
+    """把配置原文解析为项目 ID 元组（逗号分隔、去空白、去空、去重保序）。
+
+    Args:
+        raw: ``project_ids`` 配置行原文（如 ``"a, b ,,a"``）；空串表示未配置。
+    Returns:
+        去重保序后的项目 ID 元组；无有效项时为空元组。
+    """
+    # seen：已出现过的项目 ID（保序去重集合）。
+    seen: set[str] = set()
+    project_ids: list[str] = []
+    for part in raw.split(","):
+        project_id = part.strip()
+        if project_id and project_id not in seen:
+            seen.add(project_id)
+            project_ids.append(project_id)
+    return tuple(project_ids)
+
+
 # ===========二、配置解析==========
 class OntologyConfig:
     """集中管理本体元数据检索配置。
@@ -35,21 +55,24 @@ class OntologyConfig:
         config_file: INI 配置文件路径，默认读取项目根目录的 ``config.ini``。
     Return:
         初始化后通过大写实例属性提供平台地址（``PLATFORM_BASE_URL``）、
-        项目标识（``PROJECT_ID``）、令牌（``API_TOKEN``）、Milvus 集合名
+        项目标识列表（``PROJECT_IDS``，支持多个本体项目）、主项目标识
+        （``PROJECT_ID``，即 ``PROJECT_IDS[0]``，兼容单项目语义的只读
+        惯用入口）、令牌（``API_TOKEN``）、Milvus 集合名
         （``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密度量
         （``METRIC_TYPE``）、检索调参项（``RETRIEVAL_K`` / ``RECALL_RATIO`` /
         ``ENCODE_BATCH_SIZE``）与请求超时（``TIMEOUT_SECONDS``）。
 
-    平台地址与项目 ID 是必填业务值（只允许配置在 config.ini，代码不内置
-    默认），缺失即抛 ``ValueError``；其余调参项带默认值。
+    平台地址与项目 ID 列表是必填业务值（只允许配置在 config.ini，代码
+    不内置默认），缺失即抛 ``ValueError``；其余调参项带默认值。
     """
 
     def __init__(self, config_file: str = DEFAULT_CONFIG_PATH) -> None:
         """读取 ``[ontology]`` 段并初始化全部配置字段。
 
-        ``platform_base_url`` 与 ``project_id`` 为必填项（代码不内置默认，
-        段或键缺失时读为空，校验即抛错）；其余调参项在段或键缺失时回退
-        默认值。字段全部就绪后统一校验，非法即抛错。
+        ``platform_base_url`` 与 ``project_ids`` 为必填项（代码不内置默认，
+        段或键缺失时读为空，校验即抛错）；``project_ids`` 缺省时回退读
+        旧键 ``project_id``（单值，向后兼容）。其余调参项在段或键缺失时
+        回退默认值。字段全部就绪后统一校验，非法即抛错。
 
         Args:
             config_file: 待读取的 INI 配置文件路径。
@@ -67,8 +90,18 @@ class OntologyConfig:
         self.PLATFORM_BASE_URL = self.cf.get(
             "ontology", "platform_base_url", fallback=""
         ).rstrip("/")
-        # PROJECT_ID：本体项目 ID（接口路径参数）。
-        self.PROJECT_ID = self.cf.get("ontology", "project_id", fallback="")
+        # PROJECT_IDS：本体项目 ID 列表（逗号分隔，去空白、去空、去重保序）；
+        # project_ids 缺省时回退旧键 project_id（单值，向后兼容）。
+        self.PROJECT_IDS = parse_project_ids(
+            self.cf.get(
+                "ontology",
+                "project_ids",
+                fallback=self.cf.get("ontology", "project_id", fallback=""),
+            )
+        )
+        # PROJECT_ID：主项目 ID（即 PROJECT_IDS 首项；单项目配置下与旧
+        # 语义一致，供兼容引用与单项目惯用入口）。
+        self.PROJECT_ID = self.PROJECT_IDS[0] if self.PROJECT_IDS else ""
         # API_TOKEN：平台接口令牌（环境变量优先，来自 .env 或 shell；
         # 为空不报错，由 metadata_client 在使用时 fail-fast）。
         self.API_TOKEN = os.getenv(METADATA_API_TOKEN_ENV, "")
@@ -114,7 +147,7 @@ class OntologyConfig:
         """
         # violations：全部不合法项，一次性报出便于批量修正。
         violations: list[str] = []
-        #   1. 必填项：平台地址未配置或协议前缀非法、项目 ID 未配置。
+        #   1. 必填项：平台地址未配置或协议前缀非法、项目 ID 列表未配置。
         if not self.PLATFORM_BASE_URL:
             violations.append("[ontology] platform_base_url 未配置")
         elif not self.PLATFORM_BASE_URL.startswith(("http://", "https://")):
@@ -122,8 +155,9 @@ class OntologyConfig:
                 f"[ontology] platform_base_url={self.PLATFORM_BASE_URL!r} "
                 "非法，须以 http:// 或 https:// 开头"
             )
-        if not self.PROJECT_ID:
-            violations.append("[ontology] project_id 未配置")
+        # PROJECT_IDS：解析后为空即未配置（去空与去重已在解析完成）。
+        if not self.PROJECT_IDS:
+            violations.append("[ontology] project_ids 未配置")
         #   2. 必填集合名：collection_name 不可为空。
         if not self.COLLECTION_NAME:
             violations.append("[ontology] collection_name 不可为空")
@@ -155,7 +189,8 @@ if __name__ == "__main__":
     # config：用于人工核对本段解析结果的本体配置实例。
     config = OntologyConfig()
     print("平台根地址:", config.PLATFORM_BASE_URL)
-    print("项目 ID:", config.PROJECT_ID)
+    print("项目 ID 列表:", ", ".join(config.PROJECT_IDS))
+    print("主项目 ID:", config.PROJECT_ID)
     print("Milvus 集合:", config.COLLECTION_NAME)
     print("Milvus 账本集合:", config.LEDGER_COLLECTION_NAME)
     print("稠密度量:", config.METRIC_TYPE)

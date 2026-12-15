@@ -109,51 +109,20 @@ def build_ledger_fields() -> list[FieldSchema]:
     # limits：VARCHAR 字段字节上限查找表（长度常量单一来源）。
     limits = LEDGER_VARCHAR_LIMITS
     return [
-        FieldSchema(
-            name="id",
-            dtype=DataType.VARCHAR,
-            is_primary=True,
-            max_length=limits["id"],
-        ),
+        FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=limits["id"]),
         FieldSchema(name="name", dtype=DataType.VARCHAR, max_length=limits["name"]),
-        FieldSchema(
-            name="platform_url",
-            dtype=DataType.VARCHAR,
-            max_length=limits["platform_url"],
-        ),
+        FieldSchema(name="platform_url", dtype=DataType.VARCHAR, max_length=limits["platform_url"]),
         FieldSchema(name="revision", dtype=DataType.INT64),
-        FieldSchema(
-            name="status",
-            dtype=DataType.VARCHAR,
-            max_length=limits["status"],
-        ),
+        FieldSchema(name="status", dtype=DataType.VARCHAR, max_length=limits["status"]),
         FieldSchema(name="element_count", dtype=DataType.INT64),
-        FieldSchema(
-            name="content_hash",
-            dtype=DataType.VARCHAR,
-            max_length=limits["content_hash"],
-        ),
-        FieldSchema(
-            name="error_msg",
-            dtype=DataType.VARCHAR,
-            max_length=limits["error_msg"],
-        ),
-        FieldSchema(
-            name="synced_at",
-            dtype=DataType.VARCHAR,
-            max_length=limits["synced_at"],
-        ),
-        FieldSchema(
-            name="updated_at",
-            dtype=DataType.VARCHAR,
-            max_length=limits["updated_at"],
-        ),
+        FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=limits["content_hash"]),
+        FieldSchema(name="error_msg", dtype=DataType.VARCHAR, max_length=limits["error_msg"]),
+        FieldSchema(name="synced_at", dtype=DataType.VARCHAR, max_length=limits["synced_at"]),
+        FieldSchema(name="updated_at", dtype=DataType.VARCHAR, max_length=limits["updated_at"]),
         # 占位向量：仅用于满足 Milvus「集合必须至少有一个向量字段」的约束，
         # 永不用于检索；写入固定 [0.0, 0.0]，建 FLAT + IP 索引。
         FieldSchema(
-            name=PLACEHOLDER_VECTOR_FIELD,
-            dtype=DataType.FLOAT_VECTOR,
-            dim=PLACEHOLDER_VECTOR_DIM,
+            name=PLACEHOLDER_VECTOR_FIELD, dtype=DataType.FLOAT_VECTOR, dim=PLACEHOLDER_VECTOR_DIM
         ),
     ]
 
@@ -362,41 +331,32 @@ class OntologyLedger:
         """
         # truncated_msg：截断后的失败原因，避免超长异常文本超出字段上限。
         truncated_msg = error_msg[:ERROR_MSG_MAX_LENGTH]
-        # existing：现有账本行（None 表示尚未写入过任何模型行）。
-        existing = self.get_model(model_id)
+        # existing：现有账本行（None 时按「行不存在」的默认值补齐，统一走
+        # 保留式写入：状态改失败、原因与更新时间刷新，其余字段取现值）。
+        existing = self.get_model(model_id) or {
+            "name": "",
+            "platform_url": platform_url,
+            "revision": 0,
+            "element_count": 0,
+            "content_hash": "",
+            "synced_at": "",
+        }
         # now：本次失败标记的更新时间（ISO 8601 UTC 字符串）。
         now = datetime.now(timezone.utc).isoformat()
-        if existing is None:
-            # row：行不存在时插入失败行（其余字段按规格取空 / 零值）。
-            row = {
-                "id": model_id,
-                "name": "",
-                "platform_url": platform_url,
-                "revision": 0,
-                "status": ONTOLOGY_STATUS_FAILED,
-                "element_count": 0,
-                "content_hash": "",
-                "error_msg": truncated_msg,
-                "synced_at": "",
-                "updated_at": now,
-                PLACEHOLDER_VECTOR_FIELD: list(PLACEHOLDER_VECTOR_VALUE),
-            }
-        else:
-            # row：行已存在时保留原有修订号 / 哈希 / 计数 / 名称 / 同步时间，
-            # 只改状态、失败原因与更新时间。
-            row = {
-                "id": model_id,
-                "name": existing.get("name", ""),
-                "platform_url": existing.get("platform_url", platform_url),
-                "revision": existing.get("revision", 0),
-                "status": ONTOLOGY_STATUS_FAILED,
-                "element_count": existing.get("element_count", 0),
-                "content_hash": existing.get("content_hash", ""),
-                "error_msg": truncated_msg,
-                "synced_at": existing.get("synced_at", ""),
-                "updated_at": now,
-                PLACEHOLDER_VECTOR_FIELD: list(PLACEHOLDER_VECTOR_VALUE),
-            }
+        # row：失败态账本行（行已存在时保留原修订号 / 哈希 / 计数 / 名称 / 同步时间）。
+        row = {
+            "id": model_id,
+            "name": existing.get("name", ""),
+            "platform_url": existing.get("platform_url", platform_url),
+            "revision": existing.get("revision", 0),
+            "status": ONTOLOGY_STATUS_FAILED,
+            "element_count": existing.get("element_count", 0),
+            "content_hash": existing.get("content_hash", ""),
+            "error_msg": truncated_msg,
+            "synced_at": existing.get("synced_at", ""),
+            "updated_at": now,
+            PLACEHOLDER_VECTOR_FIELD: list(PLACEHOLDER_VECTOR_VALUE),
+        }
         self._get_client().upsert(
             collection_name=self.config.LEDGER_COLLECTION_NAME, data=[row]
         )
@@ -420,16 +380,39 @@ class OntologyLedger:
             )
         client.load_collection(collection_name)
 
+    def list_models(self) -> list[dict]:
+        """列举账本集合中的全部本体项目模型行（多项目状态聚合视图）。
+
+        Returns:
+            模型字段字典列表（键同 ``get_model`` 返回），按项目 ID（主键）
+            升序；集合为空时返回空列表。
+        Raises:
+            Exception: 集合准备或 Milvus 查询失败时透传客户端异常。
+        """
+        self.ensure_collection()
+        # rows：账本集合全量行（每项目一行，规模 = 项目数，单次查询足够）。
+        rows = self._get_client().query(
+            collection_name=self.config.LEDGER_COLLECTION_NAME,
+            filter="",
+            output_fields=list(MODEL_OUTPUT_FIELDS),
+            limit=1000,
+        )
+        return sorted(
+            (self._project_row(row, MODEL_OUTPUT_FIELDS) for row in rows),
+            key=lambda row: row["id"],
+        )
+
     def list_elements(
         self,
-        model_id: str,
+        project_id: str | None = None,
         element_type: str | None = None,
         include_disabled: bool = False,
     ) -> list[dict]:
         """对元素集合做标量查询，列举本体项目的元素行。
 
         Args:
-            model_id: 本体项目 ID。
+            project_id: 本体项目 ID；None 时不按项目过滤（列出全部配置
+                项目的元素，多项目部署下的聚合列举）。
             element_type: 可选元素类型过滤；为 None 时不过滤类型。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
         Returns:
@@ -440,8 +423,11 @@ class OntologyLedger:
         """
         client = self._get_client()
         self._ensure_element_collection(client)
-        # clauses：按条件依次拼接的过滤子句（字符串值写进表达式前完成转义）。
-        clauses = [f'model_id == "{escape_expr(model_id)}"']
+        # clauses：按条件依次拼接的过滤子句（字符串值写进表达式前完成转义；
+        # project_id 为 None 时不加项目子句，即跨项目聚合）。
+        clauses = []
+        if project_id is not None:
+            clauses.append(f'model_id == "{escape_expr(project_id)}"')
         if element_type is not None:
             clauses.append(f'element_type == "{escape_expr(element_type)}"')
         if not include_disabled:
@@ -466,30 +452,42 @@ class OntologyLedger:
         projected.sort(key=lambda row: row["id"])
         return projected
 
-    def get_element(self, model_id: str, ref_code: str) -> dict | None:
-        """按项目与引用码精确查询单个元素。
+    def get_element(self, project_id: str | None, ref_code: str) -> dict | None:
+        """按项目与引用码精确查询单个元素（项目缺省时跨项目查）。
 
         Args:
-            model_id: 本体项目 ID。
+            project_id: 本体项目 ID；None 时跨全部项目按引用码查询
+                （命中多个项目时抛 ``ValueError`` 要求指定项目）。
             ref_code: 平台稳定引用标识。
         Returns:
             元素字段字典（见 ``ELEMENT_OUTPUT_FIELDS``）；不存在时返回 ``None``。
         Raises:
+            ValueError: 引用码在多个项目命中且未指定项目时抛出（消息列出
+                命中的 ``model_id``，提示需指定 project_id）。
             RuntimeError: 元素集合不存在时抛出。
             Exception: Milvus 加载或查询失败时透传客户端异常。
         """
         client = self._get_client()
         self._ensure_element_collection(client)
-        expression = (
-            f'model_id == "{escape_expr(model_id)}" and '
-            f'ref_code == "{escape_expr(ref_code)}"'
-        )
+        # clauses：项目子句（None 时不限定项目）+ 引用码子句。
+        clauses = []
+        if project_id is not None:
+            clauses.append(f'model_id == "{escape_expr(project_id)}"')
+        clauses.append(f'ref_code == "{escape_expr(ref_code)}"')
+        # limit 取 2：命中多于 1 条即可判定歧义（无需拉全量）。
         rows = client.query(
             collection_name=self.config.COLLECTION_NAME,
-            filter=expression,
+            filter=" and ".join(clauses),
             output_fields=list(ELEMENT_OUTPUT_FIELDS),
-            limit=1,
+            limit=2,
         )
+        if len(rows) > 1:
+            # model_ids：命中的项目 ID 去重列表（跨项目歧义时点名来源）。
+            model_ids = sorted({row.get("model_id", "") for row in rows})
+            raise ValueError(
+                f"引用码 {ref_code!r} 在多个项目存在（model_id={model_ids}），"
+                "请指定 project_id 后查询"
+            )
         if not rows:
             return None
         return self._project_row(rows[0], ELEMENT_OUTPUT_FIELDS)

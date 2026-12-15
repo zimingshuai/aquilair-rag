@@ -13,6 +13,7 @@ from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 
 from ontology.ledger import (
     ELEMENT_OUTPUT_FIELDS,
+    MODEL_OUTPUT_FIELDS,
     ERROR_MSG_MAX_LENGTH,
     LEDGER_VARCHAR_LIMITS,
     ONTOLOGY_STATUS_FAILED,
@@ -389,7 +390,7 @@ def test_get_element_hit_and_miss(tmp_path) -> None:
     assert set(row) == set(ELEMENT_OUTPUT_FIELDS)
     call = client.query_calls[-1]
     assert call["filter"] == f'{PROJECT_FILTER} and ref_code == "e1"'
-    assert call["limit"] == 1
+    assert call["limit"] == 2  # 取 2 条用于跨项目歧义判定
     assert call["output_fields"] == list(ELEMENT_OUTPUT_FIELDS)
     assert ledger.get_element(MOCK_PROJECT_ID, "no-such-ref") is None
 
