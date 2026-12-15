@@ -1,7 +1,7 @@
-"""检索力学层：双向量编码、Milvus 混合检索、父块去重与重排。
+"""检索力学层：双向量编码、Milvus 混合检索与父块去重。
 
 主要 Input：查询文本或双向量、过滤表达式与召回参数。
-主要 Output：混合检索命中列表、去重后的父块候选或重排分数列表。
+主要 Output：混合检索命中列表或去重后的父块候选。
 
 检索侧统一门面——回答「怎么搜、怎么归并、怎么打分」：
 - 查询期索引类型与度量方式取 ``vector_store.effective_dense_index()``，而非直接用
@@ -9,14 +9,12 @@
   发给旧 IVF 索引
 
 - 涉及配置项及修改位置见 README「配置速查表」:
-（[embedding] 向量服务、[rerank] 重排服务、[retrieval] 召回权重段）。
+（[embedding] 向量服务、[retrieval] 召回权重段）。
 
 api 层与后续 RAGAS 评估可直接复用。
 """
 
 import time
-
-import requests
 
 from base.config import Config
 from base.create_logger import logger
@@ -45,11 +43,11 @@ RECORD_META_FIELDS = (
 
 # ===========二、检索器==========
 class Searcher:
-    """面向向量库与重排服务的检索工具集。
+    """面向向量库的检索工具集。
     Input:
-        ``Config`` 的召回权重、IVF 开关与重排服务地址。
+        ``Config`` 的召回权重与 IVF 开关。
     Return:
-        提供文本/向量两级混合检索、父块去重与重排打分能力。
+        提供文本/向量两级混合检索与父块去重能力。
     """
 
     def __init__(self) -> None:
@@ -81,8 +79,6 @@ class Searcher:
             config.NPROBE_RATIO,
         )
         self.cache_seconds = config.NPROBE_CACHE_SECONDS
-        self.rerank_url = config.RERANK_URL
-        self.rerank_timeout = config.RERANK_TIMEOUT_SECONDS
       
         # _nprobe_cache：动态 nprobe 缓存 (时间戳, nprobe)。
         self._nprobe_cache: tuple[float, int] | None = None
@@ -280,64 +276,6 @@ class Searcher:
                 }
             )
         return parents
-
-    # ===========二 2、重排==========
-    def rerank_scores(self, query: str, parents: list[dict]) -> list[float] | None:
-        """调用 BGE-Reranker 服务给父块打分（TEI 已归一化 0~1）。
-
-        Args:
-            query: 用户原始查询（重排基准，非改写产物）。
-            parents: 父块候选列表。
-        Returns:
-            与输入顺序对应的分数列表；服务调用失败**或响应格式异常**时
-            返回 ``None``，由调用方回退融合分排序（链路不中断）。
-        """
-        try:
-            response = requests.post(
-                self.rerank_url,
-                json={
-                    "query": query,
-                    "texts": [parent["content"] for parent in parents],
-                    "truncate": True,
-                },
-                timeout=self.rerank_timeout,
-            )
-            response.raise_for_status()
-            ranked_items = response.json()
-        except Exception as exc:
-            self.logger.warning("====重排服务失败，回退融合分排序==: %s", exc)
-            return None
-        return self._parse_rerank_items(ranked_items, len(parents))
-
-    def _parse_rerank_items(self, ranked_items, count: int) -> list[float] | None:
-        """解析重排响应为按输入顺序排列的分数列表。
-
-        响应契约：``[{"index": i, "score": s}, ...]``。任何偏离（返回字典、
-        缺字段、index 非整数、score 非数字）都视为服务异常并降级，
-        不让格式问题打断整条检索链路。
-
-        Args:
-            ranked_items: 重排服务返回的已解析 JSON 对象。
-            count: 送入重排的候选数量。
-        Returns:
-            长度为 ``count`` 的分数列表；格式异常时返回 ``None``。
-        """
-        if not isinstance(ranked_items, list):
-            self.logger.warning(
-                "====重排响应不是列表，回退融合分排序==: %s", type(ranked_items)
-            )
-            return None
-        scores = [0.0] * count
-        try:
-            for item in ranked_items:
-                index = int(item["index"])
-                score = float(item["score"])
-                if 0 <= index < count:
-                    scores[index] = score
-        except (TypeError, ValueError, KeyError, IndexError) as exc:
-            self.logger.warning("====重排响应格式异常，回退融合分排序==: %s", exc)
-            return None
-        return scores
 
 
 # ===========三、模块导出==========

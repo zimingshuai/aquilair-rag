@@ -136,7 +136,7 @@ def _ontology_record() -> dict:
         "enabled": True,
         "parent_id": "model-x:action:fake-1",
         "score": 0.9312,
-        "score_source": "rerank",
+        "score_source": "fusion_normalized",
         "content": "示例出库动作：扫描容器条码后生成出库单",
         "payload": {"params": ["container_code"]},
     }

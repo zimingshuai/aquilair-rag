@@ -72,7 +72,7 @@ def _record() -> dict:
         "content": "冷链物流定义原文",
         "score": 0.9871,
         "title": "GBT+28577-2021.pdf",
-        "metadata": {"doc_id": "d1", "parent_id": "p1", "score_source": "rerank"},
+        "metadata": {"doc_id": "d1", "parent_id": "p1", "score_source": "fusion_normalized"},
     }
 
 

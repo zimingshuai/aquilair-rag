@@ -2,23 +2,21 @@
 
 主要 Input：检索查询（含元素类型过滤、分数阈值等可选参数）、列举过滤
 条件与平台引用码。
-主要 Output：去重重排后的本体元素 records 列表、账本精简列举结果与
-单元素详情（或 None）。
+主要 Output：去重并按融合分归一化排序后的本体元素 records 列表、账本
+精简列举结果与单元素详情（或 None）。
 
 职责边界：本模块是编排层，只回答「怎么过滤、怎么去重、怎么打分」；
-双向量编码、混合检索力学与重排协议委托 ``core`` 既有组件，元素行的
-存取委托 ``ontology/store.py``（Milvus）与 ``storage/postgres_ontology.py``
-（PostgreSQL 账本）。分数口径与 ``core/rag_system.py`` 一致：重排成功
-取重排分（``rerank``），重排失败回退融合分归一化（``fusion_normalized``）
-且链路不中断；编码与向量检索失败则原样抛出。
+双向量编码与混合检索力学委托 ``core`` 既有组件，元素行的存取委托
+``ontology/store.py``（Milvus）与 ``storage/postgres_ontology.py``
+（PostgreSQL 账本）。分数口径与 ``core/rag_system.py`` 一致：融合分
+归一化（``fusion_normalized``）；编码与向量检索失败则原样抛出。
 """
 
 from base.create_logger import logger
 from core.embedding_client import EmbeddingClient, embedding_client
 from core.filters import escape_expr
 from core.hybrid_search import normalize_scores
-from core.rag_system import SCORE_SOURCE_FUSION, SCORE_SOURCE_RERANK
-from core.searcher import Searcher, searcher as reranker_instance
+from core.rag_system import SCORE_SOURCE_FUSION
 from core.vector_schema import json_list
 from ontology.config import OntologyConfig
 from ontology.schema import ELEMENT_TYPES
@@ -37,12 +35,12 @@ class OntologyRetriever:
 
     Input:
         ``OntologyConfig`` 配置实例，及可注入的 store（Milvus 存储层）、
-        embedder（双向量编码客户端）、reranker（重排打分器）与 ledger
-        （PostgreSQL 账本）；缺省取项目既有单例或按既有方式构造。
+        embedder（双向量编码客户端）与 ledger（PostgreSQL 账本）；
+        缺省取项目既有单例或按既有方式构造。
     Return:
-        ``search(...)`` 返回去重重排后的本体元素 records 列表；
-        ``list_elements(...)`` 返回账本精简列举；``get_element(...)``
-        返回账本单元素详情（不存在时 None）。
+        ``search(...)`` 返回去重并按融合分归一化排序后的本体元素
+        records 列表；``list_elements(...)`` 返回账本精简列举；
+        ``get_element(...)`` 返回账本单元素详情（不存在时 None）。
     """
 
     def __init__(
@@ -50,7 +48,6 @@ class OntologyRetriever:
         config: OntologyConfig,
         store: OntologyStore | None = None,
         embedder: EmbeddingClient | None = None,
-        reranker: Searcher | None = None,
         ledger: OntologyLedger | None = None,
     ) -> None:
         """装配配置与协作组件（缺省单例/既有方式构造，测试可全量替身）。
@@ -60,8 +57,6 @@ class OntologyRetriever:
             store: Milvus 存储层；缺省按 ``OntologyConfig`` + 全局
                 ``[retrieval]`` 融合参数构造 ``OntologyStore``。
             embedder: 双向量编码客户端；缺省取项目包级单例。
-            reranker: 重排打分器；缺省取文档库检索器单例（复用其
-                ``rerank_scores`` 的 TEI 调用与失败降级语义）。
             ledger: 本体账本；缺省按既有方式构造 ``OntologyLedger``。
         Returns:
             None。
@@ -70,10 +65,9 @@ class OntologyRetriever:
         # project_id：检索过滤与账本查询都限定本项目（构造时固化）。
         self.project_id = config.PROJECT_ID
         self.logger = logger
-        # 协作组件：Milvus 存储层、双向量编码、重排打分与 PostgreSQL 账本。
+        # 协作组件：Milvus 存储层、双向量编码与 PostgreSQL 账本。
         self.store = store or self._build_store(config)
         self.embedder = embedder or embedding_client
-        self.reranker = reranker or reranker_instance
         self.ledger = ledger or OntologyLedger()
         # _collection_ready：集合初始化标记（本进程只执行一次，
         # 对齐 mcp_server._milvus_ready 的懒就绪写法）。
@@ -88,7 +82,7 @@ class OntologyRetriever:
         include_disabled: bool = False,
         score_threshold: float | None = None,
     ) -> list[dict]:
-        """语义检索本体元素：编码 → 混合召回 → 父块去重 → 重排 → 裁剪。
+        """语义检索本体元素：编码 → 混合召回 → 父块去重 → 融合分归一化裁剪。
 
         Args:
             query: 检索查询（去空白后为空即报错）。
@@ -139,18 +133,15 @@ class OntologyRetriever:
             expr=self._build_expr(element_types, include_disabled),
         )
 
-        #   4. 父块去重 → 重排/归一化 → 阈值过滤与 top_k 截断。
+        #   4. 父块去重 → 融合分归一化 → 阈值过滤与 top_k 截断。
         deduped = self._dedupe_by_parent(hits)
-        records, used_rerank = self._score_and_build(
-            trimmed_query, deduped, final_k, score_threshold
-        )
+        records = self._score_and_build(deduped, final_k, score_threshold)
         self.logger.info(
-            "====本体检索完成==: query=%s, 召回 %s → 去重 %s → 返回 %s 条, 重排=%s",
+            "====本体检索完成==: query=%s, 召回 %s → 去重 %s → 返回 %s 条",
             trimmed_query[:LOG_QUERY_PREVIEW_CHARS],
             len(hits),
             len(deduped),
             len(records),
-            used_rerank,
         )
         return records
 
@@ -302,46 +293,25 @@ class OntologyRetriever:
 
     def _score_and_build(
         self,
-        query: str,
         deduped: list[dict],
         top_k: int,
         score_threshold: float | None,
-    ) -> tuple[list[dict], bool]:
-        """对去重候选重排或归一化融合分，组装最终 records。
+    ) -> list[dict]:
+        """按归一化融合分排序并组装最终 records。
 
         Args:
-            query: 用户原始查询（重排基准）。
             deduped: 去重后的命中列表。
             top_k: 返回条数上限。
             score_threshold: 可选分数阈值（0~1）。
         Returns:
-            ``(records, 是否实际使用重排分)`` 二元组。重排失败时回退
-            融合分归一化（链路不中断），``score_source`` 与
-            ``core/rag_system.py`` 的取值口径一致。
+            records 列表；``score_source`` 恒为融合分来源
+            （``fusion_normalized``），与 ``core/rag_system.py`` 口径一致。
         """
         if not deduped:
             self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
-            return [], False
-        scores = None
-        if self.config.RERANK_ENABLED:
-            try:
-                # rerank_candidates：重排器契约要求候选带 ``content`` 字段。
-                scores = self.reranker.rerank_scores(
-                    query,
-                    [{"content": (hit.get("entity") or {}).get("content", "")} for hit in deduped],
-                )
-            except Exception as exc:
-                self.logger.warning("====本体重排失败，回退融合分==: %s", exc)
-                scores = None
-        if scores is not None:
-            score_source = SCORE_SOURCE_RERANK
-            used_rerank = True
-        else:
-            # 降级路径：融合分线性压到 0~1（保序，最高分记 1.0）。
-            scores = normalize_scores([float(hit.get("score") or 0.0) for hit in deduped])
-            score_source = SCORE_SOURCE_FUSION
-            used_rerank = False
-        # 重排分序可能与融合序不同：按分数重新配对降序。
+            return []
+        # 融合分线性压到 0~1（保序，最高分记 1.0），按分数配对降序。
+        scores = normalize_scores([float(hit.get("score") or 0.0) for hit in deduped])
         paired = sorted(zip(deduped, scores), key=lambda pair: pair[1], reverse=True)
         records = []
         for hit, score in paired:
@@ -360,9 +330,9 @@ class OntologyRetriever:
                     "enabled": entity.get("enabled", False),
                     "parent_id": entity.get("parent_id", ""),
                     "score": round(score, 4),
-                    "score_source": score_source,
+                    "score_source": SCORE_SOURCE_FUSION,
                     "content": entity.get("content", ""),
                     "payload": entity.get("payload") or {},
                 }
             )
-        return records, used_rerank
+        return records

@@ -143,15 +143,6 @@ class Config:
             "embedding", "max_workers", fallback=8
         )
 
-        # RERANK_URL：重排序服务地址。
-        self.RERANK_URL = self.cf.get(
-            "rerank", "rerank_url", fallback="http://192.168.1.91:8082/rerank"
-        )
-        # RERANK_TIMEOUT_SECONDS：重排服务单次请求超时（秒）。
-        self.RERANK_TIMEOUT_SECONDS = self.cf.getint(
-            "rerank", "timeout_seconds", fallback=30
-        )
-
         #   7. OCR 引擎配置（豆包视觉模型，项目唯一 OCR 引擎）
         # ARK_ENDPOINT：火山方舟推理接入点（豆包视觉模型）。
         self.ARK_ENDPOINT = self.cf.get("ocr", "ark_endpoint", fallback="")
@@ -409,7 +400,6 @@ class Config:
             ("ivf_max_nlist", self.IVF_MAX_NLIST),
             ("parent_chunk_size", self.PARENT_CHUNK_SIZE),
             ("child_chunk_size", self.CHILD_CHUNK_SIZE),
-            ("rerank timeout_seconds", self.RERANK_TIMEOUT_SECONDS),
             ("embedding timeout_seconds", self.EMBEDDING_TIMEOUT_SECONDS),
             ("embedding max_workers", self.EMBEDDING_MAX_WORKERS),
             ("mcp port", self.MCP_PORT),

@@ -7,12 +7,12 @@
 
 编排遵循设计文档 §6.1 检索流程与 §7.2 查询改写策略：
 策略选择（可配置开关，LLM 失败回退直接检索）→ 按策略决定「拿什么文本去搜」→ 混合检索
-召回（knowledge_id 隔离过滤）→ 父块归并 → 重排 → 截断 top_k 并按分数阈值过滤。
+召回（knowledge_id 隔离过滤）→ 父块归并 → 按融合分归一化排序 → 截断 top_k 并按分数阈值过滤。
 
 职责边界（重要）：本模块是编排层，只回答「问什么、怎么问、结果怎么裁」，
-不理解 Milvus 连接与重排协议细节；编码/混合检索/父块去重/重排打分等检索力学统一委托 ``core/searcher.py``。
+不理解 Milvus 连接与检索力学细节；编码/混合检索/父块去重等检索力学统一委托 ``core/searcher.py``。
 
-任何改写或重排环节失败都降级到可用性最高的路径，链路不中断。
+任何改写环节失败都降级到可用性最高的路径，链路不中断。
 """
 
 import math
@@ -39,10 +39,8 @@ from core.strategy_selector import strategy_selector as strategy_selector_instan
 # FILTERABLE_FIELDS：兼容再导出——过滤白名单与 metadata_condition 翻译
 # 已下沉 ``core/filters.py``（2026-08-27），此处保留名字供既有引用方使用。
 FILTERABLE_FIELDS = _FILTERABLE_FIELDS
-# SCORE_SOURCE_RERANK / SCORE_SOURCE_FUSION：records.metadata.score_source
-# 取值，标明分数来自 TEI 重排（绝对 0~1）还是重排降级后的融合分
-# （相对分，仅本次请求内可比）。
-SCORE_SOURCE_RERANK = "rerank"
+# SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
+# Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
 SCORE_SOURCE_FUSION = "fusion_normalized"
 
 
@@ -53,7 +51,7 @@ class RAGSystem:
     Input:
         ``Config`` 的检索参数，及 LLM、策略选择与检索器单例。
     Return:
-        ``retrieve(...)`` 返回重排后的父块 records 列表。
+        ``retrieve(...)`` 返回按融合分归一化排序的父块 records 列表。
     """
 
     def __init__(self) -> None:
@@ -87,7 +85,7 @@ class RAGSystem:
             query: 用户检索查询。
             knowledge_id: 知识库标识（Milvus 过滤与溯源必带）。
             top_k: 返回条数；缺省用配置 ``retrieval_k``。
-            score_threshold: 重排分数阈值（0~1）；低于阈值的片段被丢弃。
+            score_threshold: 分数阈值（0~1，归一化融合分）；低于阈值的片段被丢弃。
             metadata_condition: 可选过滤条件，支持 Dify 结构化形态与平坦
                 字典形态（翻译规则见 ``core/filters.py``）。
         Returns:
@@ -100,7 +98,7 @@ class RAGSystem:
 
         hits = self.retrieve_and_merge(query, expr, final_k)
         parents = self.searcher.dedupe_parents(hits)
-        records = self._build_records(query, parents, final_k, score_threshold)
+        records = self._build_records(parents, final_k, score_threshold)
         self.logger.info(
             "====检索完成==: 子块命中 %s → 去重父块 %s → 返回 %s 条，耗时 %.2fs",
             len(hits),
@@ -114,7 +112,7 @@ class RAGSystem:
         """按所选策略完成召回，返回未去重的子块命中列表。
 
         Args:
-            query: 用户原始查询（各策略的最终重排基准）。
+            query: 用户原始查询（策略选择与查询改写的输入）。
             expr: Milvus 标量过滤表达式。
             top_k: 目标返回数量（召回量按其放大）。
         Returns:
@@ -234,50 +232,38 @@ class RAGSystem:
             search_text = query
         return self.searcher.search(search_text, expr, limit)
 
-    # ===========四、结果重排与组装==========
+    # ===========四、结果排序与组装==========
     def _build_records(
         self,
-        query: str,
         parents: list[dict],
         top_k: int,
         score_threshold: float | None,
     ) -> list[dict]:
-        """重排父块并组装最终 records。
+        """按融合分排序并组装最终 records。
 
         Args:
-            query: 用户原始查询。
             parents: 去重后的父块候选。
             top_k: 返回条数上限。
-            score_threshold: 可选重排分数阈值。
+            score_threshold: 可选分数阈值（归一化后的融合分 0~1）。
         Returns:
-            按 ``score`` 降序的 records 列表；``metadata.score_source``
-            标明分数体系。重排失败时回退融合分，并归一化到 0~1 以满足
-            Dify 协议（融合分原始尺度取决于策略：加权权重和可 >1，
-            RRF 约 1/(k+rank)，都不落在 0~1）。
+            按 ``score`` 降序的 records 列表；``metadata.score_source`` 恒为
+            ``SCORE_SOURCE_FUSION``。融合分归一化到 0~1 以满足 Dify 协议
+            （融合分原始尺度取决于策略：加权权重和可 >1，RRF 约 1/(k+rank)，
+            都不落在 0~1）。
         """
         if not parents:
             self.logger.warning("====没有检索到相似文档，返回空结果==")
             return []
 
-        scores = self.searcher.rerank_scores(query, parents)
-        if scores is None:
-            # 降级路径：候选可能来自多路子查询拼接，不保证全局降序，
-            # 先按融合分重排序再归一化，最后逐条过滤。
-            paired = sorted(
-                ((parent, parent["fusion_score"]) for parent in parents),
-                key=lambda pair: pair[1],
-                reverse=True,
-            )
-            ordered = [parent for parent, _ in paired]
-            ordered_scores = self._normalize_scores([score for _, score in paired])
-            score_source = SCORE_SOURCE_FUSION
-        else:
-            paired = sorted(
-                zip(parents, scores), key=lambda pair: pair[1], reverse=True
-            )
-            ordered = [parent for parent, _ in paired]
-            ordered_scores = [score for _, score in paired]
-            score_source = SCORE_SOURCE_RERANK
+        # 候选可能来自多路子查询拼接，不保证全局降序，
+        # 先按融合分重排序再归一化，最后逐条过滤。
+        paired = sorted(
+            ((parent, parent["fusion_score"]) for parent in parents),
+            key=lambda pair: pair[1],
+            reverse=True,
+        )
+        ordered = [parent for parent, _ in paired]
+        ordered_scores = self._normalize_scores([score for _, score in paired])
 
         records = []
         for parent, score in zip(ordered, ordered_scores):
@@ -294,7 +280,7 @@ class RAGSystem:
                     "metadata": {
                         **parent["metadata"],
                         "parent_id": parent["parent_id"],
-                        "score_source": score_source,
+                        "score_source": SCORE_SOURCE_FUSION,
                     },
                     "score": round(score, 4),
                 }

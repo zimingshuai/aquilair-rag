@@ -1,53 +1,17 @@
-"""验证检索器的重排降级契约与多路召回合并。
+"""验证检索器的多路召回合并与父块去重。
 
-主要 Input：伪造的重排服务响应与多路命中列表。
-主要 Output：重排解析降级、多路去重排序的验证结果。
+主要 Input：多路伪造命中列表与父块命中样例。
+主要 Output：多路去重排序、父块去重与溯源字段透传的验证结果。
 
-覆盖审查提出的缺口：重排响应格式异常（返回字典、缺字段、类型不对）
-必须走降级而不是打断整条检索链路；子查询多路结果合并需按 chunk id
-去重并恢复全局分数降序。均为纯函数级验证，不连 Milvus 与重排服务。
+覆盖审查提出的缺口：子查询多路结果合并需按 chunk id 去重并恢复全局
+分数降序；父块去重需保持融合分序并透传 title/content_hash/chunk_id
+等溯源字段。均为纯函数级验证，不连 Milvus。
 """
 
 from core.searcher import searcher
 
 
-# ===========一、测试替身==========
-class _FakeResponse:
-    """最小 requests 响应替身。
-
-    Input:
-        payload: ``json()`` 返回的对象。
-    Return:
-        提供 ``raise_for_status()`` 与 ``json()`` 两个被消费的方法。
-    """
-
-    def __init__(self, payload) -> None:
-        """记录待返回的响应体。
-
-        Args:
-            payload: 任意可作为 JSON 解析结果的对象。
-        Returns:
-            None。
-        """
-        self.payload = payload
-
-    def raise_for_status(self) -> None:
-        """模拟 2xx 响应，不抛异常。
-
-        Returns:
-            None。
-        """
-        return None
-
-    def json(self):
-        """返回预置响应体。
-
-        Returns:
-            初始化时传入的 payload。
-        """
-        return self.payload
-
-
+# ===========一、测试辅助==========
 def _hit(chunk_id: str, score: float) -> dict:
     """构造一条混合检索命中。
 
@@ -60,70 +24,7 @@ def _hit(chunk_id: str, score: float) -> dict:
     return {"id": chunk_id, "score": score, "entity": {"parent_id": f"p_{chunk_id}"}}
 
 
-# ===========二、重排响应解析==========
-def test_parse_rerank_items_maps_scores_by_index() -> None:
-    """验证正常响应按 index 回填到输入顺序。
-
-    Returns:
-        None；断言失败时由 pytest 报告错位的分数。
-    """
-    items = [{"index": 2, "score": 0.9}, {"index": 0, "score": 0.4}]
-    assert searcher._parse_rerank_items(items, 3) == [0.4, 0.0, 0.9]
-
-
-def test_parse_rerank_items_returns_none_on_bad_shapes() -> None:
-    """验证格式异常一律降级为 ``None``，不抛异常。
-
-    Returns:
-        None；断言失败说明异常响应会打断检索链路。
-    """
-    bad_payloads = (
-        {"scores": [0.5]},  # 返回字典而非列表
-        [{"score": 0.5}],  # 缺 index 字段
-        [{"index": 0}],  # 缺 score 字段
-        [{"index": "第一条", "score": 0.5}],  # index 非整数
-        [{"index": 0, "score": "高"}],  # score 非数字
-        ["0.5"],  # 元素不是对象
-    )
-    for payload in bad_payloads:
-        assert searcher._parse_rerank_items(payload, 2) is None
-
-
-def test_rerank_scores_degrades_on_bad_response(monkeypatch) -> None:
-    """验证重排服务返回异常格式时 ``rerank_scores`` 返回 ``None``。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败说明格式异常会冒泡成检索失败。
-    """
-    monkeypatch.setattr(
-        "core.searcher.requests.post",
-        lambda *args, **kwargs: _FakeResponse({"unexpected": True}),
-    )
-    parents = [{"content": "甲"}, {"content": "乙"}]
-    assert searcher.rerank_scores("查询", parents) is None
-
-
-def test_rerank_scores_returns_scores_on_valid_response(monkeypatch) -> None:
-    """验证正常响应下返回与输入等长的分数列表。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败时由 pytest 报告分数列表异常。
-    """
-    monkeypatch.setattr(
-        "core.searcher.requests.post",
-        lambda *args, **kwargs: _FakeResponse(
-            [{"index": 0, "score": 0.2}, {"index": 1, "score": 0.8}]
-        ),
-    )
-    parents = [{"content": "甲"}, {"content": "乙"}]
-    assert searcher.rerank_scores("查询", parents) == [0.2, 0.8]
-
-
-# ===========三、多路召回合并==========
+# ===========二、多路召回合并==========
 def test_merge_hits_dedupes_by_id_and_sorts_desc() -> None:
     """验证多路命中按 id 去重取最高分，并恢复全局分数降序。
 
@@ -149,7 +50,7 @@ def test_merge_hits_handles_empty_groups() -> None:
     assert searcher.merge_hits([[], []]) == []
 
 
-# ===========四、父块去重==========
+# ===========三、父块去重==========
 def test_dedupe_parents_keeps_first_occurrence_order() -> None:
     """验证父块去重保持融合分序并透传溯源元数据。
 

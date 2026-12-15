@@ -1,14 +1,14 @@
 """验证检索编排的分数契约、阈值过滤与子查询召回预算。
 
-主要 Input：伪造的父块候选、重排结果与子查询召回结果。
+主要 Input：伪造的父块候选与子查询召回结果。
 主要 Output：records 分数落在 0~1、阈值逐条过滤、子查询预算分摊的验证结果。
 
-覆盖审查提出的缺口：重排降级后融合分必须归一化到 Dify 要求的 0~1 且
+覆盖审查提出的缺口：融合分必须归一化到 Dify 要求的 0~1 且按融合分
 重新排序；``score_threshold`` 过滤不再在首个低分处 break；子查询策略
 每路按 ``ceil(limit / 子问题数)`` 分摊预算，使 recall_ratio 真正生效。
 """
 
-from core.rag_system import SCORE_SOURCE_FUSION, SCORE_SOURCE_RERANK, rag_system
+from core.rag_system import SCORE_SOURCE_FUSION, rag_system
 
 
 # ===========一、测试辅助==========
@@ -30,41 +30,17 @@ def _parent(parent_id: str, fusion_score: float) -> dict:
 
 
 # ===========二、分数契约==========
-def test_records_keep_rerank_scores_and_mark_source(monkeypatch) -> None:
-    """验证重排成功时按重排分降序并标注分数来源。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败时由 pytest 报告顺序或来源标记异常。
-    """
-    monkeypatch.setattr(
-        rag_system.searcher, "rerank_scores", lambda query, parents: [0.2, 0.95]
-    )
-    records = rag_system._build_records(
-        "查询", [_parent("p1", 1.5), _parent("p2", 0.1)], top_k=2, score_threshold=None
-    )
-    assert [record["score"] for record in records] == [0.95, 0.2]
-    assert records[0]["metadata"]["score_source"] == SCORE_SOURCE_RERANK
-    assert records[0]["metadata"]["parent_id"] == "p2"
-
-
-def test_fusion_fallback_scores_are_normalized_and_reordered(monkeypatch) -> None:
-    """验证重排失败时融合分归一化到 0~1 且重新按分数降序。
+def test_fusion_scores_are_normalized_and_reordered() -> None:
+    """验证融合分归一化到 0~1 且重新按分数降序。
 
     候选顺序刻意乱序（模拟子查询按子问题追加的拼接结果），
     融合分刻意超出 1（加权权重和 1.7 的真实量级）。
 
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
     Returns:
-        None；断言失败说明降级分数不满足 Dify 0~1 契约。
+        None；断言失败说明分数不满足 Dify 0~1 契约。
     """
-    monkeypatch.setattr(
-        rag_system.searcher, "rerank_scores", lambda query, parents: None
-    )
     parents = [_parent("p1", 0.4), _parent("p2", 1.6), _parent("p3", 0.8)]
-    records = rag_system._build_records("查询", parents, top_k=3, score_threshold=None)
+    records = rag_system._build_records(parents, top_k=3, score_threshold=None)
 
     assert [record["metadata"]["parent_id"] for record in records] == [
         "p2",
@@ -93,25 +69,16 @@ def test_normalize_scores_edge_cases() -> None:
 
 
 # ===========三、阈值过滤==========
-def test_score_threshold_filters_each_record(monkeypatch) -> None:
-    """验证阈值过滤逐条进行，不在首个低分处丢弃后续候选。
+def test_score_threshold_filters_each_record() -> None:
+    """验证阈值过滤按归一化融合分进行，低于阈值的记录被丢弃。
 
-    重排服务可能给出非单调的分数序列（或分数并列），逐条过滤保证
-    后面的合格片段仍能返回。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
     Returns:
-        None；断言失败说明合格片段被连带丢弃。
+        None；断言失败说明阈值过滤失效或误丢合格记录。
     """
-    monkeypatch.setattr(
-        rag_system.searcher,
-        "rerank_scores",
-        lambda query, parents: [0.9, 0.2, 0.75],
-    )
-    parents = [_parent("p1", 1.0), _parent("p2", 1.0), _parent("p3", 1.0)]
-    records = rag_system._build_records("查询", parents, top_k=3, score_threshold=0.5)
-    assert [record["metadata"]["parent_id"] for record in records] == ["p1", "p3"]
+    parents = [_parent("p1", 1.0), _parent("p2", 0.4), _parent("p3", 0.2)]
+    records = rag_system._build_records(parents, top_k=3, score_threshold=0.5)
+    assert [record["metadata"]["parent_id"] for record in records] == ["p1"]
+    assert [record["score"] for record in records] == [1.0]
 
 
 def test_empty_parents_return_empty_records() -> None:
@@ -120,7 +87,7 @@ def test_empty_parents_return_empty_records() -> None:
     Returns:
         None；断言失败说明空结果路径异常。
     """
-    assert rag_system._build_records("查询", [], top_k=3, score_threshold=None) == []
+    assert rag_system._build_records([], top_k=3, score_threshold=None) == []
 
 
 # ===========四、子查询召回预算==========

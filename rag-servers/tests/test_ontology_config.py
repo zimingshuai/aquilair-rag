@@ -107,7 +107,6 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     assert config.HNSW_EF == 128
     assert config.RETRIEVAL_K == 5
     assert config.RECALL_RATIO == 3
-    assert config.RERANK_ENABLED is True
     # 编码批大小默认值：同步分批编码的调参默认（64 条/批）。
     assert config.ENCODE_BATCH_SIZE == 64
     assert config.TIMEOUT_SECONDS == 30

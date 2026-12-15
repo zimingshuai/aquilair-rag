@@ -39,9 +39,8 @@ class OntologyConfig:
         项目标识（``PROJECT_ID``）、令牌（``API_TOKEN``）、Milvus
         集合与稠密索引参数（``COLLECTION_NAME`` / ``DENSE_INDEX_TYPE`` /
         ``METRIC_TYPE`` / ``NLIST`` / ``NPROBE`` / ``HNSW_*``）、检索调参项
-        （``RETRIEVAL_K`` / ``RECALL_RATIO`` / ``RERANK_ENABLED`` /
-        ``ENCODE_BATCH_SIZE``）与请求
-        超时（``TIMEOUT_SECONDS``）。
+        （``RETRIEVAL_K`` / ``RECALL_RATIO`` / ``ENCODE_BATCH_SIZE``）与
+        请求超时（``TIMEOUT_SECONDS``）。
 
     平台地址与项目 ID 是必填业务值（只允许配置在 config.ini，代码不内置
     默认），缺失即抛 ``ValueError``；其余调参项带默认值。
@@ -109,10 +108,6 @@ class OntologyConfig:
         self.RETRIEVAL_K = self.cf.getint("ontology", "retrieval_k", fallback=5)
         # RECALL_RATIO：召回放大倍数（粗排候选量 ≈ 返回条数 × 放大倍数）。
         self.RECALL_RATIO = self.cf.getint("ontology", "recall_ratio", fallback=3)
-        # RERANK_ENABLED：是否对候选做重排。
-        self.RERANK_ENABLED = self.cf.getboolean(
-            "ontology", "rerank_enabled", fallback=True
-        )
         # ENCODE_BATCH_SIZE：同步时每批送编码的元素条数（向量服务批量上限
         # 未在部署记录中记载，遇到批量超限报错时调小）。
         self.ENCODE_BATCH_SIZE = self.cf.getint(
@@ -226,14 +221,7 @@ if __name__ == "__main__":
         "/",
         config.HNSW_EF,
     )
-    print(
-        "检索参数 k / 召回放大 / 重排:",
-        config.RETRIEVAL_K,
-        "/",
-        config.RECALL_RATIO,
-        "/",
-        config.RERANK_ENABLED,
-    )
+    print("检索参数 k / 召回放大:", config.RETRIEVAL_K, "/", config.RECALL_RATIO)
     print("编码批大小:", config.ENCODE_BATCH_SIZE)
     print("请求超时（秒）:", config.TIMEOUT_SECONDS)
     # 令牌绝不打印内容，只报告是否已配置。

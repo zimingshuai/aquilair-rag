@@ -1,8 +1,8 @@
 """验证本体检索编排：表达式拼接、去重、分数口径与账本委托（不连真实服务）。
 
-主要 Input：注入替身的 ``OntologyRetriever``（store/embedder/reranker/
-ledger 全替身）与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID）。
-主要 Output：过滤表达式拼接与转义、参数校验、parent_id 去重、重排/
+主要 Input：注入替身的 ``OntologyRetriever``（store/embedder/ledger
+全替身）与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID）。
+主要 Output：过滤表达式拼接与转义、参数校验、parent_id 去重、
 融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、list_elements 过滤
 与 get_element 透传的断言结果。
 
@@ -59,21 +59,6 @@ class FakeEmbedder:
         return [list(MOCK_DENSE)], [dict(MOCK_SPARSE)]
 
 
-class FakeReranker:
-    """重排替身：按预设返回分数列表、None（降级）或抛出预设异常。"""
-
-    def __init__(self, scores=None, error=None) -> None:
-        self.scores = scores  # 预设分数列表；None 表示服务降级返回 None
-        self.error = error  # 非空时调用即抛出该异常
-        self.calls = []  # (query, candidates) 调用记录
-
-    def rerank_scores(self, query, candidates):
-        self.calls.append((query, candidates))
-        if self.error is not None:
-            raise self.error
-        return self.scores
-
-
 class FakeLedger:
     """账本替身：记录查询参数并返回预设行与预设单元素。"""
 
@@ -92,12 +77,11 @@ class FakeLedger:
         return self.element
 
 
-def _write_ini(tmp_path, rerank_enabled="true", project_id=MOCK_PROJECT_ID) -> str:
-    """写出临时 INI 配置（假值必填项；rerank_enabled 可控开关重排）。
+def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID) -> str:
+    """写出临时 INI 配置（假值必填项）。
 
     Args:
         tmp_path: pytest 提供的临时目录。
-        rerank_enabled: ``rerank_enabled`` 行取值；None 表示不写该行。
         project_id: ``project_id`` 行取值（可含双引号以测转义）。
     Returns:
         临时配置文件的绝对路径字符串。
@@ -106,8 +90,6 @@ def _write_ini(tmp_path, rerank_enabled="true", project_id=MOCK_PROJECT_ID) -> s
     text += "[ontology]\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
     text += f"project_id = {project_id}\n"
-    if rerank_enabled is not None:
-        text += f"rerank_enabled = {rerank_enabled}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
@@ -138,26 +120,22 @@ def _hit(element_id, score, parent_id=None, element_type="action", enabled=True)
     }
 
 
-def _retriever(tmp_path, store=None, embedder=None, reranker=None, ledger=None,
-               rerank_enabled="true", project_id=MOCK_PROJECT_ID) -> OntologyRetriever:
+def _retriever(tmp_path, store=None, embedder=None, ledger=None,
+               project_id=MOCK_PROJECT_ID) -> OntologyRetriever:
     """构造全替身注入的被测编排器。
 
     Args:
         tmp_path: pytest 临时目录（写配置用）。
-        store/embedder/reranker/ledger: 各依赖替身；None 时用默认替身。
-        rerank_enabled: 配置里的重排开关。
+        store/embedder/ledger: 各依赖替身；None 时用默认替身。
         project_id: 配置里的项目 ID（假值，可含双引号）。
     Returns:
         ``OntologyRetriever`` 实例。
     """
-    config = OntologyConfig(
-        _write_ini(tmp_path, rerank_enabled=rerank_enabled, project_id=project_id)
-    )
+    config = OntologyConfig(_write_ini(tmp_path, project_id=project_id))
     return OntologyRetriever(
         config,
         store=store or FakeStore(),
         embedder=embedder or FakeEmbedder(),
-        reranker=reranker if reranker is not None else FakeReranker(),
         ledger=ledger or FakeLedger(),
     )
 
@@ -310,9 +288,7 @@ def test_dedupe_keeps_highest_score_per_parent(tmp_path) -> None:
         _hit("act_c", 0.3, parent_id="ent_2"),
         _hit("prop_high", 0.9, parent_id="ent_1", element_type="property"),
     ]
-    records = _retriever(
-        tmp_path, store=FakeStore(hits), rerank_enabled="false"
-    ).search("查询")
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询")
     assert [record["element_id"] for record in records] == ["prop_high", "act_c"]
 
 
@@ -332,80 +308,35 @@ def test_ensure_collection_called_once_across_searches(tmp_path) -> None:
 
 
 # ===========六、分数口径==========
-def test_rerank_scores_source_and_order(tmp_path) -> None:
-    """验证重排开启时取重排分降序并标注 score_source=rerank。
+def test_fusion_scores_normalized_and_ordered(tmp_path) -> None:
+    """验证融合分归一化到 0~1、按融合分降序且标注 fusion_normalized。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；分数、顺序、来源或重排入参不符即失败。
-    """
-    hits = [_hit("act_a", 1.6), _hit("act_b", 0.4)]
-    reranker = FakeReranker(scores=[0.31, 0.92])
-    records = _retriever(tmp_path, store=FakeStore(hits), reranker=reranker).search(
-        "库存风险评估", top_k=2
-    )
-    assert [record["element_id"] for record in records] == ["act_b", "act_a"]
-    assert [record["score"] for record in records] == [0.92, 0.31]
-    assert all(record["score_source"] == "rerank" for record in records)
-    # 重排入参：查询原文 + 候选按去重顺序携带 content。
-    assert reranker.calls == [
-        ("库存风险评估", [{"content": "内容_act_a"}, {"content": "内容_act_b"}])
-    ]
-
-
-def test_fusion_normalized_when_rerank_disabled(tmp_path) -> None:
-    """验证重排关闭时融合分归一化到 0~1 且标注 fusion_normalized。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；分数未归一化、顺序未保持或误调重排即失败。
+        None；分数未归一化、顺序错误或来源标记异常即失败。
     """
     hits = [_hit("act_a", 0.4), _hit("act_b", 1.6), _hit("act_c", 0.8)]
-    records = _retriever(
-        tmp_path, store=FakeStore(hits), rerank_enabled="false"
-    ).search("查询", top_k=3)
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3)
     assert [record["element_id"] for record in records] == ["act_b", "act_c", "act_a"]
     assert [record["score"] for record in records] == [1.0, 0.5, 0.25]
     assert all(record["score_source"] == "fusion_normalized" for record in records)
 
 
-def test_rerank_failure_falls_back_to_fusion(tmp_path) -> None:
-    """验证重排服务抛异常时回退融合分归一化，结果非空且链路不中断。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；异常被吞导致空结果或分数来源误标即失败。
-    """
-    hits = [_hit("act_a", 0.4), _hit("act_b", 1.6)]
-    reranker = FakeReranker(error=RuntimeError("重排服务不可用"))
-    records = _retriever(
-        tmp_path, store=FakeStore(hits), reranker=reranker
-    ).search("查询", top_k=2)
-    assert reranker.calls  # 确认重排确实被调用过
-    assert len(records) == 2
-    assert [record["element_id"] for record in records] == ["act_b", "act_a"]
-    assert [record["score"] for record in records] == [1.0, 0.25]
-    assert all(record["score_source"] == "fusion_normalized" for record in records)
-
-
 def test_score_threshold_filters_each_record(tmp_path) -> None:
-    """验证阈值过滤逐条进行，低分被丢弃后后续合格候选仍返回。
+    """验证阈值过滤按归一化融合分进行，低分被丢弃且边界值保留。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；在首个低分处截断导致合格候选丢失即失败。
+        None；阈值过滤失效或边界取值错误即失败。
     """
-    hits = [_hit("act_a", 1.0), _hit("act_b", 1.0), _hit("act_c", 1.0)]
-    reranker = FakeReranker(scores=[0.9, 0.2, 0.75])
-    records = _retriever(
-        tmp_path, store=FakeStore(hits), reranker=reranker
-    ).search("查询", top_k=3, score_threshold=0.5)
-    assert [record["element_id"] for record in records] == ["act_a", "act_c"]
-    assert [record["score"] for record in records] == [0.9, 0.75]
+    hits = [_hit("act_a", 0.4), _hit("act_b", 0.8), _hit("act_c", 0.2)]
+    records = _retriever(tmp_path, store=FakeStore(hits)).search(
+        "查询", top_k=3, score_threshold=0.5
+    )
+    assert [record["element_id"] for record in records] == ["act_b", "act_a"]
+    assert [record["score"] for record in records] == [1.0, 0.5]
 
 
 def test_top_k_truncates_records(tmp_path) -> None:
@@ -417,9 +348,7 @@ def test_top_k_truncates_records(tmp_path) -> None:
         None；超出 top_k 仍返回即失败。
     """
     hits = [_hit("act_a", 0.3), _hit("act_b", 0.2), _hit("act_c", 0.1)]
-    records = _retriever(
-        tmp_path, store=FakeStore(hits), rerank_enabled="false"
-    ).search("查询", top_k=2)
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=2)
     assert len(records) == 2
     assert [record["element_id"] for record in records] == ["act_a", "act_b"]
 
@@ -433,7 +362,7 @@ def test_record_field_contract(tmp_path) -> None:
         None；字段缺失、多余或取值不符即失败。
     """
     records = _retriever(
-        tmp_path, store=FakeStore([_hit("act_a", 0.8)]), rerank_enabled="false"
+        tmp_path, store=FakeStore([_hit("act_a", 0.8)])
     ).search("查询")
     assert set(records[0].keys()) == RECORD_FIELDS
     assert records[0]["element_id"] == "act_a"
