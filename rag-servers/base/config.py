@@ -26,7 +26,6 @@ DOTENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 # 敏感配置环境变量名：避免在配置文件和代码中保存凭据。
 MINIO_ACCESS_KEY_ENV = "RAG_MINIO_ACCESS_KEY"
 MINIO_SECRET_KEY_ENV = "RAG_MINIO_SECRET_KEY"
-PG_PASSWORD_ENV = "RAG_PG_PASSWORD"
 ARK_API_KEY_ENV = "RAG_ARK_API_KEY"
 LLM_API_KEY_ENV = "RAG_LLM_API_KEY"
 # EMBEDDING_API_KEY_ENV：向量模型鉴权密钥环境变量名。
@@ -113,23 +112,12 @@ class Config:
             "minio", "default_knowledge_id", fallback="kb-supplychain-001"
         )
 
-        #   4. PostgreSQL 配置
-        # PG_*：元数据账本的连接参数。
-        self.PG_HOST = self.cf.get("postgres", "host", fallback="192.168.1.150")
-        self.PG_PORT = self.cf.getint("postgres", "port", fallback=5432)
-        self.PG_USER = self.cf.get("postgres", "user", fallback="postgres")
-        self.PG_PASSWORD = os.getenv(
-            PG_PASSWORD_ENV,
-            self.cf.get("postgres", "password", fallback=""),
-        )
-        self.PG_DATABASE = self.cf.get("postgres", "database", fallback="rag_meta")
-
-        #   5. 同步配置
+        #   4. 同步配置
         # SYNC_*：轮询间隔和同步开关。
         self.SYNC_POLL_INTERVAL = self.cf.getint("sync", "poll_interval", fallback=30)
         self.SYNC_ENABLED = self.cf.getboolean("sync", "enabled", fallback=True)
 
-        #   6. 模型服务配置
+        #   5. 模型服务配置
         # EMBEDDING_MODEL：向量模型 ID（必填；为空时由向量客户端构造校验报错）。
         self.EMBEDDING_MODEL = self.cf.get("embedding", "model", fallback="").strip()
         # EMBEDDING_BASE_URL：向量模型 API 地址（必填；同上）。
@@ -149,7 +137,7 @@ class Config:
             "embedding", "max_workers", fallback=8
         )
 
-        #   7. OCR 引擎配置（豆包视觉模型，项目唯一 OCR 引擎）
+        #   6. OCR 引擎配置（豆包视觉模型，项目唯一 OCR 引擎）
         # ARK_ENDPOINT：火山方舟推理接入点（豆包视觉模型）。
         self.ARK_ENDPOINT = self.cf.get("ocr", "ark_endpoint", fallback="")
         # ARK_BASE_URL：火山方舟 API 地址。
@@ -164,7 +152,7 @@ class Config:
             self.cf.get("ocr", "api_key", fallback=""),
         )
 
-        #   8. 检索配置
+        #   7. 检索配置
         # 分块大小、重叠长度、召回数量、权重和 Milvus 索引参数。
         self.PARENT_CHUNK_SIZE = self.cf.getint(
             "retrieval", "parent_chunk_size", fallback=1200
@@ -256,7 +244,7 @@ class Config:
             "retrieval", "query_rewrite_strategy", fallback=True
         )
 
-        #   9. 查询改写 LLM 配置（OpenAI 兼容 Chat Completions 接口）
+        #   8. 查询改写 LLM 配置（OpenAI 兼容 Chat Completions 接口）
         # LLM_BASE_URL：服务根地址（不含 /chat/completions）。
         self.LLM_BASE_URL = self.cf.get(
             "llm",
@@ -289,7 +277,7 @@ class Config:
         # LLM_TIMEOUT_SECONDS：单次补全请求超时（秒）。
         self.LLM_TIMEOUT_SECONDS = self.cf.getint("llm", "timeout_seconds", fallback=30)
 
-        #   10. 应用配置
+        #   9. 应用配置
         # APP_HOST：服务监听地址（api/admin.py 启动参数读取）。
         self.APP_HOST = self.cf.get("app", "host", fallback="0.0.0.0")
         # ADMIN_PORT：内部管理服务监听端口（api/admin.py，独立部署暴露）。
@@ -300,7 +288,7 @@ class Config:
             ADMIN_API_KEY_ENV,
             self.cf.get("app", "admin_api_key", fallback=""),
         )
-        #   12. MCP 门面配置（mcp_server.py）
+        #   10. MCP 门面配置（mcp_server.py）
         # MCP_TRANSPORT：stdio=本地 IDE/Cursor；sse=Dify「工具 → MCP」
         # （/sse 端点）；streamable-http=新协议（/mcp 端点）。
         self.MCP_TRANSPORT = (
@@ -310,7 +298,7 @@ class Config:
         # MCP_PORT：SSE/HTTP 传输监听端口（stdio 不占端口；避开 [app] 8000）。
         self.MCP_PORT = self.cf.getint("mcp", "port", fallback=8800)
 
-        #   13. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
+        #   11. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
         # EVAL_REPORT_DIR：评估报告 JSON 输出目录（绝对路径）。
         eval_report_dir = self.cf.get("eval", "report_dir", fallback="logs/eval")
         self.EVAL_REPORT_DIR = os.path.join(PROJECT_ROOT, eval_report_dir)
@@ -339,7 +327,7 @@ class Config:
         self.EVAL_MAX_WAIT = self.cf.getint("eval", "max_wait", fallback=60)
         self.EVAL_TIMEOUT = self.cf.getint("eval", "timeout", fallback=1800)
 
-        #   11. 调参项合法性校验（非法值直接抛错，不静默回退）
+        #   12. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
 
     # ===========二 A、配置校验==========
