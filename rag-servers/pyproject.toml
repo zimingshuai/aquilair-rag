@@ -29,9 +29,9 @@ dependencies = [
     "arkruntime>=0.28,<1",  # 火山方舟官方 SDK：向量模型（多模态向量接口）
 
     # ---- 向量库 / 对象存储 ----
-    "pymilvus>=3.0.4,<3.1",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
-                                # 上界锁 3.1：项目在用的 ORM 接口（connections / Collection /
-                                # AnnSearchRequest 等）自 3.1 起移除，升级前须先迁到 MilvusClient
+    "pymilvus>=3.0.4",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
+                                # 2026-12-15 起全部读写检索走 MilvusClient（旧 ORM 接口已不再使用），
+                                # 不再锁 <3.1 上界；升级 SDK 前确认 MilvusClient 接口兼容
     "minio>=7.2.0",             # MinIO S3 客户端（原始文件存储）
 
     # ---- 复用模块依赖（加载器 / 切分器复用 langchain 生态）----
