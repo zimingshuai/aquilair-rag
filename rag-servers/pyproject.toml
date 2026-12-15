@@ -62,11 +62,6 @@ dependencies = [
     "xxhash",
     "setuptools<81",
 
-    # ---- 编排框架（入库节点编排 / 结构化索引，设计文档 §1.3、§2.2）----
-    # 仅需核心包：Document/TextNode 节点模型 + Index/Retriever 编排；
-    # 混合检索 collection 仍只由 pymilvus 读写（单一事实源原则）
-    "llama-index-core>=0.10,<0.14",
-
     # ---- 评估（rag_evaluate，RAGAS 离线评估闭环，设计文档 §9）----
     # LLM 裁判 + 语义相似度量化检索/生成质量；其 langchain* / openai 传递
     # 依赖仅为 ragas 自身所需，业务代码不 import（HTTP 栈仍走 requests）。
