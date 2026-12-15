@@ -18,7 +18,7 @@ from base.config import Config
 from base.create_logger import logger
 from storage import postgres_schema
 from storage.postgres_admin import ensure_database_exists
-from storage.postgres_utils import stable_doc_id as stable_doc_id
+from storage.doc_ids import stable_doc_id as stable_doc_id
 
 
 # POSTGRES_POOL_MIN_CONNECTIONS：进程内常驻的最小账本连接数。

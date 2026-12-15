@@ -1,6 +1,6 @@
 """MinIO -> Milvus 轮询同步服务。
 
-主要 Input：知识库标识、MinIO 对象和 PostgreSQL 文档账本。
+主要 Input：知识库标识、MinIO 对象和 Milvus 文档账本。
 主要 Output：Milvus 分块向量、更新后的文档账本和单轮同步统计。
 
 对象键规范：{knowledge_id}/{doc_id}/{原始文件名}
@@ -22,13 +22,14 @@ from core.document_processor import document_processor
 from core.embedding_client import embedding_client
 from core.sync_helpers import build_vector_rows, extract_name_from_key
 from core.vector_store import vector_store
+from storage.doc_ids import stable_doc_id
+from storage.document_ledger import document_ledger
 from storage.minio_client import minio_client
-from storage.postgres_client import postgres_client, stable_doc_id
 
 
 # ===========一、同步服务配置==========
 class SyncService:
-    """协调 MinIO、PostgreSQL 与 Milvus 的文档同步。
+    """协调 MinIO 与 Milvus 的文档同步（账本读写走 Milvus 文档账本）。
 
     Input:
         知识库标识和可选轮询间隔。
@@ -118,10 +119,9 @@ class SyncService:
         local_path = os.path.join(self._ensure_tmp(), doc_id + extension)
 
         #   0. 幂等清理（设计文档 §5.4）：重入库前清掉该文档已有的
-        #      Milvus 分块与 chunk_map，防止并发/重复入库产生重复分块
+        #      Milvus 分块，防止并发/重复入库产生重复分块
         try:
             vector_store.delete_by_doc_id(doc_id)
-            postgres_client.delete_chunk_map_by_doc(doc_id)
         except Exception as exc:
             self.logger.warning("====入库前清理跳过==: %s，原因: %s", doc_id, exc)
 
@@ -131,7 +131,7 @@ class SyncService:
             content_hash = self._hash_file(local_path)
 
             #   2. 登记文档并生成父子分块
-            postgres_client.upsert_document(
+            document_ledger.upsert_document(
                 doc_id,
                 knowledge_id,
                 title,
@@ -151,7 +151,7 @@ class SyncService:
             )
 
             if not chunks:
-                postgres_client.mark_document_status(doc_id, "failed", 0, "无文本内容")
+                document_ledger.mark_document_status(doc_id, "failed", 0, "无文本内容")
                 self.logger.warning("====文档未生成分块==: %s", object_key)
                 return
 
@@ -162,14 +162,8 @@ class SyncService:
             vector_store.insert_chunks(rows)
             vector_store.flush()
 
-            #   4. 回填分块映射和文档状态
-            chunk_maps = [
-                (chunk["id"], chunk["parent_id"], doc_id, knowledge_id, None)
-                for chunk in chunks
-            ]
-            postgres_client.insert_chunk_maps(chunk_maps)
-
-            postgres_client.mark_document_status(doc_id, "ingested", len(chunks))
+            #   4. 回填文档状态
+            document_ledger.mark_document_status(doc_id, "ingested", len(chunks))
             self.logger.info(
                 "====文档入库完成==: %s -> %s 个分块，文档标识 %s",
                 object_key,
@@ -194,7 +188,7 @@ class SyncService:
         #   1. 先清理可幂等重试的 Milvus 向量，成功后再提交账本终态。
         #      向量删除失败时保留活动账本，下一轮仍能发现并重试该文档。
         vector_store.delete_by_doc_id(doc_id)
-        postgres_client.delete_document_rows(doc_id)
+        document_ledger.delete_document_rows(doc_id)
         self.logger.info("====文档及向量删除完成==: %s", doc_id)
 
     @staticmethod
@@ -215,19 +209,19 @@ class SyncService:
     def _backfill_document_etag(
         self,
         object_key: str,
-        pg_doc: dict,
+        ledger_doc: dict,
         fingerprint: str,
     ) -> None:
         """为缺少指纹的存量文档做一次性回填，内容已变时触发重建。
 
         Args:
             object_key: MinIO 对象键。
-            pg_doc: 不含 ``etag`` 的文档账本记录。
+            ledger_doc: 不含 ``etag`` 的文档账本记录。
             fingerprint: 当前对象的变更检测指纹。
         Returns:
             None。
         """
-        doc_id = pg_doc["id"]
+        doc_id = ledger_doc["id"]
         file_name = extract_name_from_key(object_key)
         extension = os.path.splitext(file_name)[1].lower()
         local_path = os.path.join(self._ensure_tmp(), doc_id + extension)
@@ -238,20 +232,20 @@ class SyncService:
         finally:
             self._remove_local(local_path)
 
-        if current_hash != pg_doc.get("content_hash"):
+        if current_hash != ledger_doc.get("content_hash"):
             # 内容确实变过：走完整重建（会再下载一次，仅存量迁移发生一次）
             self._reingest_object(
-                object_key, pg_doc["knowledge_id"], pg_doc, fingerprint
+                object_key, ledger_doc["knowledge_id"], ledger_doc, fingerprint
             )
             return
         # 内容未变化：只补齐指纹，之后各轮不再产生任何下载
-        postgres_client.update_document_etag(doc_id, fingerprint)
+        document_ledger.update_document_etag(doc_id, fingerprint)
 
     def _reingest_object(
         self,
         object_key: str,
         knowledge_id: str,
-        pg_doc: dict,
+        ledger_doc: dict,
         fingerprint: str = "",
     ) -> None:
         """清除旧数据后重新入库已变更对象。
@@ -259,13 +253,13 @@ class SyncService:
         Args:
             object_key: 已变更的 MinIO 对象键。
             knowledge_id: 对象所属知识库标识。
-            pg_doc: 对象对应的文档账本记录。
+            ledger_doc: 对象对应的文档账本记录。
             fingerprint: 变更后对象的 ETag 指纹。
         Returns:
             None。
         """
-        doc_id = pg_doc["id"]
-        postgres_client.delete_document_rows(doc_id)
+        doc_id = ledger_doc["id"]
+        document_ledger.delete_document_rows(doc_id)
         vector_store.delete_by_doc_id(doc_id)
         self._ingest_object(object_key, knowledge_id, fingerprint)
 
@@ -284,14 +278,13 @@ class SyncService:
         """
         doc_id = stable_doc_id(knowledge_id, extract_name_from_key(object_key))
         try:
-            postgres_client.mark_document_status(doc_id, "failed", None, str(exc)[:500])
+            document_ledger.mark_document_status(doc_id, "failed", None, str(exc)[:500])
         except Exception as mark_exc:
             self.logger.error("====失败状态回写异常==: %s，原因: %s", doc_id, mark_exc)
 
     def sync_once(self, knowledge_id: str | None = None) -> dict[str, int]:
         """对指定知识库执行一轮增量同步。
 
-        同步前确保知识库已在账本登记（document 外键约束）。
         单个文档处理失败只回写账本状态并跳过，不中断整轮同步；
         下一轮会自动重试 ``pending`` 和 ``failed`` 状态的文档；其中
         ``pending`` 用于恢复进程硬退出留下的未完成入库（设计文档 §5.4）。
@@ -305,22 +298,14 @@ class SyncService:
         """
         target_knowledge_id = knowledge_id or self.conf.DEFAULT_KNOWLEDGE_ID
 
-        #   0. 确保知识库已在账本登记（document.knowledge_id 有外键约束，
-        #      新知识库首个文档入库前必须先有 knowledge_base 行）
-        postgres_client.upsert_knowledge_base(
-            target_knowledge_id,
-            target_knowledge_id,
-            description="由同步服务自动登记",
-        )
-
-        #   1. 建立 MinIO 对象与 PostgreSQL 文档索引
+        #   1. 建立 MinIO 对象与账本文档索引
         minio_objects = minio_client.list_objects(target_knowledge_id)
         minio_by_key = {item["object_key"]: item for item in minio_objects}
 
-        pg_documents = postgres_client.get_documents_by_kb(target_knowledge_id)
-        pg_by_key = {
+        ledger_documents = document_ledger.get_documents_by_kb(target_knowledge_id)
+        ledger_by_key = {
             document["object_key"]: document
-            for document in pg_documents
+            for document in ledger_documents
             if document["status"] != "deleted"
         }
 
@@ -331,27 +316,29 @@ class SyncService:
         #      存量补指纹（指纹比对零下载）
         for object_key, stored_object in minio_by_key.items():
             fingerprint = self._object_fingerprint(stored_object)
-            pg_document = pg_by_key.get(object_key)
+            ledger_document = ledger_by_key.get(object_key)
             try:
-                if pg_document is None:
+                if ledger_document is None:
                     self._ingest_object(object_key, target_knowledge_id, fingerprint)
                     counters["added"] += 1
-                elif pg_document.get("status") in {"pending", "failed"}:
+                elif ledger_document.get("status") in {"pending", "failed"}:
                     # pending 可能由硬退出遗留；统一清旧数据后重新入库。
                     self._reingest_object(
                         object_key,
                         target_knowledge_id,
-                        pg_document,
+                        ledger_document,
                         fingerprint,
                     )
                     counters["retried"] += 1
-                elif not pg_document.get("etag"):
-                    self._backfill_document_etag(object_key, pg_document, fingerprint)
-                elif pg_document["etag"] != fingerprint:
+                elif not ledger_document.get("etag"):
+                    self._backfill_document_etag(
+                        object_key, ledger_document, fingerprint
+                    )
+                elif ledger_document["etag"] != fingerprint:
                     self._reingest_object(
                         object_key,
                         target_knowledge_id,
-                        pg_document,
+                        ledger_document,
                         fingerprint,
                     )
                     counters["changed"] += 1
@@ -363,10 +350,10 @@ class SyncService:
                 self._mark_object_failed(object_key, target_knowledge_id, exc)
 
         #   3. 删除 MinIO 中已不存在的账本文档
-        for object_key, pg_document in pg_by_key.items():
+        for object_key, ledger_document in ledger_by_key.items():
             if object_key not in minio_by_key:
                 try:
-                    self._delete_document(pg_document)
+                    self._delete_document(ledger_document)
                     counters["deleted"] += 1
                 except Exception as exc:
                     self.logger.error(

@@ -10,12 +10,12 @@ Claude Desktop 等）。
 （search_ontology 等三工具，委托 ``ontology.retriever`` 编排层，检索
 范围限定 ``[ontology] project_id`` 指定的本体项目）。
 
-依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``api/retrieval``
-共用同一检索底座（``rag_system``）与账本（``postgres_client``），同一
-知识库双门面暴露；输出契约**不抄火山**——保留 ``score``（0~1）、
-``title``、``metadata`` 完整溯源四元组；工具内 catch-all 返回结构化
-``{"error": ...}`` 让模型能自我纠正（MCP 抛异常会把整次调用打成协议
-错误，LLM 读不到原因；此模式仅适用于 MCP/管理面，HTTP 层仍走错误码）。
+依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``rag_system``
+检索底座共用同一文档账本（``document_ledger``），同一知识库双门面暴露；
+输出契约**不抄火山**——保留 ``score``（0~1）、``title``、``metadata``
+完整溯源四元组；工具内 catch-all 返回结构化 ``{"error": ...}`` 让模型
+能自我纠正（MCP 抛异常会把整次调用打成协议错误，LLM 读不到原因；
+此模式仅适用于 MCP/管理面，HTTP 层仍走错误码）。
 
 传输（``config.ini [mcp]``）：``stdio``=本地 IDE/Cursor 调试；``sse``=
 Dify 按 URL 接入（端点 ``/sse``）；``streamable-http``=新协议（``/mcp``）。
@@ -37,7 +37,7 @@ from core.vector_store import vector_store
 from ontology.config import OntologyConfig
 from ontology.retriever import OntologyRetriever
 from ontology.schema import ELEMENT_TYPES
-from storage.postgres_client import postgres_client
+from storage.document_ledger import document_ledger
 
 
 # ===========一、模块常量==========
@@ -234,7 +234,7 @@ def _list_documents_impl() -> dict:
     Returns:
         ``{knowledge_id, count, documents}``；文档按账本返回顺序。
     """
-    rows = postgres_client.get_documents_by_kb(DEFAULT_KNOWLEDGE_ID)
+    rows = document_ledger.get_documents_by_kb(DEFAULT_KNOWLEDGE_ID)
     documents = [{field: row.get(field) for field in LIST_DOC_FIELDS} for row in rows]
     return {
         "knowledge_id": DEFAULT_KNOWLEDGE_ID,
@@ -254,7 +254,7 @@ def _document_status_impl(doc_id: str) -> dict:
     """
     if not doc_id or not str(doc_id).strip():
         return {"error": "doc_id 不能为空"}
-    row = postgres_client.get_document_by_id(str(doc_id).strip())
+    row = document_ledger.get_document_by_id(str(doc_id).strip())
     if row is None:
         return {"error": f"文档不存在: {doc_id}"}
     return row

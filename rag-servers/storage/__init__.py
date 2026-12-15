@@ -1,4 +1,4 @@
-"""提供 MinIO 对象存储与 PostgreSQL 元数据账本访问能力。
+"""提供 MinIO 对象存储与 Milvus 文档账本访问能力。
 
 主要 Input：对象键、文件内容、知识库和文档元数据。
 主要 Output：按需加载的存储客户端、包级客户端单例和文档标识函数。
@@ -9,8 +9,8 @@ from typing import Any
 __all__ = [
     "MinioClient",
     "minio_client",
-    "PostgresClient",
-    "postgres_client",
+    "DocumentLedger",
+    "document_ledger",
     "stable_doc_id",
 ]
 
@@ -30,15 +30,15 @@ def __getattr__(name: str) -> Any:
         from storage.minio_client import MinioClient, minio_client
 
         return {"MinioClient": MinioClient, "minio_client": minio_client}[name]
-    if name in {"PostgresClient", "postgres_client"}:
-        from storage.postgres_client import PostgresClient, postgres_client
+    if name in {"DocumentLedger", "document_ledger"}:
+        from storage.document_ledger import DocumentLedger, document_ledger
 
         return {
-            "PostgresClient": PostgresClient,
-            "postgres_client": postgres_client,
+            "DocumentLedger": DocumentLedger,
+            "document_ledger": document_ledger,
         }[name]
     if name == "stable_doc_id":
-        from storage.postgres_utils import stable_doc_id
+        from storage.doc_ids import stable_doc_id
 
         return stable_doc_id
     raise AttributeError(f"storage 包没有属性 {name!r}")

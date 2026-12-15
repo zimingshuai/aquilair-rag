@@ -5,7 +5,7 @@
 主要 Output：工具返回字典或结构化 error 的断言结果。
 
 隔离策略：``_ensure_milvus`` 置空、``rag_system.retrieve`` 与账本查询
-替换为可断言的桩函数——单元测试不触碰真实 Milvus/PostgreSQL；协议层
+替换为可断言的桩函数——单元测试不触碰真实 Milvus；协议层
 行为（SSE 握手/工具清单）由真实链路冒烟覆盖。
 """
 
@@ -198,7 +198,7 @@ def test_list_documents_trims_fields_and_sanitizes_time(stub_env, monkeypatch) -
             }
         ]
 
-    monkeypatch.setattr(mcp_server.postgres_client, "get_documents_by_kb", fake_rows)
+    monkeypatch.setattr(mcp_server.document_ledger, "get_documents_by_kb", fake_rows)
     result = mcp_server.list_documents()
     assert result["count"] == 1
     doc = result["documents"][0]
@@ -231,7 +231,7 @@ def test_document_status_found_and_missing(stub_env, monkeypatch) -> None:
             else None
         )
 
-    monkeypatch.setattr(mcp_server.postgres_client, "get_document_by_id", fake_get)
+    monkeypatch.setattr(mcp_server.document_ledger, "get_document_by_id", fake_get)
     found = mcp_server.get_document_status("d1")
     assert found["status"] == "failed"
     missing = mcp_server.get_document_status("nope")

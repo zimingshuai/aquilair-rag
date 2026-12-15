@@ -10,9 +10,10 @@
 的唯一写入链路仍是 ``core/sync_service``（含 §5.4 入库前幂等清理与单
 文档失败隔离），本体元数据同步的唯一写入链路是 ``ontology/indexer.py``
 （拉取→校验→编码→写 Milvus→写账本），文档库账本读写归
-``storage/postgres_client``，本体账本归 ``ontology/ledger``，对象存储归
-``storage/minio_client``，向量清理归 ``core/vector_store``。管理接口不复制
-任何写入逻辑，只把变更意图投递到既有链路。
+``storage/document_ledger``（Milvus 文档账本），本体账本归
+``ontology/ledger``，对象存储归 ``storage/minio_client``，向量清理归
+``core/vector_store``。管理接口不复制任何写入逻辑，只把变更意图投递到
+既有链路。
 
 端点一览（§8.2 + 运维补充）：
 - ``POST /api/kb``                            登记知识库（upsert 语义）
@@ -77,8 +78,9 @@ from base.create_logger import logger
 from core.sync_service import sync_service
 from core.vector_store import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
+from storage.doc_ids import stable_doc_id
+from storage.document_ledger import document_ledger
 from storage.minio_client import minio_client
-from storage.postgres_client import postgres_client, stable_doc_id
 
 
 # ===========一、模块常量==========
@@ -152,12 +154,13 @@ def _find_document(kb_id: str, doc_id: str) -> dict | None:
         kb_id: 知识库标识。
         doc_id: 稳定文档标识。
     Returns:
-        文档字段字典；不存在时返回 ``None``。
+        文档字段字典；不存在或行不属于该知识库时返回 ``None``。
     """
-    for row in postgres_client.get_documents_by_kb(kb_id):
-        if row.get("id") == doc_id:
-            return row
-    return None
+    # get_document_by_id 按主键取行，再校验归属知识库（主键不隔离知识库）。
+    row = document_ledger.get_document_by_id(doc_id)
+    if row is None or row.get("knowledge_id") != kb_id:
+        return None
+    return row
 
 
 def _trigger_sync(knowledge_id: str) -> bool:
@@ -207,14 +210,14 @@ def create_knowledge_base(payload: KnowledgeBaseCreate) -> dict | JSONResponse:
         成功信封携带知识库字段；账本写入失败 500。
     """
     try:
-        postgres_client.upsert_knowledge_base(
+        document_ledger.upsert_knowledge_base(
             payload.kb_id,
             payload.name,
             description=payload.description or "由管理接口登记",
         )
     except Exception:
         logger.exception("====知识库登记失败==: %s", payload.kb_id)
-        return error(500, "知识库登记失败，请检查 PostgreSQL 可用性")
+        return error(500, "知识库登记失败，请检查 Milvus 可用性")
     return ok(
         {
             "kb_id": payload.kb_id,
@@ -274,11 +277,8 @@ def upload_document(
             )
 
     try:
-        #   2. 确保知识库已登记（document 外键约束），登记文档为 pending
-        postgres_client.upsert_knowledge_base(
-            kb_id, kb_id, description="由管理接口自动登记"
-        )
-        postgres_client.upsert_document(
+        #   2. 登记文档为 pending（入库状态由同步链路推进）
+        document_ledger.upsert_document(
             doc_id,
             kb_id,
             filename,
@@ -286,10 +286,10 @@ def upload_document(
             file_type=suffix.lstrip(".") or None,
             file_name=filename,
         )
-        postgres_client.mark_document_status(doc_id, "pending")
+        document_ledger.mark_document_status(doc_id, "pending")
     except Exception:
         logger.exception("====文档账本登记失败==: %s", object_key)
-        return error(500, "对象已上传但账本登记失败，请检查 PostgreSQL 后重试上传")
+        return error(500, "对象已上传但账本登记失败，请检查 Milvus 后重试上传")
 
     sync_triggered = _trigger_sync(kb_id)
     return ok(
@@ -314,10 +314,10 @@ def list_documents(kb_id: str) -> dict | JSONResponse:
         成功信封携带 ``{kb_id, total, documents}``。
     """
     try:
-        documents = postgres_client.get_documents_by_kb(kb_id)
+        documents = document_ledger.get_documents_by_kb(kb_id)
     except Exception:
         logger.exception("====文档列表查询失败==: %s", kb_id)
-        return error(500, "文档列表查询失败，请检查 PostgreSQL 可用性")
+        return error(500, "文档列表查询失败，请检查 Milvus 可用性")
     return ok({"kb_id": kb_id, "total": len(documents), "documents": documents})
 
 
@@ -335,7 +335,7 @@ def get_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====文档状态查询失败==: %s/%s", kb_id, doc_id)
-        return error(500, "文档状态查询失败，请检查 PostgreSQL 可用性")
+        return error(500, "文档状态查询失败，请检查 Milvus 可用性")
     if document is None:
         return error(404, f"文档不存在: {doc_id}")
     return ok(document)
@@ -347,7 +347,7 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
 
     顺序沿用同步链路口径并前置源头清理：先删 MinIO 对象（失败即中止，
     账本未动，不存在「源头还在却被清账」的复活窗口），再删 Milvus
-    向量，最后清账本（含 chunk_map）。任一步失败可整接口重试（各步幂等）。
+    向量，最后清账本。任一步失败可整接口重试（各步幂等）。
 
     Args:
         kb_id: 知识库标识。
@@ -359,14 +359,14 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====删除前文档定位失败==: %s/%s", kb_id, doc_id)
-        return error(500, "删除失败，请检查 PostgreSQL 可用性")
+        return error(500, "删除失败，请检查 Milvus 可用性")
     if document is None or document.get("status") == "deleted":
         return error(404, f"文档不存在或已删除: {doc_id}")
     object_key = document["object_key"]
     try:
         minio_client.remove_object(object_key)
         vector_store.delete_by_doc_id(doc_id)
-        postgres_client.delete_document_rows(doc_id)
+        document_ledger.delete_document_rows(doc_id)
     except Exception:
         logger.exception("====文档删除未完全执行==: %s/%s（可幂等重试）", kb_id, doc_id)
         return error(500, "删除未完全执行，请检查服务日志后重试")
@@ -389,16 +389,16 @@ def reindex_knowledge_base(kb_id: str) -> dict | JSONResponse:
         scheduled 为本轮改写指纹、将被强制重建的文档数。
     """
     try:
-        documents = postgres_client.get_documents_by_kb(kb_id)
+        documents = document_ledger.get_documents_by_kb(kb_id)
         scheduled = 0
         for document in documents:
             if document.get("status") == "deleted" or not document.get("etag"):
                 continue
-            postgres_client.update_document_etag(document["id"], REINDEX_ETAG)
+            document_ledger.update_document_etag(document["id"], REINDEX_ETAG)
             scheduled += 1
     except Exception:
         logger.exception("====重建计划生成失败==: %s", kb_id)
-        return error(500, "重建计划生成失败，请检查 PostgreSQL 可用性")
+        return error(500, "重建计划生成失败，请检查 Milvus 可用性")
     sync_triggered = _trigger_sync(kb_id)
     return ok(
         {
@@ -491,26 +491,19 @@ def _validation_error_handler(
 
 
 def _prepare_runtime() -> None:
-    """启动期准备：账本库/表与 Milvus 集合就绪（fail-fast）。
+    """启动期准备：Milvus 集合就绪（fail-fast）。
 
+    文档账本集合由 ``document_ledger`` 在首次读写时惰性创建；
     连接失败让进程带着明确堆栈退出，避免管理端口开着却处处 500。
 
     Returns:
         None。
     Raises:
-        Exception: 账本初始化或 Milvus 连接失败时透传对应异常。
+        Exception: Milvus 连接或集合准备失败时透传对应异常。
     """
-    postgres_client.ensure_database()
-    postgres_client.ensure_tables()
     vector_store.connect()
     vector_store.create_collection_if_not_exists()
-    logger.info(
-        "====管理接口运行时就绪==: 账本 %s@%s:%s，集合 %s",
-        config.PG_DATABASE,
-        config.PG_HOST,
-        config.PG_PORT,
-        config.MILVUS_COLLECTION_NAME,
-    )
+    logger.info("====管理接口运行时就绪==: 集合 %s", config.MILVUS_COLLECTION_NAME)
 
 
 @asynccontextmanager
