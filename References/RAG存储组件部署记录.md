@@ -236,7 +236,7 @@ docker compose config --quiet
 | --- | --- | --- |
 | 数据库 | `rag` | rag-servers 专属库，手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务） |
 | Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；2026-12-15 重建为 AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
-| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；2026-12-15 索引改为 AUTOINDEX + IP（原 FLAT），标量索引 `model_id`、`element_type`；507 行 |
+| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；2026-12-15 索引改为 AUTOINDEX + IP（原 FLAT），标量索引 `model_id`、`element_type`；只入 `indexed_element_types`（rule/action/function）三类，2026-12-15 同步后 **96 行**（规则 59 + 动作 22 + 函数 15） |
 | Collection | `rag_ontology_ledger` | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；2026-12-15 联调后 1 行 |
 | Collection | `rag_document_ledger` | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；2026-12-15 联调后 0 行 |
 

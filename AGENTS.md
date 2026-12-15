@@ -26,13 +26,13 @@ D:\Learning_materials\LLM_code\integrated_qa_system
 
 ## 2. 当前架构（分层与入口）
 
-> **定位（2026-12-15 用户明确）**：RAG 的核心是**本体知识库**——存本体里的对象、属性、关系（agent 忘记时来查），以及 action/function/规则（agent 用 search 查）；文档库（供应链国标 PDF）是另一类资料、不是核心。评估与改造优先照顾本体检索。
+> **定位（2026-12-15 用户明确）**：RAG 的核心是**本体知识库**，且**只入规则、动作、函数**（业务定义复杂、数量多）供语义检索取得完整信息；**实体、属性、关系不入 RAG**（精确查询/清单走数据库或平台）；RAG 只做知识补充、不做枚举清单。文档库（供应链国标 PDF）是另一类资料、不是核心。评估与改造优先照顾本体检索。
 
 ```
 api/admin.py（管理接口 :8001，含 api/ontology.py 本体端点）、mcp_server.py（MCP 门面 :8800）
         ↓                                                        ↓
 core/rag_system.py      文档库检索编排：策略选择 → 召回调度 → records 组装
-ontology/retriever.py   本体检索编排：过滤 → 混合召回（服务端按 parent_id 分组） → 融合分排序
+ontology/retriever.py   本体检索编排：过滤 → 混合召回 → 融合分排序
         ↓                                                        ↓
 core/searcher.py        检索力学              ontology/store.py（本体集合存储层，MilvusClient）
         ↓                                 ↓
@@ -47,13 +47,13 @@ ontology/indexer.py     本体同步编排（逐 PROJECT_IDS 项目）：平台�
                         → 分批编码 → 写 Milvus → 写 Milvus 账本（全量替换，无事务：失败先标记再抛出）
 ```
 
-- **对外检索只走 MCP 门面**（`mcp_server.py`，7 工具）：本体知识库 3 个（核心：`search_ontology` / `list_ontology_elements` / `get_ontology_element`，均带可选 `project_id` 参数，缺省范围 = `[ontology] project_ids` 全部项目）+ 文档库 4 个（`search_knowledge` / `list_documents` / `get_document_status` / `health`）。Dify `/retrieval` 外部知识库协议层已于 2026-08-27 撤除，连带清理了 `[app] port/api_key` 与 `RAG_API_KEY`。
+- **对外检索只走 MCP 门面**（`mcp_server.py`，5 工具）：本体知识库 1 个（核心：`search_ontology`，语义检索规则/动作/函数，可选 `element_type`（只接受已入库类型）与 `project_id`，缺省范围 = `[ontology] project_ids` 全部项目；返回含 `content` 可读全文与 `payload` 完整定义）+ 文档库 4 个（`search_knowledge` / `list_documents` / `get_document_status` / `health`）。本体标量查询工具已撤（`list_ontology_elements`/`get_ontology_element` 不在 MCP 工具面；元素列举/详情只在管理端点 `/api/ontology/elements` 供运维）。Dify `/retrieval` 外部知识库协议层已于 2026-08-27 撤除，连带清理了 `[app] port/api_key` 与 `RAG_API_KEY`。
 - 三个入口进程：`mcp_server.py`（stdio/sse/streamable-http）、`api/admin.py`（知识库/文档运维 + 本体元数据运维，鉴权密钥 `RAG_ADMIN_API_KEY`，为空 fail-closed；信封与鉴权判定在 `api/envelope.py`）、`core/sync_service.py`（30s 轮询 + admin 触发式同步）。本体元数据没有轮询同步，只经 `POST /api/ontology/sync` 触发（逐项目同步）。
-- 测试：`uv run pytest`（当前 509 项全绿；全部用替身，不连真实服务）。
+- 测试：`uv run pytest`（当前 510 项全绿；全部用替身，不连真实服务）。
 
 ## 3. 已确定的关键技术决策
 
-- **向量库**：Milvus standalone v3.0.7（`192.168.1.150:19530`，库 `rag`；2026-12-14 由 v2.4.17 全新替换），配套 SDK pymilvus 3.0.4（`pyproject.toml` 约束 `>=3.0.4`；已全迁 `MilvusClient`，不再锁 `<3.1` 上界）；四个集合：`rag_chunks`（文档分块）、`rag_ontology`（本体元素）、`rag_ontology_ledger`（本体模型账本，每项目一行）、`rag_document_ledger`（文档库账本，文档行与知识库行用 `kind` 区分）。全部读写检索统一走 `MilvusClient`；稠密索引固定 `AUTOINDEX`（度量 `metric_type` 可配，默认 IP）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`knowledge_id`/`doc_id`（文档库）与 `model_id`/`element_type`（本体）标量 `INVERTED`；检索按 `parent_id` 用 Milvus 服务端 `group_by_field` 分组（每父块 1 条）；无 ORM、无索引调参项（`[retrieval]` 里 dense_index_type/ivf_*/pq_*/hnsw_*/index_mismatch_action 等已删）。
+- **向量库**：Milvus standalone v3.0.7（`192.168.1.150:19530`，库 `rag`；2026-12-14 由 v2.4.17 全新替换），配套 SDK pymilvus 3.0.4（`pyproject.toml` 约束 `>=3.0.4`；已全迁 `MilvusClient`，不再锁 `<3.1` 上界）；四个集合：`rag_chunks`（文档分块）、`rag_ontology`（本体元素）、`rag_ontology_ledger`（本体模型账本，每项目一行）、`rag_document_ledger`（文档库账本，文档行与知识库行用 `kind` 区分）。全部读写检索统一走 `MilvusClient`；稠密索引固定 `AUTOINDEX`（度量 `metric_type` 可配，默认 IP）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`knowledge_id`/`doc_id`（文档库）与 `model_id`/`element_type`（本体）标量 `INVERTED`；文档库检索按 `parent_id` 用 Milvus 服务端 `group_by_field` 分组（每父块 1 条）；无 ORM、无索引调参项（`[retrieval]` 里 dense_index_type/ivf_*/pq_*/hnsw_*/index_mismatch_action 等已删）。
 - **原始文件存储**：MinIO（`192.168.1.150:19000`，桶 `rag-docs`，对象键 `{knowledge_id}/{doc_id}/{文件名}`）。
 - **账本（2026-12-15 迁到 Milvus，PostgreSQL 已整体移除）**：文档库账本 `storage/document_ledger.py`（集合 `rag_document_ledger`，`kind=document` 每文档一行、`kind=knowledge` 每知识库一行）与本体账本 `ontology/ledger.py`（集合 `rag_ontology_ledger`，每项目一行）。Milvus 3.0.7 约束：集合必须带向量字段（账本一律带 2 维占位向量 `placeholder_vector`，固定 `[0.0, 0.0]`，FLAT+IP）；VARCHAR 按 UTF-8 字节计长度且不接受空值（缺失写空串）；没有事务、外键、主键外唯一约束——靠顺序写、失败标记、幂等覆盖、`upsert(partial_update=True)` 只写变更字段保证一致。账本读操作传 `consistency_level="Strong"`。`chunk_map` 已取消（分块信息在 `rag_chunks` 字段里）；`storage/postgres_*`、`psycopg2-binary`、`[postgres]` 配置已删除（150 的 `rag_meta` 库三张空表未删，共享实例由负责人决定）。`stable_doc_id` 在 `storage/doc_ids.py`。本体账本不存快照原文，只存快照哈希（`content_hash`）做变更检测。
 - **Embedding**：火山方舟 `doubao-embedding-vision-251215`（`https://ark.cn-beijing.volces.com/api/v3`，arkruntime SDK 多模态向量接口 `client.multimodal_embeddings.create`，稠密 1024 + 稀疏恒开；一次请求只处理一条文本、同时返回该条的稠密+稀疏向量，批量逐条并发 `max_workers`；客户端 L2 归一化后写入）。文档库与本体检索共用 `core/embedding_client.py`；单条查询编码走 LRU 缓存（`[embedding] query_cache_size`，默认 256，0=禁用；批量写入不缓存）。**没有重排层**（2026-12-15 去掉）：排序由 Milvus 混合检索融合分决定（默认 `rrf`（k=60）/ `weighted` 可配），归一化后 `score_source` 恒为 `fusion_normalized`。查询编码失败直接抛错（不静默返回空结果）；策略改写（HyDE/子查询/回溯）失败仍回退直接检索；子查询多路并发执行。
@@ -66,17 +66,17 @@ ontology/indexer.py     本体同步编排（逐 PROJECT_IDS 项目）：平台�
 - **依赖管理**：uv 项目（`pyproject.toml` + `uv.lock`，`.python-version` 锚 3.12，torch 2.5.1+cpu 走官方 CPU 源）；向量模型走火山方舟 SDK `arkruntime`；PostgreSQL 驱动与 `llama-index-core` 已移除；`base/hashing.py` 统一哈希实现；日常命令全部 `uv run`，见 README「快速开始」。
 - **本体知识库（核心）**（2026-12-14 新增、2026-12-15 真实联调通过，`rag-servers/ontology/` 包；配置速查见 README「1e」）：
   - **数据源**是本体管理平台的工作区模型接口 `getWorkspaceModel`（不是导出的 yaml）。平台根地址与**项目 ID 列表**（`[ontology] project_ids`，逗号分隔，支持多个项目；旧键 `project_id` 单值兼容）配在 `config.ini [ontology]`，是必填业务值、代码无默认值；接口令牌在 `.env RAG_METADATA_API_TOKEN`（登录态 JWT，12 小时左右过期，过期需换），配置期不校验，同步时缺失即鉴权失败。
-  - **检索单元**：实体、属性、关系、规则、动作、算法、函数七类元素各成一个单元，标识 `<项目ID>:<元素类型>:<引用码>`，属性单元的父元素是所属实体。可读全文必须包含定义的**全部字段**——未专门渲染的字段与嵌套结构（步骤配置、各类映射项、条件树）里的未知字段都保真输出（`element_text_extra.py` 负责未知键保真）；载荷另存完整定义与反向关联。停用元素照常入库，默认检索过滤。
-  - **存储**：Milvus 元素集合 `rag_ontology`（稠密 `AUTOINDEX` + config 度量（IP）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`model_id`/`element_type` 标量 INVERTED；字段或索引与定义/配置不一致时拒绝服务并提示删除集合重建）+ Milvus 账本集合 `rag_ontology_ledger`（每项目一行：修订号、状态、快照哈希 `content_hash`、错误信息，不存快照原文）。两者都带 2 维占位向量；元素集合里存可读全文与编码文本，精确查询（列举/取元素）走元素集合标量查询、不依赖向量库（`OntologyLedger` 跨项目查询：不传 `project_id` 时跨全部项目，`ref_code` 重复报歧义）。Milvus VARCHAR 长度上限按 **UTF-8 字节**计、不接受空值。
+  - **入库范围**（用户 2026-12-15 确认）：**只入规则（rule）、动作（action）、函数（function）**——由 `[ontology] indexed_element_types`（必填，七类全集内校验）配置驱动；`algorithm` 默认不纳入（改配置可加）；**实体、属性、关系不入 RAG**（精确查询/清单走数据库或平台）。同步仍解析并校验完整工作区模型（引用完整性看全量），单元化后按配置过滤。真实库约 96 行（规则 59 + 动作 22 + 函数 15）。
+  - **检索单元**：标识 `<项目ID>:<元素类型>:<引用码>`（每元素一个单元、不切分，`parent_id` 为自身）。可读全文必须包含定义的**全部字段**——未专门渲染的字段与嵌套结构（步骤配置、各类映射项、条件树）里的未知字段都保真输出（`element_text_extra.py` 负责未知键保真）；引用目标的名称已在可读全文里带出；载荷另存完整定义与反向关联。停用元素照常入库，默认检索过滤。
+  - **存储**：Milvus 元素集合 `rag_ontology`（稠密 `AUTOINDEX` + config 度量（IP）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`model_id`/`element_type` 标量 INVERTED；字段或索引与定义/配置不一致时拒绝服务并提示删除集合重建）+ Milvus 账本集合 `rag_ontology_ledger`（每项目一行：修订号、状态、快照哈希 `content_hash`、错误信息，不存快照原文）。两者都带 2 维占位向量；元素集合里存可读全文与编码文本（`element_count` 记实际入库数）；管理端点的元素列举/详情走元素集合标量查询、不依赖账本（`OntologyLedger` 跨项目查询：不传 `project_id` 时跨全部项目，`ref_code` 重复报歧义）。Milvus VARCHAR 长度上限按 **UTF-8 字节**计、不接受空值。
   - **同步**（`ontology/indexer.py`）：逐 `PROJECT_IDS` 项目执行；全量替换；账本行的 `content_hash` 做变更检测（画布坐标 `position` 不参与，拖动元素不触发重建）；引用完整性校验的错误拒绝入库、警告只知会；单项目失败只在项目账本标记失败并继续其它项目（单项目部署失败仍原样抛出）；编码按 `[ontology] encode_batch_size` 分批（每批条数，豆包逐条请求并发 8）。元素契约校验在 `ontology/element_contract.py`。账本集合与元素集合均经 `MilvusClient` 访问，读操作强一致。
-  - **检索**：混合召回的融合参数与文档库共用 `[retrieval]` 段（默认 `rrf`）；默认过滤 `model_id in [全部配置项目]`，可传 `project_id` 限定单个；`group_by_field="parent_id"` 服务端按父元素去重后按融合分排序归一化（`score_source` 恒为 `fusion_normalized`，无重排层）。MCP 三工具与 `/api/ontology/*` 均已带 `project_id`；`/api/ontology/model` 返回 `{projects, count}`（可带 `project_id` 单项目项）。
+  - **检索**：混合召回的融合参数与文档库共用 `[retrieval]` 段（默认 `rrf`）；默认过滤 `model_id in [全部配置项目]`，可传 `project_id` 限定单个；`element_type` 校验只接受已入库类型；不再按父元素分组（这三类 `parent_id` 为自身）；按融合分排序归一化（`score_source` 恒为 `fusion_normalized`，无重排层）。**MCP 只有 `search_ontology`**（`list_ontology_elements` / `get_ontology_element` 已撤）；管理端点 `/api/ontology/*` 保留并带 `project_id`；`/api/ontology/model` 返回 `{projects, count}`（可带 `project_id` 单项目项）。
 
 ## 4. 已知缺口（改到相关文件时优先考虑）
 
-- **检索质量观察**（2026-12-15）：真实库 507 个单元里属性占 360 个，语义检索结果里属性占比偏高；是否调整（属性全文带所属实体与描述／降低稀疏权重／MCP 按元素类型过滤）按「先评估、再调参」处理（建评估集 + RAGAS 对比）。本体是核心定位，优先处理。
 - **账本无事务/外键/唯一约束**（Milvus 3.0.7 实测）：一致性靠顺序写、失败标记、幂等覆盖（同主键 upsert）与 `upsert(partial_update=True)` 只写变更字段保证；本体同步逐项目执行、单项目失败先标记失败再继续；文档状态机语义与旧 PG 账本一致。
 - 过程溯源（策略/改写文本/两路召回明细/阈值淘汰名单）仅有汇总日志，尚不可查——评估与改造方案见 `References/检索链路可溯源性评估.md`；本体检索同样只有汇总日志。
-- 改 `tests/test_admin_api.py`（298 纯代码行）、`ontology/element_text_rule.py`（297）、`ontology/validate.py`（296）、`mcp_server.py`（291）、`tests/ontology_ledger_fakes.py`（290）、`storage/document_ledger.py`（286）之前先拆分，贴近单文件 300 行上限。
+- 改 `tests/test_admin_api.py`（298 纯代码行）、`ontology/element_text_rule.py`（297）、`ontology/validate.py`（296）、`tests/ontology_ledger_fakes.py`（291）、`storage/document_ledger.py`（286）、`ontology/indexer.py`（278）、`ontology/element_text.py`（278）之前先拆分，贴近单文件 300 行上限。
 - 分块自适应（单父块短文档降级为通用单层）与分段摘要增强（摘要行）方案已在对话中给出、**尚未实施**（文档库增强，优先级低于核心本体检索；需要时再排）。
 
 ## 5. 关键文档索引
