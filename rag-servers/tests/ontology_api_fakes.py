@@ -1,8 +1,8 @@
 """本体管理端点测试的共享替身与装配辅助（不连真实服务）。
 
 主要 Input：预设的模型账本行、模型行列表、元素行、单元素与统一故障异常。
-主要 Output：可被 test_ontology_api 复用的 _StubLedger / _StubIndexer
-替身、鉴权头与注入辅助、模型行 / 元素行工厂与端点清单。
+主要 Output：可被 test_ontology_api 复用的 _StubLedger / _StubIndexer /
+_StubStore 替身、鉴权头与注入辅助、模型行 / 元素行工厂与端点清单。
 
 替身只记录调用参数并按预设返回（list_elements 模拟项目 / 类型 / 停用
 过滤），不做业务判断；全部数据为假值（真实平台地址与项目 ID 只进
@@ -11,12 +11,14 @@ config.ini，不出现在代码中）。
 
 import api.ontology as ontology_mod
 
-# _ENDPOINTS：四个本体端点的方法与路径（鉴权与可达性用例共用）。
+# _ENDPOINTS：全部本体端点的方法与路径（鉴权与可达性用例共用）；
+# DELETE 清理端点用不在配置内的假项目 ID（在用项目会被 409 拒绝）。
 _ENDPOINTS = (
     ("post", "/api/ontology/sync"),
     ("get", "/api/ontology/model"),
     ("get", "/api/ontology/elements"),
     ("get", "/api/ontology/elements/ref-1"),
+    ("delete", "/api/ontology/projects/removed-project"),
 )
 
 
@@ -43,6 +45,7 @@ class _StubLedger:
         self.list_models_calls = 0        # list_models 调用次数
         self.list_calls = []              # list_elements 收到的 (project_id, type, disabled)
         self.element_calls = []           # get_element 收到的 (project_id, ref_code)
+        self.delete_model_calls = []      # delete_model 收到的 model_id 列表
 
     def get_model(self, model_id):
         self.model_calls.append(model_id)
@@ -78,6 +81,33 @@ class _StubLedger:
         if self.exc is not None:
             raise self.exc
         return self.element
+
+    def delete_model(self, model_id):
+        """记录账本行删除入参；统一异常生效时抛出。"""
+        self.delete_model_calls.append(model_id)
+        if self.exc is not None:
+            raise self.exc
+
+
+class _StubStore:
+    """OntologyStore 替身：记录 drop_collection 入参并按预设返回或抛异常。"""
+
+    def __init__(self, dropped=True, exc=None):
+        """按用例需要预设 drop 行为。
+
+        Args:
+            dropped: drop_collection 的预设返回（True = 集合存在并删除）。
+            exc: 非空时 drop_collection 抛出该异常（模拟 Milvus 故障）。
+        """
+        self.dropped = dropped  # drop_collection 的预设返回
+        self.exc = exc          # 统一故障异常（非空即抛）
+        self.drop_calls = []    # drop_collection 收到的项目 ID 列表
+
+    def drop_collection(self, project_id):
+        self.drop_calls.append(project_id)
+        if self.exc is not None:
+            raise self.exc
+        return self.dropped
 
 
 class _StubIndexer:
@@ -130,6 +160,16 @@ def _install_indexer(monkeypatch, indexer: _StubIndexer) -> None:
     monkeypatch.setattr(ontology_mod, "_get_indexer", lambda: indexer)
 
 
+def _install_store(monkeypatch, store: _StubStore) -> None:
+    """把存储层替身注入本体路由模块（项目清理端点用）。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+        store: 待注入的替身实例。
+    """
+    monkeypatch.setattr(ontology_mod, "_get_store", lambda: store)
+
+
 def _model_row(**overrides) -> dict:
     """构造一份本体模型账本行（假平台地址，字段可覆盖）。
 
@@ -174,14 +214,3 @@ def _element_row(ref_code: str, **overrides) -> dict:
         "payload": {"refCode": ref_code},
         "content_hash": "hash-element",
     } | overrides
-
-
-# _ENDPOINTS：四个本体端点的方法与路径（鉴权与可达性用例共用）。
-_ENDPOINTS = (
-    ("post", "/api/ontology/sync"),
-    ("get", "/api/ontology/model"),
-    ("get", "/api/ontology/elements"),
-    ("get", "/api/ontology/elements/ref-1"),
-)
-
-

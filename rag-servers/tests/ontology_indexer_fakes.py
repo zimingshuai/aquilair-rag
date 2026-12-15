@@ -124,7 +124,9 @@ class FakeStack:
         self.get_model_args = None  # (model_id,) 最近一次账本查询参数
         self.get_model_ids = []  # get_model 收到的项目 ID（按序，多项目断言）
         self.fetched_project_ids = []  # fetch 收到的 project_id（按序）
+        self.ensured_project_ids = []  # ensure_collection 收到的项目 ID（按序）
         self.deleted_ids = []  # delete_by_model 收到的项目 ID
+        self.inserted_project_ids = []  # insert 收到的项目 ID（按序）
         self.inserted_rows = None  # 最近一次 insert 的行列表
         self.inserted_batches = []  # 每轮 insert 的行列表副本（按序累积）
         self.replaced = []  # 账本替换模型行调用记录（每项为 model_row 副本）
@@ -143,9 +145,10 @@ class FakeStack:
             return self.data_by_project[project_id]
         return self.data
 
-    def ensure_collection(self):
-        """store 角色：集合准备，字段/索引故障时抛错。"""
+    def ensure_collection(self, project_id=None):
+        """store 角色：按项目集合准备（记录项目 ID），字段/索引故障时抛错。"""
         self.call_log.append("ensure_collection")
+        self.ensured_project_ids.append(project_id)
         if self.ensure_error is not None:
             raise self.ensure_error
         return object()
@@ -157,9 +160,10 @@ class FakeStack:
         if self.delete_error is not None:
             raise self.delete_error
 
-    def insert(self, rows):
-        """store 角色：记录写入行（副本）后按预设抛错或返回条数。"""
+    def insert(self, project_id, rows):
+        """store 角色：写入该项目集合（记录项目 ID 与行副本）后按预设抛错。"""
         self.call_log.append("insert")
+        self.inserted_project_ids.append(project_id)
         self.inserted_rows = [dict(row) for row in rows]
         # inserted_batches：每轮写入行的副本按序累积（多项目断言各项目行）。
         self.inserted_batches.append([dict(row) for row in rows])

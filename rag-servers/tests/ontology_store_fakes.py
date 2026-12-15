@@ -19,14 +19,16 @@ from ontology.schema import (
     SCALAR_INDEXED_FIELDS,
     SCALAR_INDEX_TYPE,
     build_ontology_fields,
+    project_collection_name,
 )
 from ontology.store import OntologyStore
 
 
 # ===========一、共享常量==========
-# STORE_PARAMS：存储层构造参数（替身环境示例值，非生产配置）。
+# STORE_PARAMS：存储层构造参数（替身环境示例值，非生产配置；集合只给前缀，
+# 实际集合名经 collection_name_for 按项目派生）。
 STORE_PARAMS = {
-    "collection_name": "ontology_elements_test",
+    "collection_prefix": "ontology_elements_test",
     "database_name": "ontology_db_test",
     "metric_type": "IP",
     "fusion_strategy": "rrf",
@@ -34,6 +36,10 @@ STORE_PARAMS = {
     "sparse_weight": 0.3,
     "rrf_k": 60,
 }
+# STORE_PROJECT_ID：store 层测试用的本体项目 ID（全零 UUID 假值）。
+STORE_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
+# STORE_COLLECTION：STORE_PROJECT_ID 对应的项目集合名（生产同一来源派生）。
+STORE_COLLECTION = project_collection_name(STORE_PARAMS["collection_prefix"], STORE_PROJECT_ID)
 # REQUIRED_FIELD_NAMES：期望集合字段全集（结构字段 + 业务定义字段）。
 REQUIRED_FIELD_NAMES = {"id", "dense_vector", "sparse_vector", "timestamp", *DEFINITION_FIELDS}
 # EXPECTED_INDEXED_FIELDS：建表时应建索引的字段全集（BOOL 字段 enabled 不建）。
@@ -147,6 +153,7 @@ class FakeMilvusClient:
         self.loaded: list[str] = []
         self.inserted: list[list[dict]] = []
         self.deleted: list[str] = []
+        self.dropped: list[str] = []
         self.query_rows = list(query_rows or [])
         self.queried: dict | None = None
 
@@ -298,6 +305,17 @@ class FakeMilvusClient:
         """
         self.deleted.append(filter)
         return {}
+
+    def drop_collection(self, collection_name: str) -> None:
+        """记录删除的集合并把存在性置为 False（幂等清理用例）。
+
+        Args:
+            collection_name: 集合名。
+        Returns:
+            None。
+        """
+        self.dropped.append(collection_name)
+        self._exists = False
 
     def query(self, collection_name: str, filter: str = "", output_fields=None, **kwargs):
         """记录查询参数并返回预设行。

@@ -52,7 +52,7 @@ class _StubRetriever:
             element_types: 元素类型过滤列表。
             include_disabled: 是否包含停用元素。
             score_threshold: 分数阈值。
-            project_id: 项目过滤（None = 全部配置项目）。
+            project_id: 项目过滤（None = 默认项目）。
         Returns:
             预设 records 列表（浅拷贝）。
         """
@@ -128,7 +128,7 @@ def test_search_ontology_passes_params_and_structure(stub_retriever) -> None:
     assert captured["element_types"] == ["action"]
     assert captured["include_disabled"] is True
     assert captured["score_threshold"] == 0.5
-    assert result["model_id"] == mcp_server.ontology_config.PROJECT_ID
+    assert result["model_id"] == mcp_server.ontology_config.DEFAULT_PROJECT_ID
     assert result["query"] == "  出库动作做什么  "
     assert result["count"] == 1
     assert result["elements"] == [_ontology_record()]
@@ -270,10 +270,12 @@ def test_import_does_not_construct_retriever() -> None:
 
 
 def test_health_and_instructions_cover_search_ontology() -> None:
-    """验证 health 回显 5 个工具名、instructions 提及 search_ontology。
+    """验证 health 回显 5 个工具名、instructions 提及单项目检索与默认项目。
 
+    Args:
+        无。
     Returns:
-        None；工具清单缺失或全局说明未更新即失败。
+        None；工具清单缺失、全局说明未更新或缺默认项目/可选项目即失败。
     """
     result = mcp_server.health()
     assert result["tools"] == [
@@ -284,11 +286,17 @@ def test_health_and_instructions_cover_search_ontology() -> None:
         "search_ontology",
     ]
     assert len(result["tools"]) == 5
-    assert "search_ontology" in mcp_server.mcp.instructions
+    instructions = mcp_server.mcp.instructions
+    assert "search_ontology" in instructions
+    # 单项目检索语义：默认项目 ID 与可选项目列表动态拼入全局说明。
+    config = mcp_server.ontology_config
+    assert config.DEFAULT_PROJECT_ID in instructions
+    for project_id in config.PROJECT_IDS:
+        assert project_id in instructions
     # 已撤工具不再出现在工具清单与全局说明中（防复活回归）。
     for removed in ("list_ontology_elements", "get_ontology_element"):
         assert removed not in result["tools"]
-        assert removed not in mcp_server.mcp.instructions
+        assert removed not in instructions
 
 
 # ===========四、project_id 维度（多项目支持）==========

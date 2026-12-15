@@ -2,9 +2,11 @@
 
 主要 Input：注入替身的 ``OntologyRetriever``（store/embedder/ledger
 全替身）与 tmp_path 写出的最小 INI 配置（假值地址与项目 ID）。
-主要 Output：过滤表达式拼接与转义、参数校验、未入库类型拒绝且不传
-服务端分组字段、融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、
-list_elements 过滤与 get_element 透传的断言结果。
+主要 Output：过滤表达式拼接与转义（语义检索恒为单项目等值子句）、
+参数校验、未入库类型拒绝且不传服务端分组字段、融合分数契约、阈值与
+top_k 裁剪、集合初始化幂等、list_elements 过滤与 get_element 透传的
+断言结果。项目维度（默认项目 / 显式项目 / 非法项目）的用例见
+``test_ontology_retriever_project.py``。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -20,12 +22,8 @@ from ontology.retriever import OntologyRetriever
 # MOCK_BASE_URL / MOCK_PROJECT_ID：测试用假值（非真实服务与真实项目）。
 MOCK_BASE_URL = "https://ontology-mock.example.com/metadata"
 MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
-# MOCK_PROJECT_ID_2：多项目用例的第二个项目 ID（假值）。
+# MOCK_PROJECT_ID_2：多项目用例的第二个项目 ID（假值，用例见 project 文件）。
 MOCK_PROJECT_ID_2 = "11111111-1111-1111-1111-111111111111"
-# ALL_PROJECTS_IN：未指定 project_id 时期望的 model_id in 表达式（全部配置项目）。
-ALL_PROJECTS_IN = f'["{MOCK_PROJECT_ID}", "{MOCK_PROJECT_ID_2}"]'
-# SINGLE_PROJECT_IN：单项目配置未指定 project_id 时的 in 表达式。
-SINGLE_PROJECT_IN = f'["{MOCK_PROJECT_ID}"]' 
 # MOCK_DENSE / MOCK_SPARSE：编码替身返回的固定稠密与稀疏向量。
 MOCK_DENSE = [0.1, 0.2]
 MOCK_SPARSE = {7: 0.3}
@@ -36,19 +34,22 @@ RECORD_FIELDS = {"element_id", "model_id", "element_type", "ref_code", "name", "
 
 # ===========二、替身与辅助==========
 class FakeStore:
-    """Milvus 存储替身：记录集合初始化与检索参数，返回预设命中。"""
+    """Milvus 存储替身：记录按项目集合的初始化与检索参数，返回预设命中。"""
 
     def __init__(self, hits=None) -> None:
         self.hits = hits or []  # 预设命中列表
         self.ensure_calls = 0  # ensure_collection 调用次数
+        self.ensure_project_ids = []  # ensure_collection 收到的项目 ID（按序）
         self.search_args = None  # 最近一次 search 的参数快照
 
-    def ensure_collection(self):
+    def ensure_collection(self, project_id=None):
         self.ensure_calls += 1
+        self.ensure_project_ids.append(project_id)
         return object()
 
-    def search(self, dense_vec, sparse_vec, limit, expr=None, group_by_field=None):
+    def search(self, project_id, dense_vec, sparse_vec, limit, expr=None, group_by_field=None):
         self.search_args = {
+            "project_id": project_id,
             "dense": dense_vec,
             "sparse": sparse_vec,
             "limit": limit,
@@ -75,8 +76,8 @@ class FakeLedger:
     def __init__(self, rows=None, element=None) -> None:
         self.rows = rows or []  # list_elements 预设行
         self.element = element  # get_element 预设返回（None 表示未命中）
-        self.list_args = None  # (model_id, element_type, include_disabled)
-        self.get_args = None  # (model_id, ref_code)
+        self.list_args = None  # (project_id, element_type, include_disabled)
+        self.get_args = None  # (project_id, ref_code)
 
     def list_elements(self, project_id=None, element_type=None, include_disabled=False):
         self.list_args = (project_id, element_type, include_disabled)
@@ -87,7 +88,8 @@ class FakeLedger:
         return self.element
 
 
-def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
+def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None,
+               default_project_id=None) -> str:
     """写出临时 INI 配置（假值必填项；入库元素类型写当前部署取值）。
 
     Args:
@@ -95,6 +97,8 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
         project_id: ``project_id``（旧键，单项目）行取值（可含双引号测转义）。
         project_ids: ``project_ids``（新键，逗号分隔）行取值；非 None 时
             优先写新键并省略旧键。
+        default_project_id: ``default_project_id`` 行取值；None 时不写
+            （配置缺省回退 project_ids 首项）。
     Returns:
         临时配置文件的绝对路径字符串。
     """
@@ -108,6 +112,8 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
     else:
         text += f"project_id = {project_id}\n"
     text += "indexed_element_types = rule,action,function\n"
+    if default_project_id is not None:
+        text += f"default_project_id = {default_project_id}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
@@ -138,7 +144,8 @@ def _hit(element_id, score, element_type="action", enabled=True) -> dict:
 
 
 def _retriever(tmp_path, store=None, embedder=None, ledger=None,
-               project_id=MOCK_PROJECT_ID, project_ids=None) -> OntologyRetriever:
+               project_id=MOCK_PROJECT_ID, project_ids=None,
+               default_project_id=None) -> OntologyRetriever:
     """构造全替身注入的被测编排器。
 
     Args:
@@ -146,10 +153,14 @@ def _retriever(tmp_path, store=None, embedder=None, ledger=None,
         store/embedder/ledger: 各依赖替身；None 时用默认替身。
         project_id: 配置里的项目 ID（假值，可含双引号）。
         project_ids: 配置里的项目 ID 列表（多项目用例）；None 时单项目。
+        default_project_id: 配置里的默认检索项目；None 时不写（回退首项）。
     Returns:
         ``OntologyRetriever`` 实例。
     """
-    config = OntologyConfig(_write_ini(tmp_path, project_id=project_id, project_ids=project_ids))
+    config = OntologyConfig(_write_ini(
+        tmp_path, project_id=project_id, project_ids=project_ids,
+        default_project_id=default_project_id,
+    ))
     return OntologyRetriever(
         config,
         store=store or FakeStore(),
@@ -160,7 +171,7 @@ def _retriever(tmp_path, store=None, embedder=None, ledger=None,
 
 # ===========三、过滤表达式==========
 def test_expr_full_three_clauses(tmp_path) -> None:
-    """验证项目隔离 + 类型 in 数组 + 启用状态三段以 and 拼接。
+    """验证默认项目等值 + 类型 in 数组 + 启用状态三段以 and 拼接。
 
     Args:
         tmp_path: pytest 临时目录。
@@ -169,9 +180,9 @@ def test_expr_full_three_clauses(tmp_path) -> None:
     """
     store = FakeStore()
     _retriever(tmp_path, store=store).search("查询", element_types=("action", "function"))
-    # 单项目配置未指定 project_id：范围 = 全部配置项目（model_id in [...]）。
+    # 单项目配置缺省检索默认项目（= 配置首项）：项目子句恒为等值。
     assert store.search_args["expr"] == (
-        f"model_id in {SINGLE_PROJECT_IN}"
+        f'model_id == "{MOCK_PROJECT_ID}"'
         ' and element_type in ["action", "function"]'
         " and enabled == true"
     )
@@ -187,8 +198,7 @@ def test_expr_escapes_project_id_quotes(tmp_path) -> None:
     """
     store = FakeStore()
     _retriever(tmp_path, store=store, project_id='proj"ject').search("查询")
-    # in 列表经 json_list 序列化：JSON 转义（反斜杠 + 双引号）与 Milvus 字面量一致。
-    assert store.search_args["expr"] == 'model_id in ["proj\\"ject"] and enabled == true'
+    assert store.search_args["expr"] == 'model_id == "proj\\"ject" and enabled == true'
 
 
 def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
@@ -201,7 +211,7 @@ def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
     """
     store = FakeStore()
     _retriever(tmp_path, store=store).search("查询", include_disabled=True)
-    assert store.search_args["expr"] == f"model_id in {SINGLE_PROJECT_IN}"
+    assert store.search_args["expr"] == f'model_id == "{MOCK_PROJECT_ID}"'
 
 
 # ===========四、参数校验==========
@@ -351,18 +361,19 @@ def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
 
 
 def test_ensure_collection_called_once_across_searches(tmp_path) -> None:
-    """验证多次检索集合初始化只在进程内执行一次。
+    """验证多次检索集合初始化只在进程内执行一次（单项目配置查首项）。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；重复初始化即失败。
+        None；重复初始化或项目不符即失败。
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
     retriever.search("第一问")
     retriever.search("第二问")
     assert store.ensure_calls == 1
+    assert store.ensure_project_ids == [MOCK_PROJECT_ID]
 
 
 # ===========六、分数口径==========
@@ -462,7 +473,8 @@ def test_list_elements_passes_args_and_trims_fields(tmp_path) -> None:
     items = _retriever(tmp_path, store=store, ledger=ledger).list_elements(
         element_type="action", include_disabled=True
     )
-    assert ledger.list_args == (None, "action", True)  # 未指定项目 = 全部配置项目
+    # None = 全部配置项目（账本逐项目集合查询聚合；管理/运维面语义）。
+    assert ledger.list_args == (None, "action", True)
     assert store.ensure_calls == 1
     assert items == [expected]
 
@@ -520,7 +532,8 @@ def test_get_element_passthrough(tmp_path) -> None:
     store = FakeStore()
     ledger = FakeLedger(element=element)
     result = _retriever(tmp_path, store=store, ledger=ledger).get_element("  FUNC_X  ")
-    assert ledger.get_args == (None, "FUNC_X")  # 未指定项目 = 跨项目查询
+    # None = 全部配置项目逐集合查询（账本歧义判定在账本层）。
+    assert ledger.get_args == (None, "FUNC_X")
     assert store.ensure_calls == 1
     assert result == element  # 原样透传，不裁剪字段
 
@@ -548,107 +561,3 @@ def test_get_element_blank_ref_code_raises(tmp_path) -> None:
     for blank in ("", "   "):
         with pytest.raises(ValueError, match="ref_code"):
             retriever.get_element(blank)
-
-
-# ===========九、多项目检索==========
-def test_search_multi_project_default_expr_covers_all(tmp_path) -> None:
-    """验证多项目配置未指定 project_id 时检索范围为全部配置项目。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；in 列表缺项目或顺序不符即失败。
-    """
-    store = FakeStore()
-    ledger = FakeLedger()
-    _retriever(
-        tmp_path,
-        store=store,
-        ledger=ledger,
-        project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询")
-    assert store.search_args["expr"] == f"model_id in {ALL_PROJECTS_IN} and enabled == true"
-
-
-def test_search_with_project_id_limits_expr(tmp_path) -> None:
-    """验证指定合法 project_id 时过滤表达式限定单项目。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；表达式仍为 in 列表或缺转义即失败。
-    """
-    store = FakeStore()
-    _retriever(
-        tmp_path,
-        store=store,
-        project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询", project_id=MOCK_PROJECT_ID_2)
-    assert store.search_args["expr"] == (
-        f'model_id == "{MOCK_PROJECT_ID_2}" and enabled == true'
-    )
-
-
-def test_search_with_invalid_project_id_raises(tmp_path) -> None:
-    """验证 project_id 不在配置列表时抛 ValueError 并列出可选项目。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；非法值穿透到编码或检索即失败。
-    """
-    embedder = FakeEmbedder()
-    store = FakeStore()
-    with pytest.raises(ValueError, match="project_id"):
-        _retriever(
-            tmp_path,
-            store=store,
-            embedder=embedder,
-            project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-        ).search("查询", project_id="not-configured")
-    assert embedder.texts is None  # 校验先于编码
-    assert store.search_args is None  # 校验先于检索
-
-
-def test_list_and_get_with_project_id_passthrough(tmp_path) -> None:
-    """验证 list_elements 与 get_element 的 project_id 校验与透传。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；非法值未拦截或合法值透传不符即失败。
-    """
-    ledger = FakeLedger(rows=[], element={"id": "x"})
-    retriever = _retriever(
-        tmp_path, ledger=ledger, project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}"
-    )
-    retriever.list_elements(project_id=MOCK_PROJECT_ID_2)
-    assert ledger.list_args == (MOCK_PROJECT_ID_2, None, False)
-    retriever.get_element("REF_A", project_id=MOCK_PROJECT_ID)
-    assert ledger.get_args == (MOCK_PROJECT_ID, "REF_A")
-    # 非法项目：list 与 get 都在触达账本前报错。
-    with pytest.raises(ValueError, match="project_id"):
-        retriever.list_elements(project_id="not-configured")
-    with pytest.raises(ValueError, match="project_id"):
-        retriever.get_element("REF_A", project_id="not-configured")
-
-
-def test_search_records_carry_model_id_from_hits(tmp_path) -> None:
-    """验证多项目命中的 records 携带来源项目 model_id。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；model_id 缺失或取值错误即失败。
-    """
-    # hits：两条命中（第一条来源主项目，第二条改写来源为第二项目）。
-    hits = [_hit("act_a", 0.8), _hit("act_b", 0.6)]
-    hits[1]["entity"]["model_id"] = MOCK_PROJECT_ID_2
-    records = _retriever(
-        tmp_path,
-        store=FakeStore(hits),
-        project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询", top_k=2)
-    assert [record["model_id"] for record in records] == [MOCK_PROJECT_ID, MOCK_PROJECT_ID_2]
-    assert records[0]["element_id"] == "act_a"
-    assert records[1]["ref_code"] == "ref_act_b"

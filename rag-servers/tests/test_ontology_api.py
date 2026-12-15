@@ -26,10 +26,12 @@ from ontology_api_fakes import (
     _ENDPOINTS,
     _StubIndexer,
     _StubLedger,
+    _StubStore,
     _auth_header,
     _element_row,
     _install_indexer,
     _install_ledger,
+    _install_store,
     _model_row,
 )
 
@@ -115,7 +117,7 @@ def test_fail_closed_when_admin_key_missing(client, monkeypatch) -> None:
 
 
 def test_correct_key_reaches_all_endpoints(client, monkeypatch, stub_thread) -> None:
-    """正确密钥下四个端点均可到达业务层并返回 code=0 信封。
+    """正确密钥下全部端点均可到达业务层并返回 code=0 信封。
 
     Args:
         client: 管理应用测试客户端夹具。
@@ -124,6 +126,7 @@ def test_correct_key_reaches_all_endpoints(client, monkeypatch, stub_thread) -> 
     """
     _install_ledger(monkeypatch, _StubLedger(model_row=_model_row(), element=_element_row("ref-1")))
     _install_indexer(monkeypatch, _StubIndexer())
+    _install_store(monkeypatch, _StubStore())
     for method, url in _ENDPOINTS:
         response = client.request(method.upper(), url, headers=_auth_header())
         assert response.status_code == 200, (method, url)
@@ -131,7 +134,7 @@ def test_correct_key_reaches_all_endpoints(client, monkeypatch, stub_thread) -> 
 
 
 def test_ontology_router_mounted_via_admin_app() -> None:
-    """create_admin_app 的 OpenAPI 路由表包含全部四个本体端点路径。"""
+    """create_admin_app 的 OpenAPI 路由表包含全部本体端点路径。"""
     # starlette 1.6 起 include_router 惰性展开，路由路径经 openapi() 读取。
     paths = set(create_admin_app().openapi()["paths"])
     assert {
@@ -139,6 +142,7 @@ def test_ontology_router_mounted_via_admin_app() -> None:
         "/api/ontology/model",
         "/api/ontology/elements",
         "/api/ontology/elements/{ref_code}",
+        "/api/ontology/projects/{project_id}",
     } <= paths
 
 

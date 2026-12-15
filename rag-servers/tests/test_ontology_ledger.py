@@ -22,7 +22,6 @@ from ontology.ledger import (
 )
 from ontology.schema import build_ontology_fields
 from ontology_ledger_fakes import (
-    ELEMENT_COLLECTION,
     LEDGER_COLLECTION,
     MOCK_BASE_URL,
     MOCK_PROJECT_ID,
@@ -30,6 +29,7 @@ from ontology_ledger_fakes import (
     build_element_row,
     build_model,
     build_model_row,
+    element_collection,
     make_ledger,
     seed_collection,
 )
@@ -56,11 +56,11 @@ def _ontology_element_schema():
     return schema
 
 
-def _seed_elements(client, rows=(), loaded: bool = True) -> None:
-    """把预置元素行写入替身元素集合。"""
+def _seed_elements(client, rows=(), loaded: bool = True, collection: str | None = None) -> None:
+    """把预置元素行写入替身元素集合（缺省主项目的独立集合）。"""
     seed_collection(
         client,
-        ELEMENT_COLLECTION,
+        collection or element_collection(MOCK_PROJECT_ID),
         _ontology_element_schema(),
         list(rows),
         loaded=loaded,
@@ -309,6 +309,46 @@ def test_mark_failed_preserves_existing_fields_and_truncates_error(tmp_path) -> 
     assert row["updated_at"] != original["updated_at"]
 
 
+# ===========三 A、账本行删除（项目下线清理）==========
+def test_delete_model_removes_row_from_ledger(tmp_path, caplog) -> None:
+    """delete_model 按主键等值表达式删除账本行：行内数据随之消失。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        caplog: pytest 日志捕获夹具。
+    Returns:
+        None；删除调用未发生、表达式不符或行仍可读到即失败。
+    """
+    ledger, client, _ = make_ledger(tmp_path)
+    seed_collection(
+        client,
+        LEDGER_COLLECTION,
+        CollectionSchema(build_ledger_fields()),
+        [build_model_row()],
+    )
+    ledger.delete_model(MOCK_PROJECT_ID)
+    # 删除调用落在共享账本集合，表达式为转义后的主键等值过滤。
+    assert client.delete_calls[-1]["collection_name"] == LEDGER_COLLECTION
+    assert client.delete_calls[-1]["filter"] == f'id == "{MOCK_PROJECT_ID}"'
+    # 行已从替身集合移除：查询返回 None。
+    assert ledger.get_model(MOCK_PROJECT_ID) is None
+    assert "====本体模型账本行删除==" in caplog.text
+
+
+def test_delete_model_is_idempotent_when_row_missing(tmp_path) -> None:
+    """账本行不存在时 delete_model 无效果也不报错（幂等清理）。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；删除空行抛错即失败。
+    """
+    ledger, client, _ = make_ledger(tmp_path)
+    ledger.delete_model("never-synced-project")
+    assert client.delete_calls[-1]["filter"] == 'id == "never-synced-project"'
+    assert ledger.get_model("never-synced-project") is None
+
+
 # ===========四、元素精确查询==========
 @pytest.mark.parametrize(
     ("element_type", "include_disabled", "expected_ids", "expected_filter"),
@@ -350,7 +390,7 @@ def test_list_elements_filter_combinations_sort_and_fields(
     assert call["filter"] == expected_filter
     assert call["batch_size"] == 1000
     assert call["output_fields"] == list(ELEMENT_OUTPUT_FIELDS)
-    assert client.load_calls[-1] == ELEMENT_COLLECTION
+    assert client.load_calls[-1] == element_collection(MOCK_PROJECT_ID)
 
 
 def test_list_elements_escapes_special_characters(tmp_path) -> None:
@@ -367,6 +407,7 @@ def test_list_elements_escapes_special_characters(tmp_path) -> None:
     _seed_elements(
         client,
         [build_element_row("special", model_id=project_id, element_type=element_type)],
+        collection=element_collection(project_id),
     )
     rows = ledger.list_elements(project_id, element_type=element_type, include_disabled=True)
     assert [row["id"] for row in rows] == ["special"]
@@ -411,4 +452,4 @@ def test_element_collection_missing_raises(tmp_path, action) -> None:
             ledger.list_elements(MOCK_PROJECT_ID)
         else:
             ledger.get_element(MOCK_PROJECT_ID, "any")
-    assert not client.has_collection(ELEMENT_COLLECTION)
+    assert not client.has_collection(element_collection(MOCK_PROJECT_ID))

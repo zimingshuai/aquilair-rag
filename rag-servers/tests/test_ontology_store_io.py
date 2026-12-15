@@ -9,7 +9,9 @@
 import ontology.store as store_module
 from ontology.schema import ONTOLOGY_OUTPUT_FIELDS
 from ontology_store_fakes import (
+    STORE_COLLECTION,
     STORE_PARAMS,
+    STORE_PROJECT_ID,
     _consistent_index_details,
     _patch_env,
 )
@@ -23,7 +25,7 @@ def test_insert_empty_rows_returns_zero_without_touching_client() -> None:
         None；断言失败说明空写入会产生多余的 Milvus 交互。
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
-    assert store.insert([]) == 0
+    assert store.insert(STORE_PROJECT_ID, []) == 0
     assert fake_client.inserted == []
 
 
@@ -35,7 +37,7 @@ def test_insert_writes_rows_via_client() -> None:
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
     rows = [{"id": "proj-1:entity:e1", "model_id": "proj-1"}]
-    assert store.insert(rows) == 1
+    assert store.insert(STORE_PROJECT_ID, rows) == 1
     assert fake_client.inserted == [rows]
 
 
@@ -61,7 +63,8 @@ def test_count_uses_server_count() -> None:
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
     # count_rows：query 返回的 count(*) 行（7 个实体）。
     fake_client.query_rows = [{"count(*)": 7}]
-    assert store.count() == 7
+    assert store.count(STORE_PROJECT_ID) == 7
+    assert fake_client.queried["collection_name"] == STORE_COLLECTION
     assert fake_client.queried["filter"] == ""
     assert fake_client.queried["output_fields"] == ["count(*)"]
 
@@ -93,12 +96,13 @@ def test_search_delegates_with_contract_params(monkeypatch) -> None:
 
     monkeypatch.setattr(store_module, "execute_hybrid_search", fake_execute)
     result = store.search(
+        STORE_PROJECT_ID,
         [0.1, 0.2], {3: 0.5}, 5, expr='element_type == "entity"', group_by_field="parent_id"
     )
     assert result is sentinel
     # client 与 collection_name 都随委托传递（MilvusClient 接口）。
     assert captured["client"] is fake_client
-    assert captured["collection_name"] == STORE_PARAMS["collection_name"]
+    assert captured["collection_name"] == STORE_COLLECTION
     assert captured["output_fields"] == ONTOLOGY_OUTPUT_FIELDS
     assert captured["metric_type"] == STORE_PARAMS["metric_type"]
     assert captured["fusion_strategy"] == STORE_PARAMS["fusion_strategy"]
@@ -136,7 +140,7 @@ def test_search_group_by_field_defaults_to_none(monkeypatch) -> None:
         return []
 
     monkeypatch.setattr(store_module, "execute_hybrid_search", fake_execute)
-    store.search([0.1], {1: 0.2}, 3)
+    store.search(STORE_PROJECT_ID, [0.1], {1: 0.2}, 3)
     assert captured["expr"] is None
     assert captured["limit"] == 3
     assert captured["group_by_field"] is None

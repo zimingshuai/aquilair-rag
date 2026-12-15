@@ -1,9 +1,11 @@
-"""验证本体元数据集合的字段定义与常量（纯结构断言，不连 Milvus）。
+"""验证本体元数据集合的字段定义、集合命名与常量（纯结构断言，不连 Milvus）。
 
-主要 Input：``ontology.schema`` 的字段描述构造函数与模块常量。
-主要 Output：字段名顺序、类型、长度、主键与输出字段白名单的验证结果。
+主要 Input：``ontology.schema`` 的字段描述构造函数、集合命名函数与模块常量。
+主要 Output：字段名顺序、类型、长度、主键、输出字段白名单与按项目独立
+集合名派生规则的验证结果。
 """
 
+import pytest
 from pymilvus import DataType, MilvusClient
 
 from core.vector_schema import DENSE_DIM
@@ -20,6 +22,7 @@ from ontology.schema import (
     REF_CODE_MAX_LENGTH,
     SEARCH_TEXT_MAX_LENGTH,
     build_ontology_fields,
+    project_collection_name,
 )
 
 
@@ -133,7 +136,70 @@ def test_fields_feed_milvus_schema() -> None:
     assert [field.name for field in primary_fields] == ["id"]
 
 
-# ===========三、常量契约断言==========
+# ===========四、按项目集合命名==========
+def test_project_collection_name_normalizes_uuid() -> None:
+    """验证 UUID 项目 ID 的 ``-`` 被替换为 ``_`` 后与前缀拼接。
+
+    Returns:
+        None；命名规则与规格示例不符即失败。
+    """
+    # project_id：带连字符的 UUID 形态项目 ID（假值）。
+    project_id = "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f"
+    assert project_collection_name("elements", project_id) == (
+        "elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f"
+    )
+
+
+def test_project_collection_name_keeps_legal_characters() -> None:
+    """验证已合规字符（字母/数字/下划线）原样保留。
+
+    Returns:
+        None；合法字符被误替换即失败。
+    """
+    assert project_collection_name("prefix", "abc_XYZ_012") == "prefix_abc_XYZ_012"
+
+
+@pytest.mark.parametrize(
+    "project_id",
+    ['proj"quote', "proj\\\\slash", "proj space", "项目", ""],
+    ids=["quote", "backslash", "space", "chinese", "empty"],
+)
+def test_project_collection_name_replaces_or_rejects_illegal(project_id) -> None:
+    """验证非法字符被替换为下划线后仍满足集合名约束（空 ID 同样可派生）。
+
+    Args:
+        project_id: 含非法字符（或空）的项目 ID。
+    Returns:
+        None；派生结果含集合名约束外字符即失败。
+    """
+    import re
+
+    name = project_collection_name("elements", project_id)
+    assert name.startswith("elements_")
+    assert re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+
+
+def test_project_collection_name_rejects_illegal_prefix() -> None:
+    """验证前缀不合规（数字开头）导致派生结果非法时抛 ValueError。
+
+    Returns:
+        None；非法派生结果未被拦截即失败。
+    """
+    with pytest.raises(ValueError, match="非法"):
+        project_collection_name("1elements", "00000000-0000-0000-0000-000000000000")
+
+
+def test_project_collection_name_rejects_empty_prefix() -> None:
+    """验证空前缀派生出 ``_<规范化项目ID>``（下划线开头）同样被拒绝。
+
+    Returns:
+        None；空前缀被静默接受即失败。
+    """
+    with pytest.raises(ValueError, match="非法"):
+        project_collection_name("", "00000000-0000-0000-0000-000000000000")
+
+
+# ===========五、常量契约断言==========
 def test_output_fields_are_defined_and_exclude_vectors() -> None:
     """验证输出字段白名单每个名字都在字段列表里，且不含编码用文本与向量。
 

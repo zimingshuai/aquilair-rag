@@ -64,7 +64,9 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
         [elements[2]["search_text"]],
     ]
     #   4. Milvus 行：元素字段 + 双向量 + 整数时间戳，行序与元素一致。
+    assert stack.ensured_project_ids == [MOCK_PROJECT_ID]  # 集合按项目独立准备
     assert stack.deleted_ids == [MOCK_PROJECT_ID]
+    assert stack.inserted_project_ids == [MOCK_PROJECT_ID]
     assert len(stack.inserted_rows) == 3
     for index, (row, element) in enumerate(zip(stack.inserted_rows, elements)):
         for key, value in element.items():
@@ -333,16 +335,11 @@ MULTI_PROJECT_IDS = f"{MOCK_PROJECT_ID},{PROJECT_B}"
 
 def _expected_one_cycle() -> list:
     """单项目完整入库链路的调用序列（单批编码；多项目 = 每项目各一轮）。"""
-    return [
-        "fetch",
-        "get_model",
-        "builder",
-        "ensure_collection",
-        "encode",
-        "delete_by_model",
-        "insert",
-        "replace_model",
-    ]
+    # EXPECTED_INGEST_SEQUENCE 为两批编码（默认样例 3 元素、批大小 2）；
+    # 单批场景去掉一个 encode。
+    sequence = list(EXPECTED_INGEST_SEQUENCE)
+    sequence.remove("encode")
+    return sequence
 
 
 def test_sync_multi_project_full_cycle(tmp_path) -> None:
@@ -364,10 +361,12 @@ def test_sync_multi_project_full_cycle(tmp_path) -> None:
     result = indexer.sync()
     #   1. 调用序列：两个项目各执行一轮完整链路（按配置顺序）。
     assert stack.call_log == _expected_one_cycle() * 2
-    #   2. 拉取与删旧：按项目 ID 依次执行，不得使用全局首项。
+    #   2. 拉取与删旧：按项目 ID 依次执行，不得使用全局首项；集合按项目独立准备。
     assert stack.fetched_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
     assert stack.get_model_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.ensured_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
     assert stack.deleted_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.inserted_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
     #   3. 写入行：每项目元素行的 model_id/id 归属该项目（按序两批）。
     assert [batch[0]["model_id"] for batch in stack.inserted_batches] == [MOCK_PROJECT_ID, PROJECT_B]
     assert stack.inserted_batches[0][0]["id"] == f"{MOCK_PROJECT_ID}:action:act_a"

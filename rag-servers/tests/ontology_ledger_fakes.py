@@ -1,11 +1,13 @@
 """本体 Milvus 账本测试的共享常量、MilvusClient 替身与装配助手（不连真实服务）。
 
 主要 Input：预置的集合 Schema、元素行与模型行。
-主要 Output：内存集合替身（支持创建 / 描述 / 加载 / 查询 / 迭代 / upsert / get）
-与测试配置、模型 / 元素夹具。
+主要 Output：内存集合替身（支持创建 / 描述 / 加载 / 查询 / 迭代 / upsert /
+get / delete）与测试配置、模型 / 元素夹具。
 
 替身只模拟 Milvus 的存储与标量过滤原语（记录调用参数 + 执行集合内的
 过滤读写），不做任何业务判断；集合缺失或未加载时按 Milvus 语义抛错。
+元素集合按项目独立：常量只给前缀，集合名经 ``element_collection``
+（生产同一来源 ``project_collection_name``）按项目派生。
 """
 
 import copy
@@ -14,92 +16,36 @@ from pymilvus import CollectionSchema
 
 from ontology.config import OntologyConfig
 from ontology.ledger import OntologyLedger
+from ontology.schema import project_collection_name
+from milvus_filter_parser import parse_filter
 
 
 # ===========一、测试常量==========
 # MOCK_BASE_URL / MOCK_PROJECT_ID：测试用假值（非真实服务与真实项目）。
 MOCK_BASE_URL = "https://ontology-mock.example.com/metadata"
 MOCK_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
-# LEDGER_COLLECTION / ELEMENT_COLLECTION：测试用集合名（假值，经配置注入）。
+# LEDGER_COLLECTION：测试用账本集合名（账本共享，假值经配置注入）。
 LEDGER_COLLECTION = "test-ontology-ledger"
-ELEMENT_COLLECTION = "test-ontology-elements"
+# ELEMENT_COLLECTION_PREFIX：测试用元素集合名前缀（集合按项目独立）。
+ELEMENT_COLLECTION_PREFIX = "test_ontology_elements"
 # MOCK_DATABASE_NAME：测试用本体 Milvus database 名（假值，经配置注入）。
 MOCK_DATABASE_NAME = "ontology_db_test"
 # OTHER_PROJECT_ID：隔离用第二个本体项目 ID（假值）。
 OTHER_PROJECT_ID = "11111111-1111-1111-1111-111111111111"
 
 
-# ===========二、过滤表达式解析==========
-def _parse_filter(expression: str) -> list[tuple[str, object]]:
-    """解析账本使用的标量过滤表达式（仅 ``field == value`` 以 ``and`` 连接）。
+def element_collection(project_id: str = MOCK_PROJECT_ID) -> str:
+    """按前缀与项目 ID 派生该项目的元素集合名（与生产命名单一来源一致）。
 
     Args:
-        expression: Milvus 标量过滤表达式。
+        project_id: 本体项目 ID（假值）。
     Returns:
-        ``(字段名, 取值)`` 条件列表；字符串值已反转义反斜杠与双引号。
-    Raises:
-        ValueError: 表达式形态不受支持或字符串未闭合时抛出。
+        该项目独立的元素集合名（如 ``test_ontology_elements_00000000_...``）。
     """
-    conditions: list[tuple[str, object]] = []
-    index = 0
-    length = len(expression)
-    while index < length:
-        while index < length and expression[index] == " ":
-            index += 1
-        if index >= length:
-            break
-        start = index
-        while index < length and (expression[index].isalnum() or expression[index] == "_"):
-            index += 1
-        field = expression[start:index]
-        index = _skip_spaces(expression, index)
-        if not field or expression[index:index + 2] != "==":
-            raise ValueError(f"不支持的过滤表达式片段: {expression!r}")
-        index = _skip_spaces(expression, index + 2)
-        if index < length and expression[index] == '"':
-            value, index = _read_quoted(expression, index + 1)
-        else:
-            value, index = _read_bool(expression, index)
-        conditions.append((field, value))
-        index = _skip_spaces(expression, index)
-        if index < length:
-            if not expression.startswith("and", index):
-                raise ValueError(f"不支持的过滤连接词: {expression!r}")
-            index += 3
-    return conditions
+    return project_collection_name(ELEMENT_COLLECTION_PREFIX, project_id)
 
 
-def _skip_spaces(text: str, index: int) -> int:
-    """跳过表达式中的连续空格并返回新下标。"""
-    while index < len(text) and text[index] == " ":
-        index += 1
-    return index
-
-
-def _read_quoted(text: str, index: int) -> tuple[str, int]:
-    """读取双引号字符串字面量并按反斜杠转义规则还原（返回文本与新下标）。"""
-    chars: list[str] = []
-    while index < len(text) and text[index] != '"':
-        if text[index] == "\\":
-            index += 1
-            if index >= len(text):
-                raise ValueError(f"字符串转义不完整: {text!r}")
-        chars.append(text[index])
-        index += 1
-    if index >= len(text):
-        raise ValueError(f"字符串未闭合: {text!r}")
-    return "".join(chars), index + 1
-
-
-def _read_bool(text: str, index: int) -> tuple[bool, int]:
-    """读取布尔字面量 true / false（返回取值与新下标）。"""
-    for literal, value in (("true", True), ("false", False)):
-        if text.startswith(literal, index):
-            return value, index + len(literal)
-    raise ValueError(f"不支持的比较字面量: {text!r}")
-
-
-# ===========三、MilvusClient 替身==========
+# ===========二、MilvusClient 替身==========
 class _FakeQueryIterator:
     """查询迭代器替身：按批返回预置命中行并记录关闭状态。"""
 
@@ -153,6 +99,7 @@ class FakeMilvusClient:
         self.query_calls: list[dict] = []
         self.query_iterator_calls: list[dict] = []
         self.get_calls: list[dict] = []
+        self.delete_calls: list[dict] = []
 
     def has_collection(self, collection_name: str, **kwargs) -> bool:
         """返回集合是否已存在。"""
@@ -285,8 +232,17 @@ class FakeMilvusClient:
 
     @staticmethod
     def _filter_rows(collection: dict, expression: str, ids=None) -> list[dict]:
-        """按过滤表达式与可选主键集合筛选集合行（保持写入顺序）。"""
-        conditions = _parse_filter(expression) if expression else []
+        """按过滤表达式与可选主键集合筛选集合行（保持写入顺序）。
+
+        Args:
+            collection: 替身集合状态 dict（``rows`` 为主键 → 行）。
+            expression: Milvus 标量过滤表达式（空串表示不过滤）。
+            ids: 可选主键过滤列表。
+        Returns:
+            命中行列表（写入顺序）。
+        """
+        # conditions：解析出的等值条件（解析器见 milvus_filter_parser）。
+        conditions = parse_filter(expression) if expression else []
         id_list = None if ids is None else (ids if isinstance(ids, list) else [ids])
         rows = []
         for primary_key, row in collection["rows"].items():
@@ -295,6 +251,23 @@ class FakeMilvusClient:
             if all(row.get(field) == value for field, value in conditions):
                 rows.append(row)
         return rows
+
+    def delete(self, collection_name: str, filter: str = "", **kwargs) -> dict:
+        """按过滤表达式删除集合并内匹配行（记录删除参数）。
+
+        Args:
+            collection_name: 集合名。
+            filter: Milvus 删除过滤表达式（仅支持等值条件形态）。
+            kwargs: 其余未使用的删除参数。
+        Returns:
+            MilvusClient 形状的删除结果。
+        """
+        collection = self._require_collection(collection_name)
+        matched = self._filter_rows(collection, filter)
+        for row in matched:
+            collection["rows"].pop(row[collection["primary"]], None)
+        self.delete_calls.append({"collection_name": collection_name, "filter": filter})
+        return {}
 
     def _require_collection(self, collection_name: str) -> dict:
         """获取集合状态，不存在时按 Milvus 语义抛错。"""
@@ -317,23 +290,38 @@ def _project_row(row: dict, output_fields) -> dict:
     return {field: copy.deepcopy(row[field]) for field in output_fields if field in row}
 
 
-# ===========四、装配助手==========
-def write_config(tmp_path, project_id: str = MOCK_PROJECT_ID) -> OntologyConfig:
-    """写出临时 INI 并返回本体配置（集合名、平台地址与项目 ID 均为假值）。
+# ===========三、装配助手==========
+def write_config(
+    tmp_path,
+    project_id: str = MOCK_PROJECT_ID,
+    project_ids: str | None = None,
+    default_project_id: str | None = None,
+) -> OntologyConfig:
+    """写出临时 INI 并返回本体配置（集合前缀、平台地址与项目 ID 均为假值）。
 
     Args:
         tmp_path: pytest 临时目录。
-        project_id: ``project_id`` 行取值（可含特殊字符测转义）。
+        project_id: ``project_id``（旧键，单项目）行取值（可含特殊字符测
+            转义）；``project_ids`` 非 None 时不写旧键。
+        project_ids: ``project_ids``（新键，逗号分隔）行取值；None 时写
+            旧键 ``project_id``。
+        default_project_id: ``default_project_id`` 行取值；None 时不写
+            （配置缺省回退 project_ids 首项）。
     Returns:
         读取临时配置的 ``OntologyConfig`` 实例。
     """
     text = "[logger]\nlog_file = logs/app.log\n[ontology]\n"
     text += f"database_name = {MOCK_DATABASE_NAME}\n"
     text += f"platform_base_url = {MOCK_BASE_URL}\n"
-    text += f"project_id = {project_id}\n"
+    if project_ids is not None:
+        text += f"project_ids = {project_ids}\n"
+    else:
+        text += f"project_id = {project_id}\n"
     text += "indexed_element_types = rule,action,function\n"
-    text += f"collection_name = {ELEMENT_COLLECTION}\n"
+    text += f"collection_prefix = {ELEMENT_COLLECTION_PREFIX}\n"
     text += f"ledger_collection_name = {LEDGER_COLLECTION}\n"
+    if default_project_id is not None:
+        text += f"default_project_id = {default_project_id}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return OntologyConfig(str(path))

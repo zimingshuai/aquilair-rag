@@ -25,7 +25,9 @@ from ontology_store_fakes import (
     REQUIRED_FIELD_NAMES,
     SCALAR_INDEX,
     SPARSE_INDEX,
+    STORE_COLLECTION,
     STORE_PARAMS,
+    STORE_PROJECT_ID,
     _consistent_index_details,
     _definition_describe_fields,
     _describe_fields_with,
@@ -78,15 +80,15 @@ def test_from_config_passes_database_name_from_ontology_config(monkeypatch) -> N
         RRF_K = 30
 
     monkeypatch.setattr(ontology_store_module, "Config", _FakeGlobalConfig)
-    # config：本体配置替身（from_config 只访问 database 名、集合名与度量三项）。
+    # config：本体配置替身（from_config 只访问 database 名、集合前缀与度量三项）。
     config = SimpleNamespace(
         DATABASE_NAME="ontology_db_test",
-        COLLECTION_NAME="elements_test",
+        COLLECTION_PREFIX="elements_test",
         METRIC_TYPE="IP",
     )
     store = OntologyStore.from_config(config)
     assert store.DATABASE_NAME == "ontology_db_test"
-    assert store.COLLECTION_NAME == "elements_test"
+    assert store.COLLECTION_PREFIX == "elements_test"
     assert store.METRIC_TYPE == "IP"
     # 融合参数取自全局 [retrieval] 段替身（而非本体配置）。
     assert store.FUSION_STRATEGY == "weighted"
@@ -124,11 +126,11 @@ def test_ensure_collection_creates_when_missing() -> None:
         None；断言失败说明建表路径的字段、索引或加载行为不符规格。
     """
     store, fake_client = _patch_env(exists=False)
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     #   1. 创建调用带集合名与定义 Schema；has_collection 先行检查。
     assert len(fake_client.created_collections) == 1
     create_call = fake_client.created_collections[0]
-    assert create_call["collection_name"] == STORE_PARAMS["collection_name"]
+    assert create_call["collection_name"] == STORE_COLLECTION
     schema_names = {name for name, _, _ in create_call["schema"].fields}
     assert schema_names == REQUIRED_FIELD_NAMES
     #   2. 建了稠密、稀疏与两个标量索引；BOOL 字段 enabled 不建索引。
@@ -143,7 +145,7 @@ def test_ensure_collection_creates_when_missing() -> None:
     for scalar_field in ("model_id", "element_type"):
         assert entries_by_field[scalar_field]["index_type"] == SCALAR_INDEX_TYPE
     #   4. 集合完成加载。
-    assert fake_client.loaded == [STORE_PARAMS["collection_name"]]
+    assert fake_client.loaded == [STORE_COLLECTION]
 
 
 def test_ensure_collection_builds_schema_from_definitions() -> None:
@@ -153,7 +155,7 @@ def test_ensure_collection_builds_schema_from_definitions() -> None:
         None；断言失败说明字段描述与 MilvusClient schema 构造脱节。
     """
     store, fake_client = _patch_env(exists=False)
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     schema = fake_client.created_collections[0]["schema"]
     assert schema.description == "ontology metadata elements (dense+sparse hybrid)"
     for field_name, dtype, field_kwargs in build_ontology_fields():
@@ -175,7 +177,7 @@ def test_ensure_collection_missing_field_raises() -> None:
         exists=True, index_details=_consistent_index_details(), describe_fields=stripped_fields
     )
     with pytest.raises(OntologySchemaMismatchError) as exc_info:
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
     message = str(exc_info.value)
     assert "ref_code" in message
     assert "缺少" in message
@@ -196,7 +198,7 @@ def test_ensure_collection_extra_field_raises() -> None:
         exists=True, index_details=_consistent_index_details(), describe_fields=extra_fields
     )
     with pytest.raises(OntologySchemaMismatchError) as exc_info:
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
     message = str(exc_info.value)
     assert "legacy_field" in message
     assert "多出" in message
@@ -216,7 +218,7 @@ def test_ensure_collection_dtype_drift_raises() -> None:
         exists=True, index_details=_consistent_index_details(), describe_fields=drifted_fields
     )
     with pytest.raises(OntologySchemaMismatchError) as exc_info:
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
     message = str(exc_info.value)
     assert "enabled" in message
     assert "INT64" in message
@@ -244,7 +246,7 @@ def test_ensure_collection_dense_dim_drift_raises() -> None:
         exists=True, index_details=_consistent_index_details(), describe_fields=drifted_fields
     )
     with pytest.raises(OntologySchemaMismatchError) as exc_info:
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
     message = str(exc_info.value)
     assert "dense_vector" in message
     assert "512" in message
@@ -270,10 +272,10 @@ def test_ensure_collection_wider_max_length_passes() -> None:
     store, fake_client = _patch_env(
         exists=True, index_details=_consistent_index_details(), describe_fields=wider_fields
     )
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     assert fake_client.created_collections == []
     assert fake_client.created_indexes == []
-    assert fake_client.loaded == [STORE_PARAMS["collection_name"]]
+    assert fake_client.loaded == [STORE_COLLECTION]
 
 
 # ===========四、ensure_collection：索引一致性校验与补建==========
@@ -284,11 +286,11 @@ def test_ensure_collection_existing_consistent_skips_rebuild() -> None:
         None；断言失败说明一致性路径会做多余写操作。
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     assert fake_client.created_collections == []
     assert fake_client.created_indexes == []
     # load 幂等：一致性路径仍然完成加载。
-    assert fake_client.loaded == [STORE_PARAMS["collection_name"]]
+    assert fake_client.loaded == [STORE_COLLECTION]
 
 
 def test_ensure_collection_dense_index_type_mismatch_raises() -> None:
@@ -309,7 +311,7 @@ def test_ensure_collection_dense_index_type_mismatch_raises() -> None:
     }
     store, _ = _patch_env(exists=True, index_details=stale_details)
     with pytest.raises(OntologyIndexMismatchError) as exc_info:
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
     message = str(exc_info.value)
     assert "FLAT" in message
     assert DENSE_INDEX_TYPE in message
@@ -334,7 +336,7 @@ def test_ensure_collection_dense_metric_mismatch_raises() -> None:
     }
     store, _ = _patch_env(exists=True, index_details=stale_details)
     with pytest.raises(OntologyIndexMismatchError, match="COSINE"):
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
 
 
 def test_ensure_collection_missing_dense_index_raises() -> None:
@@ -349,7 +351,7 @@ def test_ensure_collection_missing_dense_index_raises() -> None:
     }
     store, _ = _patch_env(exists=True, index_details=sparse_only)
     with pytest.raises(OntologyIndexMismatchError, match="dense_vector"):
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
 
 
 def test_ensure_collection_missing_sparse_index_raises() -> None:
@@ -364,7 +366,7 @@ def test_ensure_collection_missing_sparse_index_raises() -> None:
     }
     store, _ = _patch_env(exists=True, index_details=dense_only)
     with pytest.raises(OntologyIndexMismatchError, match="sparse_vector"):
-        store.ensure_collection()
+        store.ensure_collection(STORE_PROJECT_ID)
 
 
 def test_ensure_collection_rebuilds_only_missing_scalar_indexes() -> None:
@@ -379,7 +381,7 @@ def test_ensure_collection_rebuilds_only_missing_scalar_indexes() -> None:
         "sparse_vector": dict(SPARSE_INDEX, field_name="sparse_vector", index_name="sparse_vector"),
     }
     store, fake_client = _patch_env(exists=True, index_details=vector_only)
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     # 只补建两个标量倒排索引，不触碰向量索引、不重复建集合。
     assert [entry["field_name"] for entry in fake_client.created_indexes] == [
         "model_id",
@@ -395,11 +397,11 @@ def test_ensure_collection_without_indexes_rebuilds_all() -> None:
         None；断言失败说明无索引集合无法恢复可用。
     """
     store, fake_client = _patch_env(exists=True, index_details=None)
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     assert {entry["field_name"] for entry in fake_client.created_indexes} == (
         EXPECTED_INDEXED_FIELDS
     )
-    assert fake_client.loaded == [STORE_PARAMS["collection_name"]]
+    assert fake_client.loaded == [STORE_COLLECTION]
 
 
 def test_ensure_collection_scalar_index_consistency_not_fail_fast() -> None:
@@ -409,7 +411,7 @@ def test_ensure_collection_scalar_index_consistency_not_fail_fast() -> None:
         None；断言失败说明标量索引类型与 schema 常量脱节。
     """
     store, fake_client = _patch_env(exists=True, index_details=None)
-    store.ensure_collection()
+    store.ensure_collection(STORE_PROJECT_ID)
     # details：补建后各字段的索引详情（list/describe 视角一致）。
     details = fake_client.index_details
     assert details["model_id"]["index_type"] == SCALAR_INDEX_TYPE
