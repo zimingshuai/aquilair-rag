@@ -12,7 +12,8 @@ from pymilvus import DataType, FieldSchema
 
 
 # ===========一、集合常量==========
-# DENSE_DIM：BGE-M3 稠密向量固定维度。
+# DENSE_DIM：Milvus 稠密向量字段维度；须与 config.ini ``[embedding] dimensions``
+# 一致（向量客户端构造时校验）。
 DENSE_DIM = 1024
 # VALID_DENSE_INDEX_TYPES：config.ini [retrieval] dense_index_type 的合法取值。
 # 调参提示：小库(<1万)选 FLAT 暴力精确；中型库 IVF_SQ8 性价比高；

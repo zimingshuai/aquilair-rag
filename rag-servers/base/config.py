@@ -29,6 +29,8 @@ MINIO_SECRET_KEY_ENV = "RAG_MINIO_SECRET_KEY"
 PG_PASSWORD_ENV = "RAG_PG_PASSWORD"
 ARK_API_KEY_ENV = "RAG_ARK_API_KEY"
 LLM_API_KEY_ENV = "RAG_LLM_API_KEY"
+# EMBEDDING_API_KEY_ENV：向量模型鉴权密钥环境变量名。
+EMBEDDING_API_KEY_ENV = "RAG_EMBEDDING_API_KEY"
 # ADMIN_API_KEY_ENV：内部管理接口 Bearer 密钥（api/admin.py 校验）。
 ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 
@@ -122,13 +124,23 @@ class Config:
         self.SYNC_ENABLED = self.cf.getboolean("sync", "enabled", fallback=True)
 
         #   6. 模型服务配置
-        # BGE_M3_HYBRID_URL：稠密与稀疏双向量服务地址。
-        self.BGE_M3_HYBRID_URL = self.cf.get(
-            "embedding", "hybrid_url", fallback="http://192.168.1.91:8090/embed"
+        # EMBEDDING_MODEL：向量模型 ID（必填；为空时由向量客户端构造校验报错）。
+        self.EMBEDDING_MODEL = self.cf.get("embedding", "model", fallback="").strip()
+        # EMBEDDING_BASE_URL：向量模型 API 地址（必填；同上）。
+        self.EMBEDDING_BASE_URL = self.cf.get(
+            "embedding", "base_url", fallback=""
+        ).strip()
+        # EMBEDDING_DIMENSIONS：稠密向量输出维度（0 表示未配置，由客户端校验）。
+        self.EMBEDDING_DIMENSIONS = self.cf.getint(
+            "embedding", "dimensions", fallback=0
         )
-        # TEI_DENSE_URL：纯稠密向量服务地址。
-        self.TEI_DENSE_URL = self.cf.get(
-            "embedding", "tei_dense_url", fallback="http://192.168.1.91:8081/embed"
+        # EMBEDDING_TIMEOUT_SECONDS：单次向量请求超时（秒）。
+        self.EMBEDDING_TIMEOUT_SECONDS = self.cf.getint(
+            "embedding", "timeout_seconds", fallback=60
+        )
+        # EMBEDDING_MAX_WORKERS：批量编码并发请求数。
+        self.EMBEDDING_MAX_WORKERS = self.cf.getint(
+            "embedding", "max_workers", fallback=8
         )
 
         # RERANK_URL：重排序服务地址。
@@ -181,7 +193,7 @@ class Config:
         )
 
         #   7a. 向量度量 / 索引类型 / 粗排融合（调参项）
-        # METRIC_TYPE：稠密向量度量方式 L2/IP/COSINE（BGE-M3 归一化向量建议 IP）。
+        # METRIC_TYPE：稠密向量度量方式 L2/IP/COSINE（向量客户端已做 L2 归一化，建议 IP）。
         self.METRIC_TYPE = (
             self.cf.get("retrieval", "metric_type", fallback="IP").strip().upper()
         )
@@ -191,7 +203,7 @@ class Config:
             .strip()
             .upper()
         )
-        # PQ_M/PQ_BITS：仅 IVF_PQ 使用；PQ_M 必须整除稠密向量维度 1024。
+        # PQ_M/PQ_BITS：仅 IVF_PQ 使用；PQ_M 必须整除稠密向量维度。
         self.PQ_M = self.cf.getint("retrieval", "pq_m", fallback=32)
         self.PQ_BITS = self.cf.getint("retrieval", "pq_bits", fallback=8)
         # HNSW_*：仅 HNSW 使用——建图连接数、建图候选队列、查询候选队列。
@@ -263,6 +275,15 @@ class Config:
             os.getenv(
                 LLM_API_KEY_ENV,
                 self.cf.get("llm", "api_key", fallback=""),
+            )
+            or self.ARK_API_KEY
+        )
+        # EMBEDDING_API_KEY：向量模型鉴权 Key（环境变量优先于配置文件）；
+        # 两者皆空时回退复用火山方舟账号级 ARK_API_KEY（豆包向量同属方舟平台）。
+        self.EMBEDDING_API_KEY = (
+            os.getenv(
+                EMBEDDING_API_KEY_ENV,
+                self.cf.get("embedding", "api_key", fallback=""),
             )
             or self.ARK_API_KEY
         )
@@ -389,6 +410,8 @@ class Config:
             ("parent_chunk_size", self.PARENT_CHUNK_SIZE),
             ("child_chunk_size", self.CHILD_CHUNK_SIZE),
             ("rerank timeout_seconds", self.RERANK_TIMEOUT_SECONDS),
+            ("embedding timeout_seconds", self.EMBEDDING_TIMEOUT_SECONDS),
+            ("embedding max_workers", self.EMBEDDING_MAX_WORKERS),
             ("mcp port", self.MCP_PORT),
             ("eval max_records", self.EVAL_MAX_RECORDS),
             ("eval max_workers", self.EVAL_MAX_WORKERS),
@@ -401,6 +424,11 @@ class Config:
 
         if self.EVAL_MAX_WAIT < 0:
             violations.append(f"eval max_wait={self.EVAL_MAX_WAIT} 不可为负")
+
+        if self.EMBEDDING_DIMENSIONS < 0:
+            violations.append(
+                f"embedding dimensions={self.EMBEDDING_DIMENSIONS} 必须为正数"
+            )
 
         if not 0 < self.NPROBE_RATIO <= 1:
             violations.append(f"nprobe_ratio={self.NPROBE_RATIO} 须落在 (0, 1]")
@@ -431,5 +459,5 @@ if __name__ == "__main__":
         config.MILVUS_PORT,
         config.MILVUS_COLLECTION_NAME,
     )
-    print("混合向量服务:", config.BGE_M3_HYBRID_URL)
+    print("向量模型:", config.EMBEDDING_MODEL, "维度:", config.EMBEDDING_DIMENSIONS)
     print("稠密/稀疏权重:", config.DENSE_WEIGHT, config.SPARSE_WEIGHT)

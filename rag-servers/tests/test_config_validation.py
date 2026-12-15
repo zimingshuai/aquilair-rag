@@ -14,17 +14,23 @@ from base.config import Config
 
 
 # ===========一、测试辅助==========
-def _write_config(tmp_path, retrieval_lines: str) -> str:
-    """写出仅含 [retrieval] 段的临时配置文件。
+def _write_config(
+    tmp_path, retrieval_lines: str, embedding_lines: str = ""
+) -> str:
+    """写出含 [retrieval] 段（可选 [embedding] 段）的临时配置文件。
 
     Args:
         tmp_path: pytest 提供的临时目录。
         retrieval_lines: 追加到 ``[retrieval]`` 段内的配置行。
+        embedding_lines: 追加到 ``[embedding]`` 段内的配置行；为空不写该段。
     Returns:
         临时配置文件的绝对路径字符串。
     """
+    content = f"[retrieval]\n{retrieval_lines}\n"
+    if embedding_lines:
+        content += f"\n[embedding]\n{embedding_lines}\n"
     path = tmp_path / "config.ini"
-    path.write_text(f"[retrieval]\n{retrieval_lines}\n", encoding="utf-8")
+    path.write_text(content, encoding="utf-8")
     return str(path)
 
 
@@ -126,3 +132,20 @@ def test_overlap_not_smaller_than_chunk_size_raises(tmp_path) -> None:
         Config(_write_config(tmp_path, "parent_chunk_size = 100\nparent_overlap = 100"))
     with pytest.raises(ValueError, match="child_overlap"):
         Config(_write_config(tmp_path, "child_chunk_size = 100\nchild_overlap = 300"))
+
+
+# ===========五、向量配置数值校验==========
+def test_embedding_numeric_values_validated(tmp_path) -> None:
+    """验证 embedding 段 timeout / max_workers / dimensions 非法值初始化即报错。
+
+    Returns:
+        None；断言失败说明非法向量配置未被拦截。
+    """
+    cases = (
+        ("timeout_seconds = 0", "timeout_seconds"),
+        ("max_workers = 0", "max_workers"),
+        ("dimensions = -1", "dimensions"),
+    )
+    for line, field in cases:
+        with pytest.raises(ValueError, match=field):
+            Config(_write_config(tmp_path, "", embedding_lines=line))

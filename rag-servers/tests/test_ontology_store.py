@@ -163,7 +163,7 @@ def test_ensure_collection_dense_dim_drift_raises(monkeypatch) -> None:
     Returns:
         None；断言失败说明维度漂移会把错误维度带进检索链路。
     """
-    # drift_schema：dim 取漂移值 512（定义要求 BGE-M3 的 1024 维）。
+    # drift_schema：dim 取漂移值 512（定义要求的 1024 维）。
     drift_schema = CollectionSchema(
         _fields_with_overrides(
             {"dense_vector": FieldSchema("dense_vector", DataType.FLOAT_VECTOR, dim=512)}

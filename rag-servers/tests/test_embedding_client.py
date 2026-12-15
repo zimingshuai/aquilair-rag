@@ -1,0 +1,392 @@
+"""验证火山方舟向量客户端：参数校验、并发编码、归一化与失败语义。
+
+主要 Input：注入的 SDK 客户端替身与假配置参数。
+主要 Output：编码结果、请求参数与服务失败/响应异常校验结果。
+
+隔离策略：全部使用进程内替身，不连接火山方舟或其他外部服务；
+模型 ID、接口地址与密钥均为假值。
+"""
+
+import math
+
+import pytest
+from arkruntime._exceptions import ArkError
+
+import core.embedding_client as embedding_module
+from core.embedding_client import EmbeddingClient
+from core.vector_schema import DENSE_DIM
+from embedding_client_fakes import FakeArk, FakeSparseValue
+
+# ===========一、测试辅助==========
+FAKE_MODEL = "fake-embedding-model"  # 测试用假模型 ID
+FAKE_BASE_URL = "https://fake-ark.example/api/v3"  # 测试用假接口地址
+FAKE_API_KEY = "fake-key"  # 测试用假密钥
+
+
+def _client(ark, **overrides) -> EmbeddingClient:
+    """构造注入假 SDK 客户端的向量客户端。
+
+    Args:
+        ark: 假 SDK 客户端实例。
+        **overrides: 覆盖默认测试参数的关键字参数。
+    Returns:
+        使用假值与假客户端构造的 ``EmbeddingClient``。
+    """
+    params = {
+        "model": FAKE_MODEL,
+        "base_url": FAKE_BASE_URL,
+        "api_key": FAKE_API_KEY,
+        "dimensions": DENSE_DIM,
+        "timeout": 5,
+        "max_workers": 3,
+        "client": ark,
+    }
+    params.update(overrides)
+    return EmbeddingClient(**params)
+
+
+def _one_hot(position: int, scale: float = 1.0) -> list[float]:
+    """构造指定位置为 scale、其余为 0 的稠密向量。
+
+    Args:
+        position: 非零分量下标。
+        scale: 非零分量取值。
+    Returns:
+        长度为 ``DENSE_DIM`` 的稠密向量。
+    """
+    vector = [0.0] * DENSE_DIM
+    vector[position] = scale
+    return vector
+
+
+def _fakes_for(texts: list[str]) -> FakeArk:
+    """为三条文本构造可区分且非零的预置响应。
+
+    Args:
+        texts: 待编码文本列表（最多 3 条）。
+    Returns:
+        按文本预置 one-hot 向量与单稀疏项的 ``FakeArk``。
+    """
+    vectors = {text: _one_hot(index) for index, text in enumerate(texts)}
+    sparse = {text: [(index + 1, 0.5)] for index, text in enumerate(texts)}
+    return FakeArk(vectors=vectors, sparse=sparse)
+
+
+# ===========二、正常编码==========
+def test_encode_preserves_input_order_when_later_finishes_first() -> None:
+    """验证后提交先完成时结果仍与输入逐条对应。
+
+    Returns:
+        None；断言失败说明并发乱序破坏了结果顺序。
+    """
+    texts = ["first", "second", "third"]
+    fake = _fakes_for(texts)
+    fake.delays = {"first": 0.1, "second": 0.05, "third": 0.0}
+    client = _client(fake, max_workers=3)
+
+    dense_vectors, sparse_vectors = client.encode(texts)
+
+    assert fake.completion_order.index("third") < fake.completion_order.index("first")
+    assert dense_vectors == [_one_hot(0), _one_hot(1), _one_hot(2)]
+    assert sparse_vectors == [{1: 0.5}, {2: 0.5}, {3: 0.5}]
+
+
+def test_dense_vector_is_l2_normalized() -> None:
+    """验证替身返回范数为 3 的向量时输出范数为 1。
+
+    Returns:
+        None；断言失败说明客户端未做 L2 归一化。
+    """
+    text = "normalize-me"
+    fake = FakeArk(
+        vectors={text: _one_hot(0, scale=3.0)},
+        sparse={text: [(1, 1.0)]},
+    )
+    client = _client(fake)
+
+    dense_vectors, _ = client.encode([text])
+
+    assert dense_vectors[0][0] == pytest.approx(1.0)
+    assert math.sqrt(sum(value * value for value in dense_vectors[0])) == pytest.approx(1.0)
+
+
+def test_sparse_vector_converted_to_int_float_dict() -> None:
+    """验证稀疏项转成 ``{int: float}`` 字典且类型正确。
+
+    Returns:
+        None；断言失败说明稀疏向量形态不符合契约。
+    """
+    text = "sparse-me"
+    fake = FakeArk(
+        vectors={text: _one_hot(0)},
+        sparse={
+            text: [
+                FakeSparseValue(4, 2),
+                FakeSparseValue(9, 0.25),
+            ]
+        },
+    )
+    client = _client(fake)
+
+    _, sparse_vectors = client.encode([text])
+
+    assert sparse_vectors == [{4: 2.0, 9: 0.25}]
+    assert all(isinstance(key, int) for key in sparse_vectors[0])
+    assert all(isinstance(value, float) for value in sparse_vectors[0].values())
+
+
+def test_request_parameters_match_multimodal_contract() -> None:
+    """验证多模态向量请求的模型、输入、维度与稀疏开关参数。
+
+    Returns:
+        None；断言失败说明请求协议与方舟接口约定不一致。
+    """
+    text = "hello"
+    fake = FakeArk(vectors={text: _one_hot(0)}, sparse={text: [(1, 0.5)]})
+    client = _client(fake)
+
+    client.encode([text])
+
+    assert fake.requests == [
+        {
+            "model": FAKE_MODEL,
+            "input": [{"type": "text", "text": text}],
+            "dimensions": DENSE_DIM,
+            "sparse_embedding": {"type": "enabled"},
+        }
+    ]
+
+
+def test_single_string_input_is_wrapped_as_list() -> None:
+    """验证单条字符串输入按其打包为列表编码。
+
+    Returns:
+        None；断言失败说明单条文本未正确包装。
+    """
+    text = "single"
+    fake = FakeArk(vectors={text: _one_hot(0)}, sparse={text: [(1, 0.5)]})
+    client = _client(fake)
+
+    dense_vectors, sparse_vectors = client.encode(text)
+
+    assert len(dense_vectors) == 1
+    assert len(sparse_vectors) == 1
+    assert fake.requests[0]["input"] == [{"type": "text", "text": text}]
+
+
+def test_empty_list_returns_empty_without_request() -> None:
+    """验证空列表直接返回空结果且不创建客户端或发请求。
+
+    Returns:
+        None；断言失败说明空输入仍触发了请求。
+    """
+    fake = FakeArk()
+    client = _client(fake, api_key="")
+
+    assert client.encode([]) == ([], [])
+    assert fake.requests == []
+
+
+def test_encode_dense_returns_only_dense_vectors() -> None:
+    """验证 ``encode_dense`` 仅返回稠密向量列表。
+
+    Returns:
+        None；断言失败说明返回形态不符合调用方契约。
+    """
+    texts = ["a", "b"]
+    fake = _fakes_for(texts)
+    client = _client(fake)
+
+    dense_vectors = client.encode_dense(texts)
+
+    assert dense_vectors == [_one_hot(0), _one_hot(1)]
+    assert all(len(vector) == DENSE_DIM for vector in dense_vectors)
+
+
+def test_max_workers_bounds_in_flight_requests() -> None:
+    """验证 ``max_workers=2`` 时同时在途请求不超过 2。
+
+    Returns:
+        None；断言失败说明并发上限失效。
+    """
+    texts = ["a", "b", "c", "d"]
+    fake = FakeArk(
+        vectors={text: _one_hot(0) for text in texts},
+        sparse={text: [(1, 0.5)] for text in texts},
+        delays={text: 0.08 for text in texts},
+    )
+    client = _client(fake, max_workers=2)
+
+    dense_vectors, _ = client.encode(texts)
+
+    assert len(dense_vectors) == 4
+    assert fake.max_active <= 2
+
+
+# ===========三、失败语义==========
+def test_sdk_exception_raises_runtime_error_without_key() -> None:
+    """验证 SDK 异常转成 ``RuntimeError`` 且消息不含密钥。
+
+    Returns:
+        None；断言失败说明异常未被包装或泄露了密钥。
+    """
+    fake = FakeArk(error=ArkError("fake failure"))
+    client = _client(fake)
+
+    with pytest.raises(RuntimeError, match="向量服务调用失败") as exc_info:
+        client.encode(["boom"])
+
+    assert FAKE_API_KEY not in str(exc_info.value)
+
+
+def test_dense_dimension_mismatch_raises() -> None:
+    """验证返回稠密维度与配置不符时抛 ``RuntimeError``。
+
+    Returns:
+        None；断言失败说明错误维度被静默写入向量库。
+    """
+    text = "bad-dim"
+    fake = FakeArk(
+        vectors={text: [1.0] * (DENSE_DIM - 1)},
+        sparse={text: [(1, 0.5)]},
+    )
+    client = _client(fake)
+
+    with pytest.raises(RuntimeError, match="维度"):
+        client.encode([text])
+
+
+@pytest.mark.parametrize("sparse_items", [[], None])
+def test_missing_sparse_vector_raises(sparse_items) -> None:
+    """验证服务端未返回稀疏向量时抛 ``RuntimeError``。
+
+    Args:
+        sparse_items: 注入的空稀疏列表或 None。
+    Returns:
+        None；断言失败说明稀疏缺失时被静默降级。
+    """
+    text = "missing-sparse"
+    fake = FakeArk(
+        vectors={text: _one_hot(0)},
+        sparse={text: sparse_items},
+    )
+    client = _client(fake)
+
+    with pytest.raises(RuntimeError, match="稀疏向量"):
+        client.encode([text])
+
+
+def test_zero_vector_raises() -> None:
+    """验证零向量无法归一化时抛 ``RuntimeError``。
+
+    Returns:
+        None；断言失败说明零向量进入了检索链路。
+    """
+    text = "zero"
+    fake = FakeArk(
+        vectors={text: [0.0] * DENSE_DIM},
+        sparse={text: [(1, 0.5)]},
+    )
+    client = _client(fake)
+
+    with pytest.raises(RuntimeError, match="零向量"):
+        client.encode([text])
+
+
+# ===========四、构造校验与惰性客户端==========
+def test_dimensions_mismatch_raises_value_error() -> None:
+    """验证构造时维度与 Milvus 集合维度不一致即抛 ``ValueError``。
+
+    Returns:
+        None；断言失败说明错误维度配置被接受。
+    """
+    with pytest.raises(ValueError, match="重建"):
+        _client(FakeArk(), dimensions=DENSE_DIM + 1)
+
+
+def test_missing_model_or_base_url_raises_value_error() -> None:
+    """验证模型 ID 或接口地址缺失时构造即抛 ``ValueError``。
+
+    Returns:
+        None；断言失败说明必填配置缺失未被拦截。
+    """
+    with pytest.raises(ValueError, match="model"):
+        _client(FakeArk(), model="")
+    with pytest.raises(ValueError, match="base_url"):
+        _client(FakeArk(), base_url="")
+
+
+def test_non_positive_workers_or_timeout_raises_value_error() -> None:
+    """验证并发数或超时非正时构造即抛 ``ValueError``。
+
+    Returns:
+        None；断言失败说明非法数值配置被接受。
+    """
+    with pytest.raises(ValueError, match="max_workers"):
+        _client(FakeArk(), max_workers=0)
+    with pytest.raises(ValueError, match="timeout"):
+        _client(FakeArk(), timeout=0)
+
+
+def test_empty_api_key_raises_value_error_on_encode(monkeypatch) -> None:
+    """验证未注入客户端且密钥为空时首次编码抛 ``ValueError`` 且不发请求。
+
+    Args:
+        monkeypatch: pytest 提供的属性替换夹具。
+    Returns:
+        None；断言失败说明空密钥被带进 SDK 或未惰性校验。
+    """
+    created = []
+
+    def _forbidden_factory(**kwargs):
+        """禁止创建 SDK 客户端的替身工厂。"""
+        created.append(kwargs)
+        raise AssertionError("密钥为空时不应创建 SDK 客户端")
+
+    monkeypatch.setattr(embedding_module, "Ark", _forbidden_factory)
+    client = EmbeddingClient(
+        model=FAKE_MODEL,
+        base_url=FAKE_BASE_URL,
+        api_key="",
+        dimensions=DENSE_DIM,
+        timeout=5,
+        max_workers=2,
+    )
+
+    with pytest.raises(ValueError, match="RAG_EMBEDDING_API_KEY"):
+        client.encode(["hello"])
+    assert created == []
+
+
+def test_lazy_ark_client_created_once_with_expected_params(monkeypatch) -> None:
+    """验证未注入客户端时首次编码惰性创建 ``Ark`` 且后续复用。
+
+    Args:
+        monkeypatch: pytest 提供的属性替换夹具。
+    Returns:
+        None；断言失败说明客户端构造参数不符或发生重复创建。
+    """
+    fake = FakeArk(vectors={"hello": _one_hot(0)}, sparse={"hello": [(1, 0.5)]})
+    created = []
+
+    def _factory(**kwargs):
+        """记录构造参数并返回假 SDK 客户端。"""
+        created.append(kwargs)
+        return fake
+
+    monkeypatch.setattr(embedding_module, "Ark", _factory)
+    client = EmbeddingClient(
+        model=FAKE_MODEL,
+        base_url=FAKE_BASE_URL,
+        api_key=FAKE_API_KEY,
+        dimensions=DENSE_DIM,
+        timeout=7,
+        max_workers=2,
+    )
+
+    client.encode(["hello"])
+    client.encode(["hello"])
+
+    assert created == [
+        {"base_url": FAKE_BASE_URL, "api_key": FAKE_API_KEY, "timeout": 7}
+    ]

@@ -210,7 +210,7 @@ def run_evaluation(
         "model": {
             "llm_base_url": conf.EVAL_LLM_BASE_URL,
             "llm_model": conf.EVAL_LLM_MODEL,
-            "embedding_url": conf.BGE_M3_HYBRID_URL,
+            "embedding_model": conf.EMBEDDING_MODEL,
         },
         "aggregate": aggregate,
         "per_record": per_record,

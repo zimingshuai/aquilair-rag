@@ -88,7 +88,7 @@ def build_ontology_fields() -> list[FieldSchema]:
     Returns:
         字段列表（14 个，顺序即建表顺序）。各字段含义：
         - ``id``：元素主键 ``<项目ID>:<元素类型>:<引用码>``；
-        - ``dense_vector``：检索文本的稠密向量（BGE-M3 维度 ``DENSE_DIM``）；
+        - ``dense_vector``：检索文本的稠密向量（维度 ``DENSE_DIM``）；
         - ``sparse_vector``：检索文本的稀疏向量；
         - ``element_type``：元素类型（``ELEMENT_TYPES`` 之一）；
         - ``ref_code``：平台稳定引用标识；

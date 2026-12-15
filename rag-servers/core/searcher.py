@@ -4,7 +4,9 @@
 主要 Output：混合检索命中列表、去重后的父块候选或重排分数列表。
 
 检索侧统一门面——回答「怎么搜、怎么归并、怎么打分」：
-- 查询期索引类型与度量方式取 ``vector_store.effective_dense_index()``，而非直接用 config——配置改了但还没重建时，不会把新参数（如 HNSW 的 ef、COSINE 度量）发给旧 IVF 索引
+- 查询期索引类型与度量方式取 ``vector_store.effective_dense_index()``，而非直接用
+  config——配置改了但还没重建时，不会把新参数（如 HNSW 的 ef、COSINE 度量）
+  发给旧 IVF 索引
 
 - 涉及配置项及修改位置见 README「配置速查表」:
 （[embedding] 向量服务、[rerank] 重排服务、[retrieval] 召回权重段）。
@@ -154,7 +156,7 @@ class Searcher:
         """执行 稠密与稀疏向量 混合检索（力学委托 ``core/hybrid_search.py``）。
 
         Args:
-            dense_vec: 查询的 1024 维稠密向量。
+            dense_vec: 查询的稠密向量（``DENSE_DIM`` 维）。
             sparse_dict: ``{词元索引: 权重}`` 格式的查询稀疏向量。
             top_k: 目标返回数量。
             expr: 可选的 Milvus 标量过滤表达式。
@@ -197,7 +199,7 @@ class Searcher:
         )
 
     def search(self, query_text: str, expr: str, limit: int) -> list[dict]:
-        """对任意[查询文本做 BGE-M3 编码后执行混合检索]。
+        """对查询文本做向量编码后执行混合检索。
 
         Args:
             query_text: 用于编码与检索的文本（可能是策略改写产物）。

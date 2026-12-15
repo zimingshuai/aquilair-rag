@@ -7,7 +7,7 @@
 
 依赖边界：ragas 声明的 langchain / openai 传递依赖仅其自身使用；本桥
 不引入 ``langchain-openai`` / openai SDK——LLM 调用复用项目统一的
-requests 栈（``core/llm_client``），语义向量复用 BGE-M3 双向量服务的
+requests 栈（``core/llm_client``），语义向量复用向量客户端的
 稠密通道（``core/embedding_client``），连接参数与密钥全部沿用既有配置。
 """
 
@@ -78,9 +78,9 @@ class RagasChatModel(BaseChatModel):
 
 # ===========二、Embedding 适配==========
 class RagasEmbeddings(Embeddings):
-    """把 BGE-M3 稠密向量通道适配为 Langchain ``Embeddings``。
+    """把向量客户端稠密通道适配为 Langchain ``Embeddings``。
 
-    仅用于 answer_relevancy 等指标的语义相似度计算，1024 维归一化稠密
+    仅用于 answer_relevancy 等指标的语义相似度计算，归一化稠密
     向量可直接做余弦/内积相似度；稀疏通道与重排与评估无关，不在此暴露。
     """
 
@@ -88,7 +88,7 @@ class RagasEmbeddings(Embeddings):
         """注入双向量服务客户端。
 
         Args:
-            client: BGE-M3 双向量服务客户端；缺省用包级单例。
+            client: 向量客户端；缺省用包级单例。
         Returns:
             None。
         """
