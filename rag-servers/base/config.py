@@ -80,16 +80,16 @@ class Config:
         self.MILVUS_HOST = self.cf.get("milvus", "host", fallback="127.0.0.1")
         self.MILVUS_PORT = self.cf.get("milvus", "port", fallback="19530")
         self.MILVUS_DATABASE_NAME = self.cf.get(
-            "milvus", "database_name", fallback="rag"
+            "milvus", "database_name", fallback="text_rag"
         )
         self.MILVUS_COLLECTION_NAME = self.cf.get(
-            "milvus", "collection_name", fallback="rag_chunks"
+            "milvus", "collection_name", fallback="chunks"
         )
         # DOCUMENT_LEDGER_COLLECTION_NAME：文档库账本在 Milvus 中的集合名
         # （每份文档一行：状态 / ETag 指纹 / 分块数 / 错误信息；知识库登记行
         # 同集合，用 kind 区分；集合带占位向量字段，不参与检索）。
         self.DOCUMENT_LEDGER_COLLECTION_NAME = self.cf.get(
-            "milvus", "document_ledger_collection_name", fallback="rag_document_ledger"
+            "milvus", "document_ledger_collection_name", fallback="ledger"
         )
 
         #   3. MinIO 配置

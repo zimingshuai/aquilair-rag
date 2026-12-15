@@ -2,7 +2,8 @@
 
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
 主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、入库元素
-类型集合（``INDEXED_ELEMENT_TYPES``）、Milvus 集合名与检索调参项的
+类型集合（``INDEXED_ELEMENT_TYPES``）、Milvus database 名（``DATABASE_NAME``，
+本体知识库独立于文档库的 database）与集合名、检索调参项的
 ``OntologyConfig`` 实例。
 
 与 ``base/config.py`` 同构（初始化即校验，fail-fast）：非法值直接抛
@@ -84,14 +85,15 @@ class OntologyConfig:
         （``PROJECT_ID``，即 ``PROJECT_IDS[0]``，兼容单项目语义的只读
         惯用入口）、令牌（``API_TOKEN``）、入库元素类型集合
         （``INDEXED_ELEMENT_TYPES``，只入这些类型并参与检索）、Milvus
-        集合名（``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密
+        database 名（``DATABASE_NAME``，本体知识库独立 database）与集合名
+        （``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME``）、稠密
         度量（``METRIC_TYPE``）、检索调参项（``RETRIEVAL_K`` /
         ``RECALL_RATIO`` / ``ENCODE_BATCH_SIZE``）与请求超时
         （``TIMEOUT_SECONDS``）。
 
-    平台地址、项目 ID 列表与入库元素类型是必填业务值（只允许配置在
-    config.ini，代码不内置默认），缺失即抛 ``ValueError``；其余调参项
-    带默认值。
+    平台地址、项目 ID 列表、入库元素类型与 Milvus database 名是必填
+    业务值（只允许配置在 config.ini，代码不内置默认），缺失即抛
+    ``ValueError``；其余调参项带默认值。
     """
 
     def __init__(self, config_file: str = DEFAULT_CONFIG_PATH) -> None:
@@ -140,13 +142,16 @@ class OntologyConfig:
         )
 
         #   2. Milvus 本体集合配置
+        # DATABASE_NAME：本体知识库独立的 Milvus database 名（文档库在
+        # [milvus] database_name，两库隔离互不影响）；必填项，代码不内置默认。
+        self.DATABASE_NAME = self.cf.get("ontology", "database_name", fallback="")
         # COLLECTION_NAME：本体元数据在 Milvus 中的集合名。
         self.COLLECTION_NAME = self.cf.get(
-            "ontology", "collection_name", fallback="rag_ontology"
+            "ontology", "collection_name", fallback="elements"
         )
         # LEDGER_COLLECTION_NAME：本体模型账本在 Milvus 中的集合名（带占位向量字段）。
         self.LEDGER_COLLECTION_NAME = self.cf.get(
-            "ontology", "ledger_collection_name", fallback="rag_ontology_ledger"
+            "ontology", "ledger_collection_name", fallback="ledger"
         )
         # METRIC_TYPE：稠密向量度量（strip 后统一大写；稠密索引固定 AUTOINDEX）。
         self.METRIC_TYPE = (
@@ -202,7 +207,9 @@ class OntologyConfig:
                     f"[ontology] indexed_element_types 含非法取值 {unknown}，"
                     f"可选：{list(ELEMENT_TYPES)}"
                 )
-        #   2. 必填集合名：collection_name 不可为空。
+        #   2. 必填名项：Milvus database 名与集合名都不可为空。
+        if not self.DATABASE_NAME:
+            violations.append("[ontology] database_name 未配置")
         if not self.COLLECTION_NAME:
             violations.append("[ontology] collection_name 不可为空")
         #   3. 度量方式枚举：必须在 IP / COSINE / L2 内（与全局 [retrieval] 同一份枚举）。
@@ -236,6 +243,7 @@ if __name__ == "__main__":
     print("项目 ID 列表:", ", ".join(config.PROJECT_IDS))
     print("主项目 ID:", config.PROJECT_ID)
     print("入库元素类型:", ", ".join(config.INDEXED_ELEMENT_TYPES))
+    print("Milvus database:", config.DATABASE_NAME)
     print("Milvus 集合:", config.COLLECTION_NAME)
     print("Milvus 账本集合:", config.LEDGER_COLLECTION_NAME)
     print("稠密度量:", config.METRIC_TYPE)
