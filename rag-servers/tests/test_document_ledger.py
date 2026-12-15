@@ -158,6 +158,8 @@ def test_upsert_document_creates_pending_row_and_reads_back(tmp_path, caplog) ->
     stored = client.collections[LEDGER_COLLECTION]["rows"]["doc-1"]
     assert stored["placeholder_vector"] == [0.0, 0.0]
     assert set(row) == set(DOCUMENT_OUTPUT_FIELDS)
+    # 登记类写入是整行替换（非 merge 模式）。
+    assert client.upsert_calls[-1]["partial_update"] is False
     assert "====文档账本登记完成==" in caplog.text
 
 
@@ -185,6 +187,8 @@ def test_upsert_document_update_keeps_status_and_created_at(tmp_path) -> None:
     assert row["content_hash"] == "hash-new"
     assert row["etag"] == "etag-new"
     assert row["file_name"] == "标准一.pdf"
+    # 登记类写入（含已存在行的覆盖）保持整行替换语义。
+    assert client.upsert_calls[-1]["partial_update"] is False
     assert client.upsert_calls[-1]["collection_name"] == LEDGER_COLLECTION
 
 
@@ -277,10 +281,12 @@ def test_knowledge_row_not_listed_as_document(tmp_path, caplog) -> None:
 def test_mark_document_status_with_and_without_chunk_count(tmp_path) -> None:
     """状态更新：带 chunk_count 写新值，不带时保留原值；错误原因按次写入。
 
+    更新类写入走 merge 模式（partial_update=True），patch 只含变更字段。
+
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；分块数被误清或未刷新即失败。
+        None；分块数被误清、未刷新、patch 字段集不符或未走 merge 即失败。
     """
     ledger, client, _ = make_ledger(tmp_path)
     seed_collection(client, rows=[build_document_row("doc-1", chunk_count=7)])
@@ -294,6 +300,21 @@ def test_mark_document_status_with_and_without_chunk_count(tmp_path) -> None:
     assert row["status"] == "failed"
     assert row["chunk_count"] == 9
     assert row["error_msg"] == "编码失败"
+
+    #   1. 带 chunk_count 的调用：merge 模式、patch 含 chunk_count。
+    write_with_count = client.upsert_calls[0]
+    assert write_with_count["partial_update"] is True
+    assert set(write_with_count["rows"][0]) == {
+        "id", "status", "error_msg", "chunk_count", "updated_at",
+    }
+    #   2. chunk_count=None 的调用：patch 不带 chunk_count 字段（保留原值）。
+    write_without_count = client.upsert_calls[1]
+    assert write_without_count["partial_update"] is True
+    assert set(write_without_count["rows"][0]) == {
+        "id", "status", "error_msg", "updated_at",
+    }
+    #   3. patch 不携带占位向量（merge 保留原值）。
+    assert "placeholder_vector" not in write_with_count["rows"][0]
 
 
 def test_mark_document_status_none_error_clears_and_truncates(tmp_path) -> None:
@@ -336,12 +357,13 @@ def test_mark_document_status_missing_row_is_silent(tmp_path) -> None:
 
 
 def test_update_document_etag_hit_and_miss(tmp_path) -> None:
-    """指纹回填命中时更新 etag 与更新时间；行不存在静默返回。
+    """指纹回填命中时以 merge 模式只写 etag/updated_at；行不存在静默返回。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；指纹未更新、时间未刷新或缺失路径产生写入即失败。
+        None；指纹未更新、时间未刷新、patch 字段集不符或缺失路径产生
+        写入即失败。
     """
     ledger, client, _ = make_ledger(tmp_path)
     seed_collection(client, rows=[build_document_row("doc-1", etag="old-etag")])
@@ -350,6 +372,11 @@ def test_update_document_etag_hit_and_miss(tmp_path) -> None:
     assert row["etag"] == "new-etag"
     assert row["updated_at"] != "2026-01-01T00:00:00+00:00"
     assert row["status"] == "ingested"
+    # merge 模式：patch 只含变更字段，不带占位向量。
+    write = client.upsert_calls[-1]
+    assert write["partial_update"] is True
+    assert set(write["rows"][0]) == {"id", "etag", "updated_at"}
+    assert "placeholder_vector" not in write["rows"][0]
 
     upsert_count = len(client.upsert_calls)
     ledger.update_document_etag("ghost", "new-etag")
@@ -358,12 +385,12 @@ def test_update_document_etag_hit_and_miss(tmp_path) -> None:
 
 
 def test_delete_document_rows_marks_deleted_and_returns_object_key(tmp_path) -> None:
-    """删除标记返回对象键并把行置为 deleted；不存在返回 None。
+    """删除标记以 merge 模式只写 status/updated_at 并返回对象键；不存在返回 None。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；对象键错误、状态未标记或缺失行为不符即失败。
+        None；对象键错误、状态未标记、patch 字段集不符或缺失行为不符即失败。
     """
     ledger, client, _ = make_ledger(tmp_path)
     seed_collection(client, rows=[build_document_row("doc-1")])
@@ -372,6 +399,11 @@ def test_delete_document_rows_marks_deleted_and_returns_object_key(tmp_path) -> 
     row = ledger.get_document_by_id("doc-1")
     assert row["status"] == "deleted"
     assert row["updated_at"] != "2026-01-01T00:00:00+00:00"
+    # merge 模式：patch 只含变更字段，其余（含占位向量）保留原值。
+    write = client.upsert_calls[-1]
+    assert write["partial_update"] is True
+    assert set(write["rows"][0]) == {"id", "status", "updated_at"}
+    assert "placeholder_vector" not in write["rows"][0]
     assert ledger.delete_document_rows("ghost") is None
 
 

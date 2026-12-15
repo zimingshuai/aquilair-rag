@@ -8,9 +8,14 @@
 并建 FLAT + IP 索引（稠密向量维度服务端要求 2~32768，1 维被拒，故取 2）。
 
 一致性约束：所有读操作使用强一致性（``consistency_level="Strong"``）——状态
-更新是「读出旧行、改字段、写回」，弱一致读可能读不到刚写的行。逐查询传参对
-``get`` / ``query`` 生效；``query_iterator`` 的服务端按集合默认一致性执行，
-因此创建集合时同时把默认一致性设为 Strong。
+更新是「读出旧行判存在、merge 写回变更字段」，弱一致读可能读不到刚写的行。
+逐查询传参对 ``get`` / ``query`` 生效；``query_iterator`` 的服务端按集合默认
+一致性执行，因此创建集合时同时把默认一致性设为 Strong。
+
+写入路径分两类：登记类（``upsert_document`` / ``upsert_knowledge_base``）
+整行写入保证新行全字段；更新类（ETag 回填 / 状态更新 / 删除标记）读旧行
+判存在后按 ``partial_update=True``（merge 模式）只写变更字段，其余字段
+（含占位向量）由 Milvus 保留原值。
 """
 
 from datetime import datetime, timezone
@@ -268,6 +273,9 @@ class DocumentLedger:
     def _write_row(self, row: dict) -> None:
         """整行写入账本（补占位向量后按主键 upsert，失败透传异常）。
 
+        登记类操作（``upsert_document`` / ``upsert_knowledge_base``）专用：
+        新行必须带全部声明字段，整行替换语义。
+
         Args:
             row: 待写入的账本行（须含全部声明字段，占位向量在此补齐）。
         Returns:
@@ -278,6 +286,24 @@ class DocumentLedger:
         # 占位向量：每次写入固定 [0.0, 0.0]，满足集合向量字段约束。
         row[PLACEHOLDER_VECTOR_FIELD] = list(PLACEHOLDER_VECTOR_VALUE)
         self._get_client().upsert(collection_name=self.collection_name, data=[row])
+
+    def _patch_row(self, patch: dict) -> None:
+        """按 merge 模式只更新账本行的给定字段（partial upsert）。
+
+        ``partial_update=True`` 的 merge 语义：只改给定字段、其余字段（含
+        占位向量）保留原值；不存在的主键在 merge 模式下会被 Milvus 拒绝，
+        因此调用前必须先经 ``_get_raw_row`` 确认行存在。
+
+        Args:
+            patch: 待更新字段子集（须含主键 ``id``；不含占位向量）。
+        Returns:
+            None。
+        Raises:
+            Exception: Milvus 写入失败时透传客户端异常。
+        """
+        self._get_client().upsert(
+            collection_name=self.collection_name, data=[patch], partial_update=True
+        )
 
     @staticmethod
     def _project_document(row: dict) -> dict:
@@ -445,6 +471,9 @@ class DocumentLedger:
     def update_document_etag(self, doc_id: str, etag: str) -> None:
         """回填存量文档记录的 ETag 指纹（行不存在时静默返回）。
 
+        merge 模式只写 ``etag`` 与 ``updated_at``，其余字段（含占位向量）
+        保留原值。
+
         Args:
             doc_id: 稳定文档标识。
             etag: MinIO 对象 ETag 指纹。
@@ -457,7 +486,7 @@ class DocumentLedger:
         existing = self._get_raw_row(doc_id)
         if existing is None:
             return
-        self._write_row({**existing, "etag": etag, "updated_at": self._now()})
+        self._patch_row({"id": doc_id, "etag": etag, "updated_at": self._now()})
         self.logger.info("====文档 ETag 回填完成==: %s", doc_id)
 
     def mark_document_status(
@@ -468,6 +497,9 @@ class DocumentLedger:
         error_msg: str | None = None,
     ) -> None:
         """更新文档处理状态（行不存在时静默返回，与原账本 UPDATE 语义一致）。
+
+        merge 模式只写变更字段：``chunk_count`` 为 None 时不带该字段（保留
+        原值）；``error_msg`` 为 None 时写空串（保持原清空语义）。
 
         Args:
             doc_id: 稳定文档标识。
@@ -486,20 +518,24 @@ class DocumentLedger:
             return
         # truncated_msg：截断后的失败原因，避免超长异常文本超出字段上限。
         truncated_msg = "" if error_msg is None else error_msg[:ERROR_MSG_MAX_LENGTH]
-        # carried_count：chunk_count 为 None 时保留原值，否则写新值。
-        carried_count = existing.get("chunk_count", 0) if chunk_count is None else chunk_count
-        row = {
-            **existing,
+        # patch：merge 模式只写变更字段；chunk_count 为 None 时不带该字段，
+        # 由 merge 保留旧行原值（等价原实现的 carried_count 语义）。
+        patch: dict = {
+            "id": doc_id,
             "status": status,
-            "chunk_count": carried_count,
             "error_msg": truncated_msg,
             "updated_at": self._now(),
         }
-        self._write_row(row)
+        if chunk_count is not None:
+            patch["chunk_count"] = chunk_count
+        self._patch_row(patch)
         self.logger.info("====文档状态更新==: %s -> %s", doc_id, status)
 
     def delete_document_rows(self, doc_id: str) -> str | None:
         """把文档标记为已删除（保留审计线索），返回其对象键。
+
+        merge 模式只写 ``status`` 与 ``updated_at``，其余字段（含占位向量）
+        保留原值。
 
         Args:
             doc_id: 稳定文档标识。
@@ -514,12 +550,13 @@ class DocumentLedger:
             return None
         # object_key：删除前取对象键（供 MinIO 侧后续清理或审计）。
         object_key = existing.get("object_key", "")
-        row = {
-            **existing,
-            "status": DOCUMENT_STATUS_DELETED,
-            "updated_at": self._now(),
-        }
-        self._write_row(row)
+        self._patch_row(
+            {
+                "id": doc_id,
+                "status": DOCUMENT_STATUS_DELETED,
+                "updated_at": self._now(),
+            }
+        )
         self.logger.info("====文档账本删除标记完成==: %s", doc_id)
         return object_key
 

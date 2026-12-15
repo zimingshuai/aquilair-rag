@@ -1,8 +1,9 @@
 """文档 Milvus 账本测试的共享常量、MilvusClient 替身与装配助手（不连真实服务）。
 
 主要 Input：预置的账本集合 Schema、文档行与知识库行。
-主要 Output：内存集合替身（支持创建 / 描述 / 加载 / 查询 / 迭代 / upsert / get，
-并记录 consistency_level 等调用参数）与测试配置、账本行夹具。
+主要 Output：内存集合替身（支持创建 / 描述 / 加载 / 查询 / 迭代 / 整行与
+merge 模式 upsert / get，并记录 consistency_level、partial_update 等调用参数）
+与测试配置、账本行夹具。
 
 替身只模拟 Milvus 的存储与标量过滤原语（记录调用参数 + 执行集合内的
 过滤读写），不做任何业务判断；集合缺失或未加载时按 Milvus 语义抛错。
@@ -219,16 +220,34 @@ class FakeMilvusClient:
         self.load_calls.append(collection_name)
 
     def upsert(self, collection_name: str, data, **kwargs) -> dict:
-        """按主键写入或覆盖行（整行替换语义），记录写入参数。"""
+        """按主键写入行：默认整行替换；``partial_update=True`` 时按 merge
+        语义把给定字段合并进现有行（其余字段保留），不存在的主键按
+        Milvus 语义报错。写入参数（含 partial_update 标志）记入调用记录。
+        """
         collection = self._require_loaded(collection_name)
         rows = data if isinstance(data, list) else [data]
+        partial = bool(kwargs.get("partial_update", False))
         primary = collection["primary"]
         for row in rows:
             if primary not in row:
                 raise KeyError(f"row missing primary key {primary!r}")
-            collection["rows"][row[primary]] = copy.deepcopy(row)
+            existing_row = collection["rows"].get(row[primary])
+            if partial and existing_row is None:
+                # merge 模式：不存在的主键被 Milvus 拒绝（对齐真实语义）。
+                raise RuntimeError(
+                    f"merge upsert on missing primary key {row[primary]!r}"
+                )
+            if partial:
+                # merge 语义：只合并给定字段，其余字段保留原值。
+                existing_row.update(copy.deepcopy(row))
+            else:
+                collection["rows"][row[primary]] = copy.deepcopy(row)
         self.upsert_calls.append(
-            {"collection_name": collection_name, "rows": copy.deepcopy(rows)}
+            {
+                "collection_name": collection_name,
+                "rows": copy.deepcopy(rows),
+                "partial_update": partial,
+            }
         )
         return {"upsert_count": len(rows)}
 
