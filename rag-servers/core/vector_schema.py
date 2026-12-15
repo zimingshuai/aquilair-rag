@@ -9,9 +9,9 @@
 构造与调参校验。
 """
 
-import hashlib
 import json
 
+from base.hashing import chunk_text_hash
 from pymilvus import DataType
 
 
@@ -95,11 +95,11 @@ def gen_chunk_id(doc_id: str, parent_idx: int, child_idx: int) -> str:
 
 
 def chunk_content_hash(text: str) -> str:
-    """计算分块文本哈希。
+    """计算分块文本哈希（委托 ``base.hashing`` 单一实现）。
 
     Args:
         text: 分块文本。
     Returns:
         UTF-8 文本的 SHA-1 十六进制摘要。
     """
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+    return chunk_text_hash(text)

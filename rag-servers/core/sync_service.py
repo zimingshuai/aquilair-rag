@@ -10,12 +10,12 @@
 本地磁盘占用只与并发处理中的单个文件相关，与知识库总量无关。
 """
 
-import hashlib
 import os
 import tempfile
 import threading
 import time
 
+from base import hashing
 from base.config import Config
 from base.create_logger import logger
 from core.document_processor import document_processor
@@ -67,18 +67,14 @@ class SyncService:
     # ===========二、对象入库==========
     @staticmethod
     def _hash_file(local_path: str) -> str:
-        """流式计算本地文件的内容哈希。
+        """流式计算本地文件的内容哈希（委托 ``base.hashing`` 单一实现）。
 
         Args:
             local_path: 本地文件路径。
         Returns:
             SHA-1 十六进制摘要。
         """
-        digest = hashlib.sha1()
-        with open(local_path, "rb") as source_file:
-            for block in iter(lambda: source_file.read(1024 * 1024), b""):
-                digest.update(block)
-        return digest.hexdigest()
+        return hashing.sha1_file(local_path)
 
     def _remove_local(self, local_path: str) -> None:
         """删除单个本地临时文件，失败仅记录告警。

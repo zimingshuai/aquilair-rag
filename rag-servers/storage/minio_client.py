@@ -4,11 +4,11 @@
 主要 Output：对象元数据、本地文件、对象键或内容哈希。
 """
 
-import hashlib
 import os
 
 from minio import Minio
 
+from base import hashing
 from base.config import Config
 from base.create_logger import logger
 
@@ -200,18 +200,18 @@ class MinioClient:
     # ===========四、内容哈希==========
     @staticmethod
     def sha1_hex(data: bytes) -> str:
-        """计算二进制内容的 SHA-1 摘要。
+        """计算二进制内容的 SHA-1 摘要（委托 ``base.hashing`` 单一实现）。
 
         Args:
             data: 待计算的二进制内容。
         Returns:
             SHA-1 十六进制摘要。
         """
-        return hashlib.sha1(data).hexdigest()
+        return hashing.sha1_hex(data)
 
     @staticmethod
     def content_hash(data: bytes) -> str:
-        """计算用于文档变更检测的内容哈希。
+        """计算用于文档变更检测的内容哈希（SHA-1，口径同 ``base.hashing``）。
 
         Args:
             data: 文档二进制内容。
