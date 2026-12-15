@@ -5,9 +5,11 @@
 
 初始化即校验（fail-fast）：枚举型与数值型调参项在 ``__init__`` 末尾统一
 校验，非法值直接抛 ``ValueError``，避免拼错的策略名被静默回退成默认值、
-让调参实验得出错误结论。稠密索引类型/度量方式及 PQ、HNSW 专属参数的
-合法区间属 Milvus 事实，由 ``core/vector_schema.validate_dense_params``
-在存储层启动时校验（依赖方向：core → base，本模块不反向引用）。
+让调参实验得出错误结论。稠密索引已固定 AUTOINDEX、稀疏索引固定
+SPARSE_INVERTED_INDEX + IP，无索引家族调参项；``metric_type`` 的合法取值
+（IP/COSINE/L2）在本模块校验，本体元数据侧的 IVF/HNSW 家族参数仍由
+``core/vector_schema.validate_dense_params`` 在本体存储层启动时校验
+（依赖方向：core → base，本模块不反向引用）。
 """
 
 import configparser
@@ -38,10 +40,8 @@ ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 VALID_FUSION_STRATEGIES = ("weighted", "rrf")
 # VALID_SPLIT_STRATEGIES：[retrieval] parent_split_strategy 合法取值。
 VALID_SPLIT_STRATEGIES = ("semantic", "recursive")
-# VALID_MISMATCH_ACTIONS：[retrieval] index_mismatch_action 合法取值。
-# fail_fast=存量索引与配置不一致时拒绝提供服务（默认，安全）；
-# use_existing=按存量索引真实类型/度量构造查询参数，服务不中断（调参期用）。
-VALID_MISMATCH_ACTIONS = ("fail_fast", "use_existing")
+# VALID_METRIC_TYPES：[retrieval] metric_type 合法取值（稠密向量度量）。
+VALID_METRIC_TYPES = ("IP", "COSINE", "L2")
 # VALID_MCP_TRANSPORTS：[mcp] transport 合法取值（mcp_server.py 启动方式）。
 VALID_MCP_TRANSPORTS = ("stdio", "sse", "streamable-http")
 
@@ -177,26 +177,12 @@ class Config:
             "retrieval", "max_sub_queries", fallback=3
         )
 
-        #   7a. 向量度量 / 索引类型 / 粗排融合（调参项）
-        # METRIC_TYPE：稠密向量度量方式 L2/IP/COSINE（向量客户端已做 L2 归一化，建议 IP）。
+        #   7a. 向量度量 / 粗排融合（调参项）
+        # METRIC_TYPE：稠密向量度量方式 L2/IP/COSINE（向量客户端已做 L2 归一化，建议 IP）；
+        # 稠密索引固定 AUTOINDEX（metric 即此值），稀疏索引固定 SPARSE_INVERTED_INDEX + IP。
         self.METRIC_TYPE = (
             self.cf.get("retrieval", "metric_type", fallback="IP").strip().upper()
         )
-        # DENSE_INDEX_TYPE：FLAT/IVF_FLAT/IVF_SQ8/IVF_PQ/HNSW。
-        self.DENSE_INDEX_TYPE = (
-            self.cf.get("retrieval", "dense_index_type", fallback="IVF_SQ8")
-            .strip()
-            .upper()
-        )
-        # PQ_M/PQ_BITS：仅 IVF_PQ 使用；PQ_M 必须整除稠密向量维度。
-        self.PQ_M = self.cf.getint("retrieval", "pq_m", fallback=32)
-        self.PQ_BITS = self.cf.getint("retrieval", "pq_bits", fallback=8)
-        # HNSW_*：仅 HNSW 使用——建图连接数、建图候选队列、查询候选队列。
-        self.HNSW_M = self.cf.getint("retrieval", "hnsw_m", fallback=16)
-        self.HNSW_EF_CONSTRUCTION = self.cf.getint(
-            "retrieval", "hnsw_ef_construction", fallback=200
-        )
-        self.HNSW_EF = self.cf.getint("retrieval", "hnsw_ef", fallback=128)
         # FUSION_STRATEGY：粗排融合策略 weighted=加权分数融合 / rrf=倒数排名融合。
         self.FUSION_STRATEGY = (
             self.cf.get("retrieval", "fusion_strategy", fallback="weighted")
@@ -208,35 +194,6 @@ class Config:
         self.DENSE_WEIGHT = self.cf.getfloat("retrieval", "dense_weight", fallback=1.0)
         self.SPARSE_WEIGHT = self.cf.getfloat(
             "retrieval", "sparse_weight", fallback=0.7
-        )
-        self.NPROBE = self.cf.getint("retrieval", "nprobe", fallback=2)
-        self.NLIST = self.cf.getint("retrieval", "nlist", fallback=10)
-        # IVF_AUTO：true=按实体规模动态计算 nlist/nprobe；false=用上方手动值。
-        self.IVF_AUTO = self.cf.getboolean("retrieval", "ivf_auto", fallback=True)
-        # IVF 动态规则参数（ivf_auto=true 生效）：nlist≈scale×√N，
-        # 每簇至少 points_per_list 个点，nlist 硬顶 max_nlist，
-        # nprobe≈nprobe_ratio×nlist。
-        self.IVF_LIST_SCALE = self.cf.getfloat(
-            "retrieval", "ivf_list_scale", fallback=4.0
-        )
-        self.IVF_POINTS_PER_LIST = self.cf.getint(
-            "retrieval", "ivf_points_per_list", fallback=10
-        )
-        self.IVF_MAX_NLIST = self.cf.getint("retrieval", "ivf_max_nlist", fallback=4096)
-        self.NPROBE_RATIO = self.cf.getfloat("retrieval", "nprobe_ratio", fallback=0.15)
-        # IVF_STALE_FACTOR：存量 nlist 与推荐值偏差超过该倍数时告警。
-        self.IVF_STALE_FACTOR = self.cf.getint(
-            "retrieval", "ivf_stale_factor", fallback=3
-        )
-        # NPROBE_CACHE_SECONDS：查询期动态 nprobe 的缓存时长（秒）。
-        self.NPROBE_CACHE_SECONDS = self.cf.getint(
-            "retrieval", "nprobe_cache_seconds", fallback=60
-        )
-        # INDEX_MISMATCH_ACTION：存量稠密索引与配置不一致时的处置策略。
-        self.INDEX_MISMATCH_ACTION = (
-            self.cf.get("retrieval", "index_mismatch_action", fallback="fail_fast")
-            .strip()
-            .lower()
         )
         # QUERY_REWRITE_STRATEGY：查询改写策略开关（设计文档 §7.2）；
         # false 时跳过 LLM 策略选择，恒走直接检索。
@@ -363,11 +320,7 @@ class Config:
                 self.PARENT_SPLIT_STRATEGY,
                 VALID_SPLIT_STRATEGIES,
             ),
-            (
-                "index_mismatch_action",
-                self.INDEX_MISMATCH_ACTION,
-                VALID_MISMATCH_ACTIONS,
-            ),
+            ("metric_type", self.METRIC_TYPE, VALID_METRIC_TYPES),
             ("mcp transport", self.MCP_TRANSPORT, VALID_MCP_TRANSPORTS),
         )
         for field, value, allowed in enum_items:
@@ -389,9 +342,6 @@ class Config:
             ("recall_ratio", self.RECALL_RATIO),
             ("max_sub_queries", self.MAX_SUB_QUERIES),
             ("rrf_k", self.RRF_K),
-            ("ivf_list_scale", self.IVF_LIST_SCALE),
-            ("ivf_points_per_list", self.IVF_POINTS_PER_LIST),
-            ("ivf_max_nlist", self.IVF_MAX_NLIST),
             ("parent_chunk_size", self.PARENT_CHUNK_SIZE),
             ("child_chunk_size", self.CHILD_CHUNK_SIZE),
             ("embedding timeout_seconds", self.EMBEDDING_TIMEOUT_SECONDS),
@@ -414,14 +364,6 @@ class Config:
                 f"embedding dimensions={self.EMBEDDING_DIMENSIONS} 必须为正数"
             )
 
-        if not 0 < self.NPROBE_RATIO <= 1:
-            violations.append(f"nprobe_ratio={self.NPROBE_RATIO} 须落在 (0, 1]")
-        if self.IVF_STALE_FACTOR < 2:
-            violations.append(f"ivf_stale_factor={self.IVF_STALE_FACTOR} 须 ≥2")
-        if self.NPROBE_CACHE_SECONDS < 0:
-            violations.append(
-                f"nprobe_cache_seconds={self.NPROBE_CACHE_SECONDS} 不可为负"
-            )
         if self.DENSE_WEIGHT < 0 or self.SPARSE_WEIGHT < 0:
             violations.append("dense_weight / sparse_weight 不可为负")
         if self.DENSE_WEIGHT + self.SPARSE_WEIGHT <= 0:
