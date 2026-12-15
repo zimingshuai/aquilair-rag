@@ -6,14 +6,15 @@
 主要 Output：正常同步调用序列与参数、分批编码拼接、变更检测跳过分支、
 快照哈希剔除 position 的断言结果。
 
-全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / PostgreSQL /
-本体平台；配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
+全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
+配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
 import copy
 from datetime import datetime
 
 from ontology.indexer import compute_snapshot_hash
+from ontology.ledger import ONTOLOGY_STATUS_INGESTED
 from ontology.model import ModelIndex
 from ontology.validate import validate_model
 from ontology_fixtures import sample_model
@@ -26,7 +27,6 @@ from ontology_indexer_fakes import (
     _make,
     _warned_model,
 )
-from storage.postgres_ontology import ONTOLOGY_STATUS_INGESTED
 
 
 # ===========一、正常同步==========
@@ -67,19 +67,17 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
         assert row["dense_vector"] == [float(index % 2), 0.1]  # 替身向量按批内序号
         assert row["sparse_vector"] == {5: 0.5}
         assert isinstance(row["timestamp"], int)
-    #   5. 账本模型行：封闭键集逐字段比较（name 为 None、snapshot 为原始数据）。
+    #   5. 账本模型行：封闭键集逐字段比较（name 为 None、不携带 snapshot）。
     assert len(stack.replaced) == 1
-    model_row, replaced_elements = stack.replaced[0]
+    model_row = stack.replaced[0]
     assert model_row == {
         "id": MOCK_PROJECT_ID,
         "name": None,
         "platform_url": MOCK_BASE_URL,
         "revision": 1,
         "element_count": 3,
-        "snapshot": data,
         "content_hash": compute_snapshot_hash(data),
     }
-    assert replaced_elements == elements
     #   6. 统计字典：封闭键集比较，synced_at 单独验证 ISO 可解析。
     synced_at = result.pop("synced_at")
     assert result == {

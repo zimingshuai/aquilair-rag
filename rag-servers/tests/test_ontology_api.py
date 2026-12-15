@@ -4,7 +4,7 @@
 主要 Output：§8.3 统一信封与对替身账本/编排器的预期投递调用。
 
 隔离策略：``api.ontology._get_ledger`` / ``_get_indexer`` 替换为记录调用
-参数的替身——单元测试不触碰真实 PostgreSQL/Milvus/本体平台；触发式同步
+参数的替身——单元测试不触碰真实 Milvus/本体平台；触发式同步
 的后台线程替换为「start 只登记、run 手动执行」的同步替身（不依赖 sleep，
 fixture teardown 补跑未执行的同步目标以释放互斥锁）；TestClient 不进入
 上下文管理器，lifespan（账本与 Milvus 准备）不会执行。
@@ -58,7 +58,7 @@ class _StubLedger:
         self.model_calls.append(model_id)
         if self.exc is not None:
             raise self.exc
-        # 模拟真实账本：每次返回新副本（端点默认请求会剔除 snapshot 键）。
+        # 模拟真实账本：每次返回新副本（端点不再剔除任何字段）。
         return dict(self.model_row) if self.model_row is not None else None
 
     def list_elements(self, model_id, element_type=None, include_disabled=False):
@@ -197,10 +197,10 @@ def _model_row(**overrides) -> dict:
         "revision": 7,
         "status": "ingested",
         "element_count": 2,
-        "snapshot": {"entities": []},
         "content_hash": "hash-model",
-        "error_msg": None,
-        "synced_at": None,
+        "error_msg": "",
+        "synced_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
     } | overrides
 
 
@@ -380,19 +380,17 @@ def test_model_missing_returns_404(client, monkeypatch) -> None:
     assert ledger.model_calls == [ontology_mod.ontology_config.PROJECT_ID]
 
 
-def test_model_snapshot_controlled_by_flag(client, monkeypatch) -> None:
-    """默认不含 snapshot 键；include_snapshot=true 时包含快照。
+def test_model_returns_ledger_row_without_snapshot(client, monkeypatch) -> None:
+    """模型端点原样返回账本行；账本行不含快照字段。
 
     Args:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
     _install_ledger(monkeypatch, _StubLedger(model_row=_model_row()))
-    default = client.get("/api/ontology/model", headers=_auth_header()).json()
-    assert "snapshot" not in default["data"]
-    assert default["data"]["revision"] == 7
-    with_snapshot = client.get("/api/ontology/model?include_snapshot=true", headers=_auth_header()).json()
-    assert with_snapshot["data"]["snapshot"] == {"entities": []}
+    data = client.get("/api/ontology/model", headers=_auth_header()).json()["data"]
+    assert data == _model_row()
+    assert "snapshot" not in data
 
 
 def test_model_ledger_error_returns_500(client, monkeypatch) -> None:
@@ -402,10 +400,11 @@ def test_model_ledger_error_returns_500(client, monkeypatch) -> None:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
-    _install_ledger(monkeypatch, _StubLedger(exc=RuntimeError("PG 不可用")))
+    _install_ledger(monkeypatch, _StubLedger(exc=RuntimeError("Milvus 不可用")))
     response = client.get("/api/ontology/model", headers=_auth_header())
     assert response.status_code == 500
     assert response.json()["code"] == 500
+    assert "请检查 Milvus 可用性" in response.json()["message"]
 
 
 # ===========五、元素列举==========
@@ -501,10 +500,11 @@ def test_elements_ledger_error_returns_500(client, monkeypatch) -> None:
         client: 管理应用测试客户端夹具。
         monkeypatch: pytest 属性替换工具。
     """
-    _install_ledger(monkeypatch, _StubLedger(exc=RuntimeError("PG 不可用")))
+    _install_ledger(monkeypatch, _StubLedger(exc=RuntimeError("Milvus 不可用")))
     response = client.get("/api/ontology/elements", headers=_auth_header())
     assert response.status_code == 500
     assert response.json()["code"] == 500
+    assert "请检查 Milvus 可用性" in response.json()["message"]
 
 
 # ===========六、元素详情==========

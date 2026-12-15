@@ -37,10 +37,10 @@ class OntologyConfig:
     Return:
         初始化后通过大写实例属性提供平台地址（``PLATFORM_BASE_URL``）、
         项目标识（``PROJECT_ID``）、令牌（``API_TOKEN``）、Milvus
-        集合与稠密索引参数（``COLLECTION_NAME`` / ``DENSE_INDEX_TYPE`` /
-        ``METRIC_TYPE`` / ``NLIST`` / ``NPROBE`` / ``HNSW_*``）、检索调参项
-        （``RETRIEVAL_K`` / ``RECALL_RATIO`` / ``ENCODE_BATCH_SIZE``）与
-        请求超时（``TIMEOUT_SECONDS``）。
+        集合与稠密索引参数（``COLLECTION_NAME`` / ``LEDGER_COLLECTION_NAME`` /
+        ``DENSE_INDEX_TYPE`` / ``METRIC_TYPE`` / ``NLIST`` / ``NPROBE`` /
+        ``HNSW_*``）、检索调参项（``RETRIEVAL_K`` / ``RECALL_RATIO`` /
+        ``ENCODE_BATCH_SIZE``）与请求超时（``TIMEOUT_SECONDS``）。
 
     平台地址与项目 ID 是必填业务值（只允许配置在 config.ini，代码不内置
     默认），缺失即抛 ``ValueError``；其余调参项带默认值。
@@ -79,6 +79,10 @@ class OntologyConfig:
         # COLLECTION_NAME：本体元数据在 Milvus 中的集合名。
         self.COLLECTION_NAME = self.cf.get(
             "ontology", "collection_name", fallback="rag_ontology"
+        )
+        # LEDGER_COLLECTION_NAME：本体模型账本在 Milvus 中的集合名（带占位向量字段）。
+        self.LEDGER_COLLECTION_NAME = self.cf.get(
+            "ontology", "ledger_collection_name", fallback="rag_ontology_ledger"
         )
         # DENSE_INDEX_TYPE：稠密索引类型（strip 后统一大写）。
         self.DENSE_INDEX_TYPE = (
@@ -211,6 +215,7 @@ if __name__ == "__main__":
     print("平台根地址:", config.PLATFORM_BASE_URL)
     print("项目 ID:", config.PROJECT_ID)
     print("Milvus 集合:", config.COLLECTION_NAME)
+    print("Milvus 账本集合:", config.LEDGER_COLLECTION_NAME)
     print("索引类型 / 度量:", config.DENSE_INDEX_TYPE, "/", config.METRIC_TYPE)
     print("IVF 参数 nlist / nprobe:", config.NLIST, "/", config.NPROBE)
     print(

@@ -1,15 +1,14 @@
 """本体元数据管理端点：触发同步、查询模型状态与列举/查询单个元素。
 
 主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、模型状态
-查询（可选 include_snapshot）、元素列举（类型 / 关键字 / 停用开关 / 条数
-上限）与单元素引用码。
+查询、元素列举（类型 / 关键字 / 停用开关 / 条数上限）与单元素引用码。
 主要 Output：§8.3 统一信封——同步触发回执、本体模型行、精简元素列表与
 元素全量账本行。
 
 职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体同步
 的唯一写入链路是 ``ontology/indexer.py``（拉取→校验→编码→写 Milvus→写
 账本），管理接口只投递同步意图并立即返回；模型与元素读取全部委托
-``storage/postgres_ontology`` 账本。查询失败返回明确错误码并记日志，
+``ontology/ledger`` 账本（Milvus）。查询失败返回明确错误码并记日志，
 不吞异常返回空数据冒充成功。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。触发式同步
@@ -30,8 +29,8 @@ from api.envelope import error, ok
 from base.create_logger import logger
 from ontology.config import OntologyConfig
 from ontology.indexer import OntologyIndexer
+from ontology.ledger import OntologyLedger
 from ontology.schema import ELEMENT_TYPES
-from storage.postgres_ontology import OntologyLedger
 
 
 # ===========一、模块常量==========
@@ -149,11 +148,9 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         )
 
     @router.get("/api/ontology/model", response_model=None)
-    def get_ontology_model(include_snapshot: bool = False) -> dict | JSONResponse:
+    def get_ontology_model() -> dict | JSONResponse:
         """查询本体模型的最新同步状态。
 
-        Args:
-            include_snapshot: True 时随信封返回工作区原始快照（体积较大）。
         Returns:
             成功信封携带模型账本行；尚未同步返回 404；账本查询失败 500。
         """
@@ -163,12 +160,9 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
             logger.exception(
                 "====本体模型状态查询失败==: 项目 %s", ontology_config.PROJECT_ID
             )
-            return error(500, "本体模型状态查询失败，请检查 PostgreSQL 可用性")
+            return error(500, "本体模型状态查询失败，请检查 Milvus 可用性")
         if model_row is None:
             return error(404, "本体模型尚未同步")
-        if not include_snapshot:
-            # 快照体积大且默认不需要：从返回字典剔除（账本行为查询新副本）。
-            model_row.pop("snapshot", None)
         return ok(model_row)
 
     @router.get("/api/ontology/elements", response_model=None)
@@ -220,7 +214,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
             logger.exception(
                 "====本体元素列表查询失败==: 项目 %s", ontology_config.PROJECT_ID
             )
-            return error(500, "本体元素列表查询失败，请检查 PostgreSQL 可用性")
+            return error(500, "本体元素列表查询失败，请检查 Milvus 可用性")
         return ok(
             {
                 "model_id": ontology_config.PROJECT_ID,
@@ -250,7 +244,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 ontology_config.PROJECT_ID,
                 ref_code,
             )
-            return error(500, "本体元素详情查询失败，请检查 PostgreSQL 可用性")
+            return error(500, "本体元素详情查询失败，请检查 Milvus 可用性")
         if element is None:
             return error(404, f"本体元素不存在: {ref_code}")
         return ok(element)

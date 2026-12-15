@@ -5,8 +5,8 @@
 主要 Output：各失败路径 mark_failed 参数与原样抛出、失败后下游停摆、
 元素契约违规点名、并发重入互斥与零元素模型跳过编码的断言结果。
 
-全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / PostgreSQL /
-本体平台；配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
+全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
+配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
 import pytest
@@ -70,7 +70,7 @@ FAILURE_CASES = [
         "mark_failed_fails_too",
         FakeStack(
             client_error=RuntimeError("平台故障"),
-            mark_error=RuntimeError("PostgreSQL 不可用"),
+            mark_error=RuntimeError("Milvus 不可用"),
         ),
         RuntimeError,
         "平台故障",
@@ -291,6 +291,6 @@ def test_sync_zero_elements_skips_encode_but_replaces(tmp_path) -> None:
     assert stack.batches == []
     assert stack.inserted_rows == []
     assert stack.deleted_ids == [MOCK_PROJECT_ID]
-    assert stack.replaced[0][0]["element_count"] == 0
+    assert stack.replaced[0]["element_count"] == 0
     assert result["element_count"] == 0
     assert result["counts_by_type"] == {}

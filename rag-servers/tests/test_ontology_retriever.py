@@ -6,7 +6,7 @@
 融合分数契约、阈值与 top_k 裁剪、集合初始化幂等、list_elements 过滤
 与 get_element 透传的断言结果。
 
-全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / PostgreSQL；
+全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
@@ -399,11 +399,13 @@ def test_list_elements_passes_args_and_trims_fields(tmp_path) -> None:
     # expected：精简字段期望值；账本行额外带 content/payload 冗余字段。
     expected = {"id": "a1", "element_type": "action", "ref_code": "ACT_A",
                 "name": "动作A", "enabled": True, "parent_id": "a1"}
+    store = FakeStore()
     ledger = FakeLedger(rows=[dict(expected, content="多余字段", payload={"x": 1})])
-    items = _retriever(tmp_path, ledger=ledger).list_elements(
+    items = _retriever(tmp_path, store=store, ledger=ledger).list_elements(
         element_type="action", include_disabled=True
     )
     assert ledger.list_args == (MOCK_PROJECT_ID, "action", True)
+    assert store.ensure_calls == 1
     assert items == [expected]
 
 
@@ -457,9 +459,11 @@ def test_get_element_passthrough(tmp_path) -> None:
     element = {"id": "proj:function:FUNC_X", "element_type": "function",
                "ref_code": "FUNC_X", "name": "函数X", "enabled": True,
                "parent_id": "proj:function:FUNC_X", "payload": {"inputs": []}}
+    store = FakeStore()
     ledger = FakeLedger(element=element)
-    result = _retriever(tmp_path, ledger=ledger).get_element("  FUNC_X  ")
+    result = _retriever(tmp_path, store=store, ledger=ledger).get_element("  FUNC_X  ")
     assert ledger.get_args == (MOCK_PROJECT_ID, "FUNC_X")
+    assert store.ensure_calls == 1
     assert result == element  # 原样透传，不裁剪字段
 
 

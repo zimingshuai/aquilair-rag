@@ -8,7 +8,7 @@ FakeStack 以 client/store/ledger/embedder/builder 五个角色注入
 ``OntologyIndexer``：各角色方法互异（fetch_workspace_model /
 ensure_collection / delete_by_model / insert / get_model / replace_model /
 mark_failed / encode / ``__call__``），共享一份调用日志供序列断言。
-全部为进程内替身，不连接真实 Milvus / 向量服务 / PostgreSQL / 本体平台；
+全部为进程内替身，不连接真实 Milvus / 向量服务 / 本体平台；
 地址与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
@@ -107,7 +107,7 @@ class FakeStack:
         self.get_model_args = None  # (model_id,) 最近一次账本查询参数
         self.deleted_ids = []  # delete_by_model 收到的项目 ID
         self.inserted_rows = None  # 最近一次 insert 的行列表
-        self.replaced = []  # (model_row, elements) 账本替换调用记录
+        self.replaced = []  # 账本替换模型行调用记录（每项为 model_row 副本）
         self.failed_args = []  # (model_id, platform_url, error_msg) 失败标记记录
         self.batches = []  # 每批送编码的文本列表
 
@@ -150,12 +150,12 @@ class FakeStack:
             raise self.get_error
         return self.model_row
 
-    def replace_model(self, model, elements):
-        """ledger 角色：记录替换入参（副本），写入故障时抛错。"""
+    def replace_model(self, model):
+        """ledger 角色：记录模型行替换入参（副本），写入故障时抛错。"""
         self.call_log.append("replace_model")
         if self.replace_error is not None:
             raise self.replace_error
-        self.replaced.append((model, [dict(element) for element in elements]))
+        self.replaced.append(dict(model))
 
     def mark_failed(self, model_id, platform_url, error_msg):
         """ledger 角色：先记录失败标记参数，再按预设抛错（测标记自身失败）。"""

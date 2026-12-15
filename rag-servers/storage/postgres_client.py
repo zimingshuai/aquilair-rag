@@ -126,7 +126,7 @@ class PostgresClient:
         ensure_database_exists(Config(), self.logger)
 
     def ensure_tables(self) -> None:
-        """幂等创建账本表和索引（含本体模型与本体元素两张本体账本表）。
+        """幂等创建文档库账本表和索引。
 
         Returns:
             None。
@@ -137,8 +137,6 @@ class PostgresClient:
             with connection.cursor() as cursor:
                 cursor.execute(postgres_schema.CREATE_TABLES_SQL)
                 cursor.execute(postgres_schema.MIGRATE_DOCUMENT_ETAG_SQL)
-                # 本体模型与本体元素表随账本初始化一并建好
-                cursor.execute(postgres_schema.CREATE_ONTOLOGY_TABLES_SQL)
         self.logger.info("====PostgreSQL 账本表准备完成==")
 
     # ===========三、知识库账本==========

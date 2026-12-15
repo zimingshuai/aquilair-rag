@@ -96,8 +96,9 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     config = OntologyConfig(_write_ini(tmp_path, ""))
     assert config.PLATFORM_BASE_URL == MOCK_BASE_URL
     assert config.PROJECT_ID == MOCK_PROJECT_ID
-    # 集合名默认值：规格规定的调参默认（rag_ontology）。
+    # 集合名默认值：规格规定的调参默认（rag_ontology / rag_ontology_ledger）。
     assert config.COLLECTION_NAME == "rag_ontology"
+    assert config.LEDGER_COLLECTION_NAME == "rag_ontology_ledger"
     assert config.DENSE_INDEX_TYPE == "FLAT"
     assert config.METRIC_TYPE == "IP"
     assert config.NLIST == 10
@@ -111,6 +112,19 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     assert config.ENCODE_BATCH_SIZE == 64
     assert config.TIMEOUT_SECONDS == 30
     assert config.API_TOKEN == ""
+
+
+def test_ledger_collection_name_read_from_ini(tmp_path) -> None:
+    """验证 ledger_collection_name 配置行被读取为 LEDGER_COLLECTION_NAME。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；读取值不符即失败。
+    """
+    path = _write_ini(tmp_path, "ledger_collection_name = test-ledger-collection")
+    config = OntologyConfig(path)
+    assert config.LEDGER_COLLECTION_NAME == "test-ledger-collection"
 
 
 def test_trailing_slashes_stripped(tmp_path) -> None:

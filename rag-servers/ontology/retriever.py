@@ -6,9 +6,9 @@
 精简列举结果与单元素详情（或 None）。
 
 职责边界：本模块是编排层，只回答「怎么过滤、怎么去重、怎么打分」；
-双向量编码与混合检索力学委托 ``core`` 既有组件，元素行的存取委托
-``ontology/store.py``（Milvus）与 ``storage/postgres_ontology.py``
-（PostgreSQL 账本）。分数口径与 ``core/rag_system.py`` 一致：融合分
+双向量编码与混合检索力学委托 ``core`` 既有组件，元素行的向量存取委托
+``ontology/store.py``（Milvus），元素精确查询委托 ``ontology/ledger.py``
+（元素集合的标量查询）。分数口径与 ``core/rag_system.py`` 一致：融合分
 归一化（``fusion_normalized``）；编码与向量检索失败则原样抛出。
 """
 
@@ -19,9 +19,9 @@ from core.hybrid_search import normalize_scores
 from core.rag_system import SCORE_SOURCE_FUSION
 from core.vector_schema import json_list
 from ontology.config import OntologyConfig
+from ontology.ledger import OntologyLedger
 from ontology.schema import ELEMENT_TYPES
 from ontology.store import OntologyStore
-from storage.postgres_ontology import OntologyLedger
 
 
 # ===========一、编排常量==========
@@ -35,7 +35,7 @@ class OntologyRetriever:
 
     Input:
         ``OntologyConfig`` 配置实例，及可注入的 store（Milvus 存储层）、
-        embedder（双向量编码客户端）与 ledger（PostgreSQL 账本）；
+        embedder（双向量编码客户端）与 ledger（Milvus 账本）；
         缺省取项目既有单例或按既有方式构造。
     Return:
         ``search(...)`` 返回去重并按融合分归一化排序后的本体元素
@@ -65,7 +65,7 @@ class OntologyRetriever:
         # project_id：检索过滤与账本查询都限定本项目（构造时固化）。
         self.project_id = config.PROJECT_ID
         self.logger = logger
-        # 协作组件：Milvus 存储层、双向量编码与 PostgreSQL 账本。
+        # 协作组件：Milvus 存储层、双向量编码与 Milvus 账本。
         self.store = store or self._build_store(config)
         self.embedder = embedder or embedding_client
         self.ledger = ledger or OntologyLedger()
@@ -153,7 +153,10 @@ class OntologyRetriever:
         keyword: str | None = None,
         limit: int | None = None,
     ) -> list[dict]:
-        """按条件精确列举本体元素（委托账本查询，不触碰向量库）。
+        """按条件精确列举本体元素（元素集合就绪后委托账本标量查询）。
+
+        只做元素集合的标量过滤查询，不做向量相似度检索；关键字匹配与
+        条数截断在内存中完成。
 
         Args:
             element_type: 可选元素类型过滤；非 None 时须在 ``ELEMENT_TYPES`` 内。
@@ -166,6 +169,7 @@ class OntologyRetriever:
             ``enabled``/``parent_id``。
         Raises:
             ValueError: 元素类型或 limit 非法时抛出。
+            Exception: 元素集合准备或账本查询失败时透传。
         """
         if element_type is not None and element_type not in ELEMENT_TYPES:
             raise ValueError(f"element_type={element_type!r} 非法，可选：{ELEMENT_TYPES}")
@@ -173,6 +177,7 @@ class OntologyRetriever:
             not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
         ):
             raise ValueError(f"limit={limit!r} 必须为正整数")
+        self._ensure_collection()
         rows = self.ledger.list_elements(
             self.project_id,
             element_type=element_type,
@@ -211,9 +216,11 @@ class OntologyRetriever:
             账本元素行字典；不存在时返回 ``None``。
         Raises:
             ValueError: 引用码为空时抛出。
+            Exception: 元素集合准备或账本查询失败时透传。
         """
         if ref_code is None or not str(ref_code).strip():
             raise ValueError("ref_code 不可为空（去空白后为空串）")
+        self._ensure_collection()
         return self.ledger.get_element(self.project_id, str(ref_code).strip())
 
     # ===========二 4、内部辅助==========

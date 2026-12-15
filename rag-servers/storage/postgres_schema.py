@@ -1,7 +1,7 @@
-"""定义 RAG 元数据账本与本体账本的 PostgreSQL Schema。
+"""定义 RAG 文档库账本的 PostgreSQL Schema。
 
 主要 Input：无，由 PostgreSQL 客户端直接执行建表与读写语句。
-主要 Output：幂等建表 SQL 常量（账本三表 + 本体两表）与账本查询写入语句。
+主要 Output：幂等建表 SQL 常量（知识库 / 文档 / 分块映射三表）与账本查询写入语句。
 """
 
 # ===========一、账本 Schema==========
@@ -131,105 +131,3 @@ INSERT_CHUNK_MAPS_SQL = """
 """
 # GET_CHUNK_IDS_BY_DOC_SQL：按文档取全部 chunk_id（精确删除向量用）。
 GET_CHUNK_IDS_BY_DOC_SQL = "SELECT chunk_id FROM chunk_map WHERE doc_id=%s"
-
-
-# ===========四、本体账本 Schema==========
-# CREATE_ONTOLOGY_TABLES_SQL：幂等创建本体模型与本体元素表及其索引。
-CREATE_ONTOLOGY_TABLES_SQL = """
-    -- 本体模型：每个本体项目一行，记录最近一次同步到的修订号、状态与原始响应快照
-    CREATE TABLE IF NOT EXISTS ontology_model (
-        id            VARCHAR PRIMARY KEY,                 -- 本体项目 ID（平台 projectId）
-        name          VARCHAR,                             -- 项目名称（平台未返回时可为空）
-        platform_url  VARCHAR NOT NULL,                    -- 平台接口根地址
-        revision      BIGINT NOT NULL DEFAULT 0,           -- 已入库的工作区修订号
-        status        VARCHAR NOT NULL DEFAULT 'pending',  -- 同步状态：pending / ingested / failed
-        element_count INT DEFAULT 0,                       -- 最近一次成功入库的元素数
-        snapshot      JSONB,                               -- 工作区模型原始响应（接口返回的 data 部分）
-        content_hash  VARCHAR,                             -- 快照内容哈希
-        error_msg     TEXT,                                -- 最近一次失败原因
-        synced_at     TIMESTAMPTZ,                         -- 最近一次成功同步时间
-        created_at    TIMESTAMPTZ DEFAULT now(),           -- 创建时间
-        updated_at    TIMESTAMPTZ DEFAULT now()            -- 更新时间
-    );
-
-    -- 本体元素：检索单元的精确账本（按引用码取元素、按类型列举）
-    CREATE TABLE IF NOT EXISTS ontology_element (
-        id            VARCHAR PRIMARY KEY,                 -- 元素 ID（与 Milvus 主键一致）
-        model_id      VARCHAR NOT NULL REFERENCES ontology_model(id),
-                                                           -- 所属本体项目
-        element_type  VARCHAR NOT NULL,                    -- 元素类型
-        ref_code      VARCHAR NOT NULL,                    -- 平台稳定引用标识
-        name          VARCHAR NOT NULL,                    -- 元素名称
-        enabled       BOOLEAN NOT NULL,                    -- 是否启用
-        parent_id     VARCHAR NOT NULL,                    -- 父元素 ID
-        search_text   TEXT NOT NULL,                       -- 送编码的检索文本
-        content       TEXT NOT NULL,                       -- 返回与重排用的可读全文
-        payload       JSONB NOT NULL,                      -- 结构化载荷
-        content_hash  VARCHAR NOT NULL,                    -- 载荷哈希
-        created_at    TIMESTAMPTZ DEFAULT now()            -- 创建时间
-    );
-    -- 本体元素：按项目 + 类型列举
-    CREATE INDEX IF NOT EXISTS idx_ontology_element_model_type
-        ON ontology_element (model_id, element_type);
-    -- 本体元素：同一项目内同类型元素的引用码唯一
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_ontology_element_model_ref
-        ON ontology_element (model_id, element_type, ref_code);
-"""
-
-
-# ===========五、本体账本查询==========
-# UPSERT_ONTOLOGY_MODEL_SQL：插入或更新本体模型行（成功入库后全量覆盖并刷新更新时间）。
-UPSERT_ONTOLOGY_MODEL_SQL = """
-    INSERT INTO ontology_model (
-        id, name, platform_url, revision, status,
-        element_count, snapshot, content_hash, error_msg, synced_at
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    ON CONFLICT (id) DO UPDATE SET
-        name=EXCLUDED.name, platform_url=EXCLUDED.platform_url,
-        revision=EXCLUDED.revision, status=EXCLUDED.status,
-        element_count=EXCLUDED.element_count, snapshot=EXCLUDED.snapshot,
-        content_hash=EXCLUDED.content_hash, error_msg=EXCLUDED.error_msg,
-        synced_at=EXCLUDED.synced_at, updated_at=now()
-"""
-
-# MARK_ONTOLOGY_MODEL_FAILED_SQL：插入或更新为失败态（不覆盖已有修订号与快照）。
-MARK_ONTOLOGY_MODEL_FAILED_SQL = """
-    INSERT INTO ontology_model (id, platform_url, status, error_msg)
-    VALUES (%s, %s, 'failed', %s)
-    ON CONFLICT (id) DO UPDATE SET status='failed',
-        error_msg=EXCLUDED.error_msg, platform_url=EXCLUDED.platform_url,
-        updated_at=now()
-"""
-
-# GET_ONTOLOGY_MODEL_SQL：按项目 ID 查询本体模型行。
-GET_ONTOLOGY_MODEL_SQL = "SELECT * FROM ontology_model WHERE id=%s"
-
-# DELETE_ONTOLOGY_ELEMENTS_SQL：整库替换元素前清空该项目的旧元素行。
-DELETE_ONTOLOGY_ELEMENTS_SQL = "DELETE FROM ontology_element WHERE model_id=%s"
-
-# INSERT_ONTOLOGY_ELEMENTS_SQL：execute_values 批量写入元素行（行占位由 %s 承载；
-# 列清单与 ontology_element 建表列顺序一一对应）。
-INSERT_ONTOLOGY_ELEMENTS_SQL = """
-    INSERT INTO ontology_element (
-        id, model_id, element_type, ref_code, name,
-        enabled, parent_id, search_text, content, payload, content_hash
-    ) VALUES %s
-"""
-
-# LIST_ONTOLOGY_ELEMENTS_SQL：按项目列举本体元素（类型/启用过滤片段由封装层追加）。
-LIST_ONTOLOGY_ELEMENTS_SQL = "SELECT * FROM ontology_element WHERE model_id=%s"
-# ELEMENT_TYPE_FILTER_SQL：按元素类型过滤的追加片段（参数与片段顺序对应）。
-ELEMENT_TYPE_FILTER_SQL = " AND element_type=%s"
-# ENABLED_ONLY_FILTER_SQL：仅保留启用元素的追加片段（无参数）。
-ENABLED_ONLY_FILTER_SQL = " AND enabled=TRUE"
-
-# GET_ONTOLOGY_ELEMENT_SQL：按项目 + 引用码精确查询单个元素。
-GET_ONTOLOGY_ELEMENT_SQL = (
-    "SELECT * FROM ontology_element WHERE model_id=%s AND ref_code=%s"
-)
-
-# COUNT_ONTOLOGY_ELEMENTS_BY_TYPE_SQL：按项目统计各元素类型的行数。
-COUNT_ONTOLOGY_ELEMENTS_BY_TYPE_SQL = """
-    SELECT element_type, count(*) AS total FROM ontology_element
-    WHERE model_id=%s GROUP BY element_type ORDER BY element_type
-"""

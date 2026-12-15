@@ -1,15 +1,15 @@
 """本体元数据同步编排：拉取工作区模型并全量入库的可重试链路。
 
 主要 Input：``OntologyConfig`` 配置与可注入的协作组件——平台客户端
-（``MetadataClient``）、Milvus 存储层（``OntologyStore``）、PostgreSQL
-账本（``OntologyLedger``）、双向量编码客户端与单元化函数
+（``MetadataClient``）、Milvus 存储层（``OntologyStore``）、Milvus 账本
+（``OntologyLedger``）、双向量编码客户端与单元化函数
 （``ModelIndex -> list[dict]``）。
 主要 Output：单轮同步的统计字典（修订号、元素数、分类型计数、警告与
 同步时间）；失败时账本行标记 failed 并原样抛出异常。
 
 链路：拉取 → 快照哈希变更检测（内容未变跳过，画布坐标 ``position``
 不参与哈希）→ 模型校验 → 单元化 → 契约校验 → 集合就绪 → 分批编码 →
-写 Milvus（先删旧再插新）→ 写账本（单事务整库替换）。任何环节失败都
+写 Milvus（先删旧再插新）→ 写账本（整行替换模型行）。任何环节失败都
 先 ``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败后继续写入；
 ``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。
 """
@@ -25,12 +25,12 @@ from base.create_logger import logger
 from core.embedding_client import EmbeddingClient, embedding_client
 from ontology.config import OntologyConfig
 from ontology.elements import build_elements
+from ontology.ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from ontology.metadata_client import MetadataClient
 from ontology.model import ModelIndex
 from ontology.schema import ELEMENT_TYPES
 from ontology.store import OntologyStore
 from ontology.validate import validate_model
-from storage.postgres_ontology import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 
 
 # ===========一、模块常量与异常==========
@@ -194,7 +194,7 @@ class OntologyIndexer:
 
     Input:
         ``OntologyConfig`` 配置，及可注入的 client（平台客户端）、store
-        （Milvus 存储层）、ledger（PostgreSQL 账本）、embedder（双向量
+        （Milvus 存储层）、ledger（Milvus 账本）、embedder（双向量
         编码客户端）与 builder（单元化函数）。
     Return:
         ``sync(force)`` 返回单轮同步统计字典；失败时账本标记 failed 并
@@ -217,7 +217,7 @@ class OntologyIndexer:
             client: 平台客户端；缺省构造 ``MetadataClient(config)``。
             store: Milvus 存储层；缺省按 ``OntologyStore.from_config(config)``
                 构造（与检索编排共用统一构造入口）。
-            ledger: PostgreSQL 账本；缺省构造 ``OntologyLedger()``。
+            ledger: Milvus 账本；缺省构造 ``OntologyLedger()``。
             embedder: 双向量编码客户端；缺省取项目包级单例。
             builder: 单元化函数（``ModelIndex -> list[dict]``）；缺省取
                 ``ontology.elements.build_elements``。
@@ -229,7 +229,7 @@ class OntologyIndexer:
         # 账本写入与失败标记全程使用，不随 config 事后变动。
         self.project_id = config.PROJECT_ID
         self.platform_url = config.PLATFORM_BASE_URL
-        # 协作组件：平台拉取、Milvus 存储、PostgreSQL 账本与双向量编码。
+        # 协作组件：平台拉取、Milvus 存储、Milvus 账本与双向量编码。
         self.client = client or MetadataClient(config)
         self.store = store or OntologyStore.from_config(config)
         self.ledger = ledger or OntologyLedger()
@@ -324,18 +324,17 @@ class OntologyIndexer:
         except Exception as exc:
             self._mark_failed(f"本体元素写入 Milvus 失败：{exc}")
             raise
-        #   10. 写账本：单事务整库替换模型行与元素行。
+        #   10. 写账本：整行写入模型行（元素行已在上一步写入元素集合）。
         model_row = {
             "id": self.project_id,              # 本体项目 ID
             "name": None,                       # 接口不返回项目名，置空
             "platform_url": self.platform_url,  # 平台接口根地址
             "revision": model.revision,         # 工作区修订号
             "element_count": len(elements),     # 元素数量
-            "snapshot": data,                   # 工作区原始响应
             "content_hash": content_hash,       # 快照内容哈希
         }
         try:
-            self.ledger.replace_model(model_row, elements)
+            self.ledger.replace_model(model_row)
         except Exception as exc:
             self._mark_failed(f"本体账本写入失败：{exc}")
             raise
@@ -502,7 +501,7 @@ class OntologyIndexer:
     def _mark_failed(self, message: str) -> None:
         """把失败原因写入账本失败标记（自身失败只记日志，不覆盖原异常）。
 
-        PostgreSQL 不可用时 ``mark_failed`` 会抛异常；此处捕获后记 error
+        Milvus 不可用时 ``mark_failed`` 会抛异常；此处捕获后记 error
         日志，调用方随后的 ``raise`` 仍抛出原始异常。
 
         Args:

@@ -9,10 +9,10 @@
 职责边界：本模块只做鉴权、参数校验、信封组装与编排委托——入库与重建
 的唯一写入链路仍是 ``core/sync_service``（含 §5.4 入库前幂等清理与单
 文档失败隔离），本体元数据同步的唯一写入链路是 ``ontology/indexer.py``
-（拉取→校验→编码→写 Milvus→写账本），账本读写归 ``storage/postgres_client``
-与 ``storage/postgres_ontology``，对象存储归 ``storage/minio_client``，
-向量清理归 ``core/vector_store``。管理接口不复制任何写入逻辑，只把变更
-意图投递到既有链路。
+（拉取→校验→编码→写 Milvus→写账本），文档库账本读写归
+``storage/postgres_client``，本体账本归 ``ontology/ledger``，对象存储归
+``storage/minio_client``，向量清理归 ``core/vector_store``。管理接口不复制
+任何写入逻辑，只把变更意图投递到既有链路。
 
 端点一览（§8.2 + 运维补充）：
 - ``POST /api/kb``                            登记知识库（upsert 语义）
