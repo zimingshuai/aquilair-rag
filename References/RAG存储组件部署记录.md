@@ -5,7 +5,7 @@
 > 配套文档：`RAG设计文档.md`（§10.1 服务拓扑）、`Nessie 部署记录.md`
 > 说明：本文件记录 rag-servers 三个存储组件（向量库 Milvus、原始文件存储 MinIO、元数据库 PostgreSQL）及 Milvus 可视化界面 Attu 的部署与连接参数。其中 MinIO 与 PostgreSQL 为**复用** 150 上既有实例（与 Nessie 同实例但独立桶/独立库），Milvus 与 Attu 为本项目**新建**。
 >
-> **现状注记（2026-12-15）**：rag-servers 已不再使用 PostgreSQL——文档库与本体账本迁到 Milvus 集合 `rag_document_ledger` 与 `rag_ontology_ledger`，`[postgres]` 配置、`RAG_PG_PASSWORD`、`storage/postgres_*` 已从代码删除；`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。
+> **现状注记（2026-12-15）**：rag-servers 已不再使用 PostgreSQL——文档库与本体账本迁到 Milvus 集合 `text_rag.ledger` 与 `aquilair_data_rag.ledger`，`[postgres]` 配置、`RAG_PG_PASSWORD`、`storage/postgres_*` 已从代码删除；`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。
 
 ---
 
@@ -234,15 +234,16 @@ docker compose config --quiet
 
 | 对象 | 名称 | 说明 |
 | --- | --- | --- |
-| 数据库 | `rag` | rag-servers 专属库，手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务） |
-| Collection | `rag_chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；2026-12-15 重建为 AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
-| Collection | `rag_ontology` | 本体元数据元素存储，字段定义见 `ontology/schema.py`；2026-12-15 索引改为 AUTOINDEX + IP（原 FLAT），标量索引 `model_id`、`element_type`；只入 `indexed_element_types`（rule/action/function）三类，2026-12-15 同步后 **96 行**（规则 59 + 动作 22 + 函数 15） |
-| Collection | `rag_ontology_ledger` | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；2026-12-15 联调后 1 行 |
-| Collection | `rag_document_ledger` | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；2026-12-15 联调后 0 行 |
+| 数据库 | `aquilair_data_rag` | 本体知识库专属 database（2026-12-15 新建；原 `rag` 库已删除） |
+| Collection | `elements_<项目ID规范化>` | 本体元素（**每个项目独立集合**，前缀 `[ontology] collection_prefix = elements`，项目 ID 的 `-` → `_`；当前 `elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f`）；字段定义见 `ontology/schema.py`，AUTOINDEX/IP + `model_id`/`element_type` INVERTED；只入 `indexed_element_types`（rule/action/function），2026-12-15 同步后 **96 行**（规则 59 + 动作 22 + 函数 15） |
+| Collection | `ledger`（本体） | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；当前 1 行 |
+| 数据库 | `text_rag` | 文档知识库专属 database（2026-12-15 新建；原 `rag` 库已删除） |
+| Collection | `chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
+| Collection | `ledger`（文档） | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；当前 0 行 |
 
-四个集合由服务启动或首次访问时的存储层自动创建（`vector_store.create_collection_if_not_exists()`、`OntologyStore.ensure_collection()`、`ontology/ledger.py` 与 `storage/document_ledger.py` 的 `ensure_collection()`）。
+两个 database 手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务）；集合由服务启动或首次访问时的存储层自动创建（`vector_store.create_collection_if_not_exists()`、`OntologyStore.ensure_collection(project_id)`、`ontology/ledger.py` 与 `storage/document_ledger.py` 的 `ensure_collection()`）。
 
-Collection `rag_chunks` 关键结构：
+Collection `text_rag.chunks` 关键结构：
 
 | 字段 | 类型 |
 | --- | --- |
@@ -305,7 +306,7 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 
 ## 四、PostgreSQL（复用既有实例，新建库）
 
-> **2026-12-15 注记**：本节记录的是历史账本部署。rag-servers 现已不用 PostgreSQL（账本迁到 Milvus 的 `rag_ontology_ledger` / `rag_document_ledger` 两个集合，见第二节），`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。旧账本表只作历史参考。
+> **2026-12-15 注记**：本节记录的是历史账本部署。rag-servers 现已不用 PostgreSQL（账本迁到 Milvus 的 `ledger` 集合：`aquilair_data_rag.ledger` 与 `text_rag.ledger`，见第二节），`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。旧账本表只作历史参考。
 
 ### 实例信息
 
@@ -344,9 +345,17 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 [milvus]
 host = 192.168.1.150
 port = 19530
-database_name = rag
-collection_name = rag_chunks
-document_ledger_collection_name = rag_document_ledger
+database_name = text_rag
+collection_name = chunks
+document_ledger_collection_name = ledger
+
+[ontology]
+database_name = aquilair_data_rag
+collection_prefix = elements
+ledger_collection_name = ledger
+default_project_id = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
+project_ids = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
+indexed_element_types = rule,action,function
 
 [minio]
 endpoint = 192.168.1.150:19000
@@ -357,7 +366,7 @@ bucket = rag-docs
 default_knowledge_id = kb-supplychain-001
 ```
 
-> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` 读取，各 storage 层封装（`storage/minio_client.py`、`storage/document_ledger.py`、`core/vector_store.py`）据此连接；`[postgres]` 段已随 2026-12-15 去 PostgreSQL 删除。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
+> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` / `ontology/config.py` 读取，各 storage 层封装（`storage/minio_client.py`、`storage/document_ledger.py`、`core/vector_store.py`、`ontology/store.py`、`ontology/ledger.py`）据此连接；`[postgres]` 段已随 2026-12-15 去 PostgreSQL 删除。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
 
 ---
 

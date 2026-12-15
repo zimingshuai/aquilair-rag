@@ -8,7 +8,7 @@
 
 | 关注点 | 选型 |
 | --- | --- |
-| 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；四个集合：`rag_chunks`（文档分块）、`rag_ontology`（本体元数据元素）、`rag_ontology_ledger`（本体模型账本）、`rag_document_ledger`（文档库账本） |
+| 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；两个 database：`aquilair_data_rag`（本体知识库：每个项目独立集合 `elements_<项目ID规范化>` + 共享账本 `ledger`）与 `text_rag`（文档库：`chunks` + 账本 `ledger`） |
 | Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；arkruntime SDK 逐条并发调用，客户端 L2 归一化后写入）；文档库与本体检索共用 |
 | 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量 `metric_type`，默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；文档库检索按 `parent_id` 由 Milvus 服务端分组（`group_by_field`）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒 `fusion_normalized` |
 | 对外接口 | MCP 门面（`mcp_server.py`，stdio/SSE/Streamable-HTTP 三传输，Dify 1.6+「工具 → MCP」接入），5 个工具（本体 1：`search_ontology` + 文档库 4） |
@@ -56,7 +56,7 @@ rag-servers/
 │   ├── element_text*.py        #   七类元素的可读全文与编码文本渲染（7 个模块；*_extra 未知字段保真、*_decision 决策表可读渲染）
 │   ├── schema.py               #   本体 Milvus 集合的字段定义与长度上限
 │   ├── store.py                #   本体元素集合存储层（MilvusClient，AUTOINDEX+标量索引，字段/索引一致性校验）
-│   ├── ledger.py               #   本体账本（Milvus 集合 rag_ontology_ledger：每项目一行，读操作强一致；跨项目精确查）
+│   ├── ledger.py               #   本体账本（aquilair_data_rag 库 ledger 集合：每项目一行，读操作强一致；跨项目精确查）
 │   ├── element_payload.py      #   元素载荷（定义 + 反向关联）与哈希
 │   ├── elements.py             #   检索单元构建（标识、按字节长度校验）
 │   ├── indexer.py              #   同步编排（逐项目拉取 → 校验 → 单元化 → 编码 → 写库 → 写账本，结果汇总）
@@ -71,7 +71,7 @@ rag-servers/
 ├── nlp_bert_document-segmentation_chinese-base/  # 【已复用】达摩院文档分割模型（本地 CPU 推理，约 400MB）
 ├── storage/                    # 【完成】MinIO + Milvus 账本
 │   ├── minio_client.py         #   MinIO 对象存取
-│   ├── document_ledger.py      #   文档库账本（Milvus 集合 rag_document_ledger：文档行 + 知识库行，读操作强一致）
+│   ├── document_ledger.py      #   文档库账本（text_rag 库 ledger 集合：文档行 + 知识库行，读操作强一致）
 │   └── doc_ids.py              #   稳定 doc_id（由知识库标识与文件名派生）
 └── rag_evaluate/               # 【完成】RAGAS 离线评估闭环（§9）
     ├── eval_records.py         #   评估请求契约：记录模型 + 指标白名单 + 字段覆盖校验
@@ -82,7 +82,7 @@ rag-servers/
 
 ## 已知问题与处理记录
 
-- **PostgreSQL 已整体移除**（2026-12-15）：文档库账本（`document` / `knowledge_base` 表）与本体账本（`ontology_model` / `ontology_element` 表）均迁到 Milvus 集合（`rag_document_ledger` / `rag_ontology_ledger`）；`chunk_map` 表取消（分块信息在 `rag_chunks` 字段里）；`storage/postgres_*` 模块、`psycopg2-binary` 依赖、`[postgres]` 配置段、`RAG_PG_PASSWORD` 一并删除。150 上 `rag_meta` 库三张空表未删（共享实例，由负责人决定）。账本集合用 `MilvusClient` 接口、默认强一致；受 Milvus 约束集合带 2 维占位向量 `placeholder_vector`（`[0.0, 0.0]`，不参与检索）。
+- **PostgreSQL 已整体移除**（2026-12-15）：文档库账本（`document` / `knowledge_base` 表）与本体账本（`ontology_model` / `ontology_element` 表）均迁到 Milvus 账本集合（`text_rag.ledger` / `aquilair_data_rag.ledger`）；`chunk_map` 表取消（分块信息在 `chunks` 字段里）；`storage/postgres_*` 模块、`psycopg2-binary` 依赖、`[postgres]` 配置段、`RAG_PG_PASSWORD` 一并删除。150 上 `rag_meta` 库三张空表未删（共享实例，由负责人决定）。账本集合用 `MilvusClient` 接口、默认强一致；受 Milvus 约束集合带 2 维占位向量 `placeholder_vector`（`[0.0, 0.0]`，不参与检索）。
 - **无重排层**（2026-12-15）：不再有重排模型/服务，`[rerank]` 配置与 `score_source=rerank` 已删除；分数只有 `fusion_normalized` 一套（见 9)）。`[ontology] rerank_enabled` 同删。
 - **代码规模口径澄清**（2026-08-26）：「单文件不超过 300 行」按**纯代码行**统计（非空、非注释、不计 docstring；中文说明与分段注释不受限）。当前贴近上限的文件：`tests/test_admin_api.py` 298、`ontology/element_text_rule.py` 297、`ontology/validate.py` 296、`mcp_server.py` 291、`tests/ontology_ledger_fakes.py` 290、`storage/document_ledger.py` 286；改动前先拆分。口径由 `tests/test_code_standards.py` 固化并检查文件头说明。
 - **DRM 毒化文本层 PDF**（2026-08-26）：本批国标 PDF 经书生阅读器 DRM 处理，`get_text()` 提取的是被 ToUnicode 投毒的乱码（变体一：拉丁字母→康熙部首字如"犌犅/犜"；变体二：全文散布格拉哥里文/卡纳达文等生僻码点；变体三：仅吞标点的干净来源文件不判毒走快速路径）。渲染像素层完好。`OCRPDFLoader` 已内置双规则毒化检测（部首区计数 + 有效字符占比）+ 整页渲染 OCR 兜底路径。
@@ -167,11 +167,13 @@ rag-servers/
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
 | **平台接口根地址** | `config.ini` → `[ontology] platform_base_url` | **必填**，网关前缀（不含 `/v1/...`）；缺失或协议非法时初始化即报错，代码无默认值 |
-| **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔，支持多个；旧键 `project_id` 兼容单项目） | **必填**；检索默认范围为全部配置项目，可传 `project_id` 限定单个（须在列表内）；同步与账本逐项目各自执行 |
+| **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔，支持多个；旧键 `project_id` 兼容单项目） | **必填**；每个项目一个独立元素集合（物理隔离，不同本体不混检）；同步与账本逐项目各自执行 |
+| **默认检索项目** | `config.ini` → `[ontology] default_project_id` | 必填（须在 `project_ids` 内；缺省取首项）；`search_ontology` 不传 `project_id` 时只查该项目，传 `project_id` 才查其他项目（不再默认跨项目检索） |
 | **入库元素类型** | `config.ini` → `[ontology] indexed_element_types` | **必填**（逗号分隔，取值属于七类元素全集 `ELEMENT_TYPES`）；当前 `rule,action,function`。同步时仍校验完整模型，仅这些类型生成单元并入库（其余生成时过滤）；增删类型后需重新同步（`force: true`） |
 | 平台接口令牌 | `.env` → `RAG_METADATA_API_TOKEN` | 登录态 JWT（不含 `Bearer` 前缀），过期后需更换；缺失不在启动时报错，同步在拉取一步以鉴权失败结束 |
-| 本体 Milvus 集合名 | `config.ini` → `[ontology] collection_name` | 默认 `rag_ontology`；现存集合的字段 / 索引与定义或配置不一致时拒绝服务（抛错并提示删除集合重建），不做「沿用现状继续跑」 |
-| 本体账本集合名 | `config.ini` → `[ontology] ledger_collection_name` | 默认 `rag_ontology_ledger`；每项目一行（修订号、状态、快照哈希 `content_hash`、失败原因），不存快照原文；带 2 维占位向量（Milvus 要求集合必须有向量字段），读操作强一致 |
+| 本体 Milvus database | `config.ini` → `[ontology] database_name` | **必填**；本体知识库独立 database，当前 `aquilair_data_rag`（文档库 database 是 `[milvus] database_name = text_rag`） |
+| 本体元素集合前缀 | `config.ini` → `[ontology] collection_prefix` | 默认 `elements`；每项目独立集合名 = `{prefix}_{项目ID规范化}`（项目 ID 的 `-` → `_`），如 `elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f`；现存集合的字段 / 索引与定义或配置不一致时拒绝服务（提示删除集合重建） |
+| 本体账本集合名 | `config.ini` → `[ontology] ledger_collection_name` | 默认 `ledger`（共享，位于 `aquilair_data_rag` 库）；每项目一行（修订号、状态、快照哈希 `content_hash`、失败原因），不存快照原文；带 2 维占位向量，读操作强一致 |
 | 稠密索引 / 度量 | `config.ini` → `[ontology] metric_type`（`IP` / `COSINE` / `L2`） | 稠密索引固定 `AUTOINDEX`（该度量）、稀疏固定 `SPARSE_INVERTED_INDEX + IP`、标量 `model_id`/`element_type` INVERTED；无索引家族调参项，不一致时拒绝服务 |
 | 融合策略与权重 | 沿用 `[retrieval] fusion_strategy / dense_weight / sparse_weight / rrf_k` | 本体集合与文档库共用同一组融合参数（默认 `rrf`；`OntologyStore.from_config` 统一构造） |
 | 检索默认条数 / 召回放大倍数 | `config.ini` → `[ontology] retrieval_k / recall_ratio` | 默认 5 / 3；召回量 = 条数 × 倍数；按融合分排序归一化后截断（无重排层，`score_source` 恒为 `fusion_normalized`，口径同 9)） |
@@ -180,16 +182,16 @@ rag-servers/
 | 字符串长度上限 | `ontology/schema.py` → `*_MAX_LENGTH` 常量 | **按 UTF-8 字节计**（Milvus VARCHAR 口径，中文每字 3 字节）；标识与名称超限直接报错，可读全文超限截断并标注 |
 | 管理端点列举上限 | `api/ontology.py` → 常量 `MAX_LIST_LIMIT` / `DEFAULT_LIST_LIMIT` | 管理面默认 50、最大 200 |
 
-> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。逐项目执行：拉取 → 快照哈希变更检测（画布坐标 `position` 不参与哈希；与账本行 `content_hash` 相同且修订号一致则跳过）→ 引用完整性校验（任一错误即拒绝入库）→ 单元化后**按 `indexed_element_types` 过滤**（未入库类型不生成单元）→ 契约校验 → 分批编码 → 写元素集合 `rag_ontology`（按项目先删旧再插新，只写已入库类型）→ 写账本集合 `rag_ontology_ledger`（该项目一行，`element_count` 记实际入库数；无事务）。单项目失败只在该项目账本标记失败并继续其它项目；单项目部署失败仍原样抛出。**管理查询（运维面，非 MCP 工具）**：`GET /api/ontology/model`（不带 `project_id` 返回 `{projects: [...], count}` 全部项目账本行；带 `project_id` 返回单项目行）；`GET /api/ontology/elements`（类型 / 关键字 / 停用开关 / 条数 / `project_id`；`element_type` 只接受已入库类型）与 `GET /api/ontology/elements/{ref_code}`（全量，含可读全文与载荷；`project_id` 可选，跨项目引用码重复时报 400 要求指定），走元素集合标量查询、不依赖账本。
+> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。逐项目执行：拉取 → 快照哈希变更检测（画布坐标 `position` 不参与哈希；与账本行 `content_hash` 相同且修订号一致则跳过）→ 引用完整性校验（任一错误即拒绝入库）→ 单元化后**按 `indexed_element_types` 过滤**（未入库类型不生成单元）→ 契约校验 → 分批编码 → 写该项目的独立元素集合（`elements_<项目ID规范化>`；按项目先删旧再插新，只写已入库类型；集合不存在时自动创建）→ 写账本集合 `ledger`（该项目一行，`element_count` 记实际入库数；无事务）。单项目失败只在该项目账本标记失败并继续其它项目；单项目部署失败仍原样抛出。**管理查询（运维面，非 MCP 工具）**：`GET /api/ontology/model`（不带 `project_id` 返回 `{projects: [...], count}` 全部项目账本行；带 `project_id` 返回单项目行）；`GET /api/ontology/elements`（类型 / 关键字 / 停用开关 / 条数 / `project_id`；`element_type` 只接受已入库类型；不传 `project_id` 时遍历全部配置项目的集合）与 `GET /api/ontology/elements/{ref_code}`（全量，含可读全文与载荷；`project_id` 可选，跨项目引用码重复时报 400 要求指定），走元素集合标量查询、不依赖账本。**项目下线清理**：`DELETE /api/ontology/projects/{project_id}`——仅允许清理已从 `project_ids` 移除的项目（仍在配置内 409）；删除该项目的元素集合 + 账本行，幂等。
 >
-> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；只入 `indexed_element_types` 指定的类型（当前 `rule`/`action`/`function`，每元素一个单元、`parent_id` 为自身，检索不再按父去重）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。元素集合 `rag_ontology` 存编码文本、可读全文与载荷（返回带 `model_id`）；账本集合 `rag_ontology_ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）。本体语义检索唯一 MCP 工具是 `search_ontology`（可按 `element_type`（只接受已入库类型）与 `project_id` 过滤）；MCP 不再提供标量查询工具（`list_ontology_elements` / `get_ontology_element` 已撤）。
+> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；只入 `indexed_element_types` 指定的类型（当前 `rule`/`action`/`function`，每元素一个单元、`parent_id` 为自身，检索不再按父去重）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。每个项目一个独立元素集合 `elements_<项目ID规范化>`，存编码文本、可读全文与载荷（返回带 `model_id`）；账本集合 `ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）。本体语义检索唯一 MCP 工具是 `search_ontology`：**缺省只查 `default_project_id`**，可按 `element_type`（只接受已入库类型）与 `project_id`（可选项目 ID 见工具说明）过滤；MCP 不再提供标量查询工具（`list_ontology_elements` / `get_ontology_element` 已撤）。
 
 ### 2) 向量库与索引（`core/vector_store.py` + `core/vector_schema.py`）
 
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
-| Milvus 连接 | `config.ini` → `[milvus] host / port / database_name / collection_name` | 地址、端口、库 `rag`、集合 `rag_chunks` |
-| 文档库账本集合名 | `config.ini` → `[milvus] document_ledger_collection_name` | 默认 `rag_document_ledger`；文档行（`kind=document`，每文档一行：状态 / ETag 指纹 / 分块数 / 错误信息）与知识库行（`kind=knowledge`）同集合；带 2 维占位向量，读操作强一致 |
+| Milvus 连接 | `config.ini` → `[milvus] host / port / database_name / collection_name` | 地址、端口；文档库 database `text_rag`、集合 `chunks`（本体知识库用 `[ontology] database_name = aquilair_data_rag`） |
+| 文档库账本集合名 | `config.ini` → `[milvus] document_ledger_collection_name` | 默认 `ledger`（位于 `text_rag` 库）；文档行（`kind=document`，每文档一行：状态 / ETag 指纹 / 分块数 / 错误信息）与知识库行（`kind=knowledge`）同集合；带 2 维占位向量，读操作强一致 |
 | **度量方法 metric_type** | `config.ini` → `[retrieval] metric_type`（`IP` 内积 / `COSINE` 余弦 / `L2` 欧氏距离） | 向量客户端已 L2 归一化，建议 IP（与余弦等价）；稠密索引固定 `AUTOINDEX` 即用此度量；改动后需删索引/重建才生效 |
 | 索引固定口径 | `core/vector_store.py` 常量 `DENSE_INDEX_TYPE="AUTOINDEX"` / `SPARSE_INDEX_TYPE="SPARSE_INVERTED_INDEX"` / `SCALAR_INDEX_FIELDS=("knowledge_id","doc_id")` | 无索引调参项：稠密 `AUTOINDEX`（服务端自选，实测与 `group_by_field` 兼容）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`knowledge_id`/`doc_id` 标量 `INVERTED`。改索引需删集合或索引后重建（代码不自动重建） |
 | 分块 Schema 字段 | `core/vector_schema.py` → `build_chunk_fields()` | 返回 `(字段名, 类型, kwargs)` 描述，由 `vector_store` 用 `client.create_schema()` 构造；加字段需同步改 document_processor 输出并全量重建 |
@@ -249,9 +251,9 @@ rag-servers/
 
 | 字段 | 含义 | 反查路径 |
 | --- | --- | --- |
-| `chunk_id` | 触发该父块入选的**子块主键** | Milvus 集合 `rag_chunks` 的 `chunk_id` 行 → 同行的 `doc_id` / `parent_id` |
-| `parent_id` | 返回内容所属父块 | `rag_chunks` 按 `parent_id` 可拉出同父块全部子块 |
-| `doc_id` / `object_key` / `title` | 来源文档标识、MinIO 对象键、文档标题 | 文档账本集合 `rag_document_ledger`（`id`=doc_id）→ MinIO `{knowledge_id}/{doc_id}/{文件名}` |
+| `chunk_id` | 触发该父块入选的**子块主键** | Milvus `text_rag` 库 `chunks` 集合的 `chunk_id` 行 → 同行的 `doc_id` / `parent_id` |
+| `parent_id` | 返回内容所属父块 | `text_rag.chunks` 按 `parent_id` 可拉出同父块全部子块 |
+| `doc_id` / `object_key` / `title` | 来源文档标识、MinIO 对象键、文档标题 | 文档账本集合 `text_rag.ledger`（`id`=doc_id）→ MinIO `{knowledge_id}/{doc_id}/{文件名}` |
 | `content_hash` | 命中子块文本哈希 | 校验返回文本与集合记录是否同一版本（重建后有用） |
 | `knowledge_id` / `source` | 知识库隔离标识 | — |
 | `score_source` | 分数体系标记，见下节 | — |
@@ -313,6 +315,7 @@ rag-servers/
 - ✅ **多项目本体支持**（2026-12-15）：`[ontology] project_ids` 多值（旧 `project_id` 兼容）；`ontology/indexer.py` 逐项目同步（单项目失败只记该项目账本并继续其它项目）；账本 `list_elements`/`get_element` 支持跨项目与歧义报错；`OntologyRetriever` 默认 `model_id in [全部项目]`、`project_id` 可选过滤；MCP 三工具新增 `project_id` 参数；`/api/ontology/model` 聚合返回 `{projects, count}`（可带 `project_id` 单项目）、元素端点加 `project_id`；列举与检索结果带 `model_id`；元素契约校验拆出 `ontology/element_contract.py`。真实库多项目表达式/端点验证通过。测试 509 项通过
 - ✅ **运维：Milvus WebUI 端口开放**（2026-12-15）：150 的 `/opt/milvus/docker-compose.yml` 9091 绑定 `127.0.0.1` → `0.0.0.0`（改前备份），重建 `milvus-standalone` 后 150 本机与内网其他机器访问 `http://192.168.1.150:9091/healthz`、`/webui/` 均 200；150 的 ufw 未启用（同网段可访问，WebUI 无鉴权）
 - ✅ **本体入库范围收窄为规则/动作/函数 + MCP 工具面收敛**（2026-12-15，用户范围修正）：`[ontology] indexed_element_types = rule,action,function`（必填配置，七类全集内校验；`algorithm` 暂不纳入）；同步仍解析并校验完整工作区模型（引用完整性），只对已入库类型单元化/编码/入库，账本 `element_count` 记实际入库数（真实库 **96** = 规则 59 + 动作 22 + 函数 15，集合行数 507 → 96）；检索侧 `element_type` 校验收窄到已入库类型，去掉本体按父元素分组（不再传 `group_by_field`）；MCP 撤除 `list_ontology_elements` 与 `get_ontology_element`，只保留 `search_ontology`（共 5 个工具）；管理端点 `/api/ontology/elements`、`/{ref_code}` 保留且校验收窄。真实库强制同步 96 行验证通过（`search_ontology` 返回 rule/action/function + 完整 `content`/`payload`；`/api/ontology/elements?element_type=entity` → 400）。测试 510 项通过
+- ✅ **Milvus 按知识库分库 + 本体按项目独立 collection 物理隔离**（2026-12-15）：拆两个 Milvus database——`aquilair_data_rag`（本体：每项目独立集合 `elements_<项目ID规范化>`，如 `elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f`；共享模型账本 `ledger`）与 `text_rag`（文档：`chunks` + `ledger`）；配置合并为 `[ontology] database_name / collection_prefix / default_project_id` 与 `[milvus] database_name = text_rag / collection_name = chunks`；本体侧客户端独立连接本体 database（store 自建客户端、ledger 用本体配置）。**检索改为默认单项目**：`search_ontology` 不传 `project_id` 只查 `default_project_id`（缺省取 `project_ids` 首项），不再默认跨项目混检；同步逐项目 ensure 各自集合；新增 `DELETE /api/ontology/projects/{project_id}`（仅限已移出配置的项目，删集合 + 账本行）；MCP instructions/工具说明动态列出默认与可选项目。真实库迁移完成：创建两个 database 与新集合 → `force` 重新同步 96 行（规则 59 / 动作 22 / 函数 15）→ 检索/列举/详情/管理端点验证通过 → 删除旧 `rag` 库（含四个旧集合）。测试 541 项通过
 
 ## 快速开始（骨架验证）
 
