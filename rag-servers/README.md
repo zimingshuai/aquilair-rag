@@ -141,7 +141,6 @@ rag-servers/
 | 监听地址 / 端口 | `config.ini` → `[mcp] host / port` | SSE/HTTP 传输用（默认 8800，避开检索 8000 / 管理 8001）；stdio 忽略 |
 | 工具面 | `mcp_server.py` → `@mcp.tool` 注册区；清单常量 `TOOL_NAMES` | 本体知识库 1 个（核心）：`search_ontology`（语义检索规则/动作/函数；可按单个元素类型过滤（只接受已入库类型），可选 `project_id` 限定项目，缺省只查 `default_project_id`；返回含 `payload` 完整定义与 `name`/`ref_code`/`element_type` 等标识字段）；文档库 4 个：`search_knowledge`（检索四元组，`doc_id` 可限定单文档）/ `list_documents` / `get_document_status` / `health`。说明文字即 LLM 可见的工具描述。管理端点 `/api/ontology/elements`（列举/详情）保留给运维，不在 MCP 工具面 |
 | 本体检索默认条数 | `config.ini` → `[ontology] retrieval_k` | `search_ontology` 的 `top_k` 默认值取自配置，上限沿用 `MAX_TOP_K` |
-| 本体列举默认 / 上限条数 | `mcp_server.py` → 常量 `DEFAULT_ONTOLOGY_LIST_LIMIT` / `MAX_ONTOLOGY_LIST_LIMIT` | 默认 50、最大 200（防一次拉全量拖挂 LLM 上下文） |
 | 依赖 | `pyproject.toml` → `mcp[cli]>=2.1,<3` | mcp 2.0 起 FastMCP 更名 `MCPServer`（`mcp.server.mcpserver`） |
 
 > 无传输层鉴权（与 Milvus/MinIO 同一信任域）：仅限可信内网使用，公网暴露必须前置网关鉴权。工具内异常统一转 `{"error": ...}` 结构化返回（MCP 抛异常会打断整次调用，LLM 读不到原因），与 HTTP 层错误码规范互不影响。
