@@ -252,7 +252,7 @@ class Config:
             self.cf.get("app", "admin_api_key", fallback=""),
         )
         #   10. MCP 门面配置（mcp_server.py）
-        # MCP_TRANSPORT：stdio=本地 IDE/Cursor；sse=Dify「工具 → MCP」
+        # MCP_TRANSPORT：stdio=本地 IDE/Cursor；sse=按 URL 接入的 MCP 客户端
         # （/sse 端点）；streamable-http=新协议（/mcp 端点）。
         self.MCP_TRANSPORT = (
             self.cf.get("mcp", "transport", fallback="sse").strip().lower()

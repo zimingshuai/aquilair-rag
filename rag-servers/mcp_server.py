@@ -1,7 +1,7 @@
 """RAG MCP 门面：把文档库检索与本体元数据检索暴露为 MCP 工具。
 
-主要 Input：MCP 客户端的工具调用（Dify 1.6+「工具 → MCP」、Cursor、
-Claude Desktop 等）。
+主要 Input：MCP 客户端的工具调用（ZCode、WorkBuddy、Cursor、
+Claude Desktop 等任意 MCP 客户端智能体）。
 主要 Output：JSON 序列化的工具结果——检索记录四元组、文档状态、文档
 清单、本体元素语义检索与进程健康信息。
 
@@ -24,7 +24,7 @@ records 返回 ``payload`` 完整定义与 ``name``/``ref_code``/``element_type`
 此模式仅适用于 MCP/管理面，HTTP 层仍走错误码）。
 
 传输（``config.ini [mcp]``）：``stdio``=本地 IDE/Cursor 调试；``sse``=
-Dify 按 URL 接入（端点 ``/sse``）；``streamable-http``=新协议（``/mcp``）。
+按 URL 接入的 MCP 客户端（端点 ``/sse``）；``streamable-http``=新协议（``/mcp``）。
 无传输层鉴权：仅限可信内网使用，公网暴露必须前置网关做鉴权。
 
 同步工具函数由 MCP SDK 自动放入线程池执行——检索链路内嵌秒级阻塞调用

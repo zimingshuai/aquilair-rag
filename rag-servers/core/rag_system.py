@@ -1,7 +1,7 @@
-"""Dify 外部知识库检索编排：查询策略选择、改写调度与结果组装。
-本服务只做检索，答案生成由 Dify Agent 完成
+"""通用 RAG 文档库检索编排：查询策略选择、改写调度与结果组装。
+本服务只做检索，答案生成由调用方智能体完成
 
-主要 Input：Dify 检索请求的 query、knowledge_id、top_k、score_threshold
+主要 Input：检索请求的 query、knowledge_id、top_k、score_threshold
 和可选 metadata_condition。
 主要 Output：按相关度降序的去重父块 records 列表（content/title/metadata/score）。
 
@@ -50,7 +50,7 @@ GROUP_BY_PARENT_FIELD = "parent_id"
 
 # ===========二、检索编排==========
 class RAGSystem:
-    """面向 Dify 外部知识库协议的检索编排器。
+    """面向通用 RAG 调用方的文档库检索编排器。
 
     Input:
         ``Config`` 的检索参数，及 LLM、策略选择与检索器单例。
@@ -90,7 +90,7 @@ class RAGSystem:
             knowledge_id: 知识库标识（Milvus 过滤与溯源必带）。
             top_k: 返回条数；缺省用配置 ``retrieval_k``。
             score_threshold: 分数阈值（0~1，归一化融合分）；低于阈值的片段被丢弃。
-            metadata_condition: 可选过滤条件，支持 Dify 结构化形态与平坦
+            metadata_condition: 可选过滤条件，支持结构化形态与平坦
                 字典形态（翻译规则见 ``core/filters.py``）。
         Returns:
             records 列表，每项含 ``content``（父块全文）、``title``、
@@ -273,7 +273,7 @@ class RAGSystem:
             score_threshold: 可选分数阈值（归一化后的融合分 0~1）。
         Returns:
             按 ``score`` 降序的 records 列表；``metadata.score_source`` 恒为
-            ``SCORE_SOURCE_FUSION``。融合分归一化到 0~1 以满足 Dify 协议
+            ``SCORE_SOURCE_FUSION``。融合分归一化到 0~1 以满足调用方
             （融合分原始尺度取决于策略：加权权重和可 >1，RRF 约 1/(k+rank)，
             都不落在 0~1）。
         """
