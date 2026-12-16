@@ -29,13 +29,16 @@
 - ``GET  /api/ontology/model``                查询本体模型同步状态
 - ``GET  /api/ontology/elements``             列举本体元素（类型/关键字过滤）
 - ``GET  /api/ontology/elements/{ref_code}``  查询单个本体元素全量账本行
+- ``GET  /api/system/overview``               Milvus 库/集合摘要与文档知识库统计
+- ``POST /api/search/knowledge``              文档库检索（HTTP 检索入口）
+- ``POST /api/search/ontology``               本体语义检索（HTTP 检索入口）
 - ``GET  /healthz``                           管理服务健康检查（公开，免鉴权）
 
 鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
 ``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
 创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索侧已无独立鉴权白名单：对外能力收敛于 MCP 门面，经 MCP 协议
-供任意智能体接入；2026-08-27 撤除 Dify /retrieval 协议层时一并移除）。
+（检索服务经共享模块 ``core/query_service.py`` 与 ``ontology/query_service.py``
+提供，MCP 工具与 admin HTTP 检索端点 ``POST /api/search/*`` 共用同一实现）。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
 重建是 OCR 秒级/页的分钟级任务，``_trigger_sync`` 把 ``sync_once`` 放进
@@ -73,6 +76,8 @@ from api.envelope import (
     ok,
 )
 from api.ontology import create_ontology_router
+from api.search import create_search_router
+from api.system import create_system_router
 from base.config import Config
 from base.create_logger import logger
 from core.sync_service import sync_service
@@ -535,6 +540,9 @@ def create_admin_app() -> FastAPI:
     application.include_router(secure_router)
     # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
     application.include_router(create_ontology_router(_require_admin))
+    # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
+    application.include_router(create_system_router(_require_admin))
+    application.include_router(create_search_router(_require_admin))
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application
