@@ -47,8 +47,6 @@ ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 VALID_FUSION_STRATEGIES = ("weighted", "rrf")
 # VALID_SPLIT_STRATEGIES：[retrieval] parent_split_strategy 合法取值。
 VALID_SPLIT_STRATEGIES = ("semantic", "recursive")
-# VALID_MCP_TRANSPORTS：[mcp] transport 合法取值（mcp_server.py 启动方式）。
-VALID_MCP_TRANSPORTS = ("stdio", "sse", "streamable-http")
 
 # 模块导入即加载 .env：真实环境变量优先于 .env（可临时覆盖）。
 load_dotenv(DOTENV_PATH, override=False)
@@ -249,17 +247,7 @@ class Config:
             ADMIN_API_KEY_ENV,
             self.cf.get("app", "admin_api_key", fallback=""),
         )
-        #   10. MCP 门面配置（mcp_server.py）
-        # MCP_TRANSPORT：stdio=本地 IDE/Cursor；sse=按 URL 接入的 MCP 客户端
-        # （/sse 端点）；streamable-http=新协议（/mcp 端点）。
-        self.MCP_TRANSPORT = (
-            self.cf.get("mcp", "transport", fallback="sse").strip().lower()
-        )
-        self.MCP_HOST = self.cf.get("mcp", "host", fallback="0.0.0.0")
-        # MCP_PORT：SSE/HTTP 传输监听端口（stdio 不占端口；避开 [app] 8000）。
-        self.MCP_PORT = self.cf.getint("mcp", "port", fallback=8800)
-
-        #   11. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
+        #   10. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
         # EVAL_REPORT_DIR：评估报告 JSON 输出目录（绝对路径）。
         eval_report_dir = self.cf.get("eval", "report_dir", fallback="logs/eval")
         self.EVAL_REPORT_DIR = os.path.join(PROJECT_ROOT, eval_report_dir)
@@ -288,7 +276,7 @@ class Config:
         self.EVAL_MAX_WAIT = self.cf.getint("eval", "max_wait", fallback=60)
         self.EVAL_TIMEOUT = self.cf.getint("eval", "timeout", fallback=1800)
 
-        #   12. 调参项合法性校验（非法值直接抛错，不静默回退）
+        #   11. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
 
     # ===========二 A、配置校验==========
@@ -325,7 +313,6 @@ class Config:
                 VALID_SPLIT_STRATEGIES,
             ),
             ("metric_type", self.METRIC_TYPE, VALID_METRIC_TYPES),
-            ("mcp transport", self.MCP_TRANSPORT, VALID_MCP_TRANSPORTS),
         )
         for field, value, allowed in enum_items:
             if value not in allowed:
@@ -349,7 +336,6 @@ class Config:
             ("child_chunk_size", self.CHILD_CHUNK_SIZE),
             ("embedding timeout_seconds", self.EMBEDDING_TIMEOUT_SECONDS),
             ("embedding max_workers", self.EMBEDDING_MAX_WORKERS),
-            ("mcp port", self.MCP_PORT),
             ("eval max_records", self.EVAL_MAX_RECORDS),
             ("eval max_workers", self.EVAL_MAX_WORKERS),
             ("eval max_retries", self.EVAL_MAX_RETRIES),
