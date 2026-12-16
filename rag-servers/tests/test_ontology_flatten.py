@@ -113,6 +113,44 @@ def test_render_search_text_header_dedupe_and_ref_resolution() -> None:
     assert render_search_text(definition, "rule", model) == expected
 
 
+def test_render_search_text_collects_nested_and_ignores_non_strings() -> None:
+    """嵌套 dict / list 的字符串叶子全部收集，空白串、非字符串与跳过键不收。
+
+    Returns:
+        None；收集顺序、引用名解析或跳过口径不符即失败。
+    """
+    model = _index()
+    definition = {
+        "refCode": "ACT_A",
+        "name": "通知动作",
+        "enabled": True,                  # 非字符串不收集
+        "orderIndex": 2,                  # 非字符串不收集
+        "description": "   ",             # 空白串不收集
+        "position": "x",                  # position 键不收集
+        "noteEditorMode": "advanced",     # *EditorMode 键不收集
+        "steps": [
+            {"name": "第一步", "functionRefCode": "FUNC_A", "nested": {"memo": "说明"}},
+            ["内层列表", {"actionRefCode": "ACT_A"}],
+        ],
+        "meta": {"owner": "PROP_AMT", "empty": "", "flag": False},
+    }
+    expected = (
+        "动作：通知动作（ACT_A）\n"
+        "通知动作 第一步 审计函数 说明 内层列表 金额"
+    )
+    assert render_search_text(definition, "action", model) == expected
+
+
+def test_render_search_text_without_leaves_returns_header_only() -> None:
+    """无字符串叶子时只输出首行，名称与引用码缺失用占位符。
+
+    Returns:
+        None；首行或占位符不符即失败。
+    """
+    text = render_search_text({"enabled": False, "levels": [1, 2]}, "rule", _index())
+    assert text == f"规则：{MISSING_NAME}（{MISSING_NAME}）"
+
+
 def test_render_search_text_clips_by_utf8_bytes() -> None:
     """超长检索文本按 UTF-8 字节截断到上限，且不切出半个字符。
 
