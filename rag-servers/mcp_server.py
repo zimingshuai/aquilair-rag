@@ -7,7 +7,7 @@ Claude Desktop 等任意 MCP 客户端智能体）。
 
 门面同时暴露两类能力：供应链国标文档库（search_knowledge 等工具，
 共用 ``rag_system`` 检索底座）与本体管理平台工作区模型的元数据检索
-（search_ontology，委托 ``sources.ontology.retriever`` 编排层，只查单个本体
+（search_ontology，委托 ``retrieval.ontology`` 编排层，只查单个本体
 项目——缺省查默认项目 ``[ontology] default_project_id``，可用
 ``project_id`` 参数指定其他已配置项目；元素集合按项目物理隔离）。
 本体只入库规则、动作、函数三类
@@ -38,8 +38,8 @@ from mcp.server.mcpserver import MCPServer
 
 from base.config import Config
 from base.create_logger import logger
-from sources.documents import query_service as knowledge_query_service
-from sources.ontology import query_service as ontology_query_service
+from retrieval import knowledge as knowledge_query_service
+from retrieval import ontology as ontology_query_service
 from vector_store.document_ledger import document_ledger
 
 

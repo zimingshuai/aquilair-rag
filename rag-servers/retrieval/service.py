@@ -5,7 +5,7 @@
 主要 Output：融合排序后的命中列表（每项含 ``id``/``score``/``entity``）。
 
 文档库与本体知识库共用同一套检索编排：本模块只负责把查询编码成双向量并
-委托 ``pipeline.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
+委托 ``retrieval.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
 父块去重或分数归一化（这些由各自的编排层完成）。
 """
 
@@ -14,8 +14,8 @@ from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
+from retrieval.hybrid_search import execute_hybrid_search
 from vector_store.embedding_client import embedding_client
-from pipeline.hybrid_search import execute_hybrid_search
 
 
 # ===========一、共享编排常量==========

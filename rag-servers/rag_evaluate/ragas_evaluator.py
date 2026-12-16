@@ -52,7 +52,7 @@ def _autofill_contexts(
     if not knowledge_id:
         raise EvalFailure("autofill_contexts=true 需要同时提供 knowledge_id")
     # 延迟导入：检索编排单例的装配成本只在评估时支付。
-    from sources.documents.rag_system import rag_system
+    from retrieval.knowledge import rag_system
 
     filled = 0
     for record in records:

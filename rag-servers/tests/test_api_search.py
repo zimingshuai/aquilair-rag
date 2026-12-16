@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 
 import api.admin as admin_mod
 from api.admin import create_admin_app
-from sources.documents import query_service as query_service_mod
-from sources.ontology import query_service as ontology_query_service
+from retrieval import knowledge as query_service_mod
+from retrieval import ontology as ontology_query_service
 
 
 # ===========一、替身与装配==========

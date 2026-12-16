@@ -12,9 +12,9 @@
 
 import pytest
 
-import sources.documents.rag_system as rag_system_module
-from pipeline.retriever import SCORE_SOURCE_FUSION
-from sources.documents.rag_system import (
+import retrieval.knowledge as rag_system_module
+from retrieval.service import SCORE_SOURCE_FUSION
+from retrieval.knowledge import (
     GROUP_BY_PARENT_FIELD,
     rag_system,
 )

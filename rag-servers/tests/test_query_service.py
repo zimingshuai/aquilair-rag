@@ -1,6 +1,6 @@
 """验证共享检索服务：参数校验、钳制、默认值、过滤条件与返回组装。
 
-主要 Input：直接调用 ``sources.documents.query_service.search_knowledge`` 与
+主要 Input：直接调用 ``retrieval.knowledge.search_knowledge`` 与
 ``ontology.query_service.search_ontology``（Milvus 连接、检索编排与本体
 检索器全部替换为可断言的替身）。
 主要 Output：检索调用参数、返回结构与 ``ValueError`` 断言的测试结果。
@@ -11,8 +11,8 @@
 
 import pytest
 
-from sources.documents import query_service as query_service_mod
-from sources.ontology import query_service as ontology_query_service
+from retrieval import knowledge as query_service_mod
+from retrieval import ontology as ontology_query_service
 
 
 # ===========一、替身与夹具==========

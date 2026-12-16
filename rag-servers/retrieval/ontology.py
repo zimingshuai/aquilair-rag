@@ -1,36 +1,31 @@
-"""本体检索编排：语义检索、精确列举与单元素查询的统一门面。
+"""本体检索模块：语义检索编排、精确列举/取元素与共享查询服务入口。
 
-主要 Input：检索查询（含元素类型、项目、分数阈值等可选参数）、列举
-过滤条件与平台引用码。
+主要 Input：检索查询（元素类型、项目、分数阈值等可选参数）、列举过滤
+条件、平台引用码与 MCP/HTTP 入口的查询参数。
 主要 Output：按融合分归一化排序后的本体元素 records 列表、账本精简
-列举结果与单元素详情（或 None）。
+列举结果、单元素详情（或 None）与 ``{model_id, query, count, elements}``
+共享服务返回字典。
 
-职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码与
-混合检索委托统一检索服务 ``pipeline/retriever.py``（一套方法通用），
-元素行的集合定位与客户端委托 ``vector_store/collections.py``（Milvus，按项目独立
-集合），元素精确查询委托 ``vector_store/ontology_ledger.py``（按项目集合的标量查询）。
-项目范围：语义检索
-面向**单个项目**——缺省查默认项目（``config.DEFAULT_PROJECT_ID``），
-可传 ``project_id`` 指定其他项目（须在配置列表内），不存在「默认检索
-全部项目」；元素精确列举与单元素查询保留「None = 全部配置项目」的
-管理/运维面语义（逐项目集合查询后合并）。records 与精简列举均携带
-``model_id`` 标注来源项目。元素类型范围：只接受配置
-``INDEXED_ELEMENT_TYPES`` 内的类型（当前只入库规则/动作/函数，三类
-``parent_id`` 都是自身、不做服务端分组），传入实体、属性、关系等未
-入库类型直接报错。分数口径与 ``sources/documents/rag_system.py`` 一致：融合分归一化
-（``fusion_normalized``）；编码与向量检索失败则原样抛出。
+本模块合并原编排层（OntologyRetriever）与查询服务（MCP 工具 / HTTP
+检索端点共用入口）：编码与混合检索委托 ``retrieval.service``，元素集合
+定位与客户端委托 ``vector_store.collections.OntologyStore``，精确查询委托
+``vector_store.ontology_ledger.OntologyLedger``。语义检索面向单个项目
+（缺省默认项目；显式 ``project_id`` 须在配置列表内）；精确列举与单元素
+查询保留「None = 全部配置项目」的管理面语义。仅接受配置
+``INDEXED_ELEMENT_TYPES`` 内的类型。分数口径为融合分归一化
+（``fusion_normalized``）；编码与向量检索失败原样抛出。
 """
 
 from base.create_logger import logger
+from retrieval.hybrid_search import normalize_scores
+from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
+from retrieval.service import retrieval_service as retrieval_service_instance
+from sources.ontology.config import OntologyConfig
+from vector_store.collections import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
-from pipeline.hybrid_search import normalize_scores
-from pipeline.retriever import SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
-from pipeline.retriever import retrieval_service as retrieval_service_instance
-from sources.ontology.config import OntologyConfig
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
-from vector_store.collections import OntologyStore
 
 
 # ===========一、编排常量==========
@@ -44,9 +39,8 @@ class OntologyRetriever:
 
     Input:
         ``OntologyConfig`` 配置实例，及可注入的 store（Milvus 存储层）、
-        embedder（双向量编码客户端）与 ledger（Milvus 账本）；
-        缺省取项目既有单例或按既有方式构造，检索统一委托
-        ``pipeline/retriever.py``。
+        embedder（双向量编码客户端）与 ledger（Milvus 账本）；缺省取项目
+        既有单例或按既有方式构造，检索统一委托 ``retrieval.service``。
     Return:
         ``search(...)`` 返回按融合分归一化排序后的本体元素 records
         列表；``list_elements(...)`` 返回账本精简列举；
@@ -92,8 +86,7 @@ class OntologyRetriever:
             else retrieval_service_instance
         )
         self.ledger = ledger or OntologyLedger()
-        # _collection_ready：集合初始化标记（本进程只执行一次，
-        # 对齐 mcp_server._milvus_ready 的懒就绪写法）。
+        # _collection_ready：集合初始化标记（本进程只执行一次）。
         self._collection_ready = False
 
     # ===========二 1、语义检索==========
@@ -115,14 +108,12 @@ class OntologyRetriever:
                 ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅检索启用元素。
             score_threshold: 可选分数阈值（0~1），低于阈值的记录被丢弃。
-            project_id: 可选目标项目；None 时检索默认项目
-                （``config.DEFAULT_PROJECT_ID``），非 None 时须在
+            project_id: 可选目标项目；None 时检索默认项目，非 None 时须在
                 ``config.PROJECT_IDS`` 内。本体检索只查单个项目。
         Returns:
             records 列表，每项含 ``element_id``/``element_type``/``ref_code``/
-            ``model_id``（来源项目 = 目标项目）/``name``/``enabled``/
-            ``parent_id``/``score``/``score_source``/``payload``，
-            按分数降序。
+            ``model_id``/``name``/``enabled``/``parent_id``/``score``/
+            ``score_source``/``payload``，按分数降序。
         Raises:
             ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
                 top_k 或阈值非法时抛出。
@@ -132,12 +123,11 @@ class OntologyRetriever:
         #   1. 参数校验：非法输入直接报错，不静默修正。
         if query is None or not str(query).strip():
             raise ValueError("查询不可为空（去空白后为空串）")
-        trimmed_query = str(query).strip()  # 实际送编码与日志的查询文本
+        trimmed_query = str(query).strip()
         # target_project：目标项目（显式 project_id 优先，缺省取默认项目）。
         target_project = project_id if project_id is not None else self.default_project_id
         self._check_project_id(target_project)
         if element_types is not None:
-            # invalid_types：不在已入库类型集合内的取值（点名报错，列出可选）。
             invalid_types = [
                 t for t in element_types if t not in self.config.INDEXED_ELEMENT_TYPES
             ]
@@ -157,9 +147,7 @@ class OntologyRetriever:
             raise ValueError(f"score_threshold={score_threshold!r} 必须落在 0~1")
 
         #   2. 集合就绪（本进程只执行一次，覆盖全部配置项目）→ 构造目标
-        #      集合检索目标 → 统一检索服务完成编码与混合召回；召回量按
-        #      top_k 放大；入库类型（规则/动作/函数）的 parent_id 都是自身，
-        #      无需服务端分组（group_by_field=None）。
+        #      集合检索目标 → 统一检索服务完成编码与混合召回。
         self._ensure_collection()
         target = RetrievalTarget(
             client=self.store.get_client(),
@@ -196,21 +184,16 @@ class OntologyRetriever:
     ) -> list[dict]:
         """按条件精确列举本体元素（元素集合就绪后委托账本标量查询）。
 
-        只做元素集合的标量过滤查询，不做向量相似度检索；关键字匹配与
-        条数截断在内存中完成。
-
         Args:
             element_type: 可选元素类型过滤；非 None 时须在
                 ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
-            keyword: 可选关键字；非空时按「名称或引用码包含关键字
-                （不区分大小写）」过滤。
+            keyword: 可选关键字；非空时按名称或引用码不区分大小写包含过滤。
             limit: 可选返回条数上限；非 None 时必须为正整数。
-            project_id: 可选项目过滤；None 时列举全部配置项目，非 None
-                时须在 ``config.PROJECT_IDS`` 内。
+            project_id: 可选项目过滤；None 时列举全部配置项目。
         Returns:
-            精简字段列表：``id``/``model_id``（来源项目）/``element_type``/
-            ``ref_code``/``name``/``enabled``/``parent_id``。
+            精简字段列表：``id``/``model_id``/``element_type``/``ref_code``/
+            ``name``/``enabled``/``parent_id``。
         Raises:
             ValueError: 元素类型未入库、project_id 或 limit 非法时抛出。
             Exception: 元素集合准备或账本查询失败时透传。
@@ -261,9 +244,7 @@ class OntologyRetriever:
 
         Args:
             ref_code: 平台稳定引用标识（去空白后为空即报错）。
-            project_id: 可选项目过滤；None 时跨全部配置项目查询（引用码
-                命中多个项目时由账本抛 ``ValueError``），非 None 时须在
-                ``config.PROJECT_IDS`` 内。
+            project_id: 可选项目过滤；None 时跨全部配置项目查询。
         Returns:
             账本元素行字典；不存在时返回 ``None``。
         Raises:
@@ -286,8 +267,7 @@ class OntologyRetriever:
         Returns:
             None。
         Raises:
-            ValueError: 非 None 且不在 ``config.PROJECT_IDS`` 内时抛出，
-                消息列出全部可选项目。
+            ValueError: 非 None 且不在 ``config.PROJECT_IDS`` 内时抛出。
         """
         if project_id is not None and project_id not in self.project_ids:
             raise ValueError(
@@ -298,9 +278,6 @@ class OntologyRetriever:
     def _build_store(config: OntologyConfig) -> OntologyStore:
         """按本体配置构造存储层（委托统一构造入口）。
 
-        构造逻辑上移到 ``OntologyStore.from_config``，与同步编排
-        （``sources/ontology/indexer.py``）共用同一入口。
-
         Args:
             config: 本体检索配置（集合名与索引参数）。
         Returns:
@@ -310,9 +287,6 @@ class OntologyRetriever:
 
     def _ensure_collection(self) -> None:
         """确保全部配置项目的元素集合已初始化（本进程只执行一次，失败透传）。
-
-        集合按项目独立：遍历 ``project_ids`` 逐项目 ``ensure_collection``；
-        新增项目会在下一次进程启动/首次调用时补建集合。
 
         Returns:
             None。
@@ -340,8 +314,6 @@ class OntologyRetriever:
         Returns:
             以 ``and`` 连接的条件表达式（未启用的段自动省略）。
         """
-        # 单项目等值过滤：字符串字面量按 Milvus 规则转义（集合已按项目
-        # 物理隔离，项目子句是语义冗余的防御条件）。
         clauses = [f'model_id == "{escape_expr(project_id)}"']
         if element_types:
             clauses.append(f"element_type in {json_list(list(element_types))}")
@@ -362,13 +334,11 @@ class OntologyRetriever:
             top_k: 返回条数上限。
             score_threshold: 可选分数阈值（0~1）。
         Returns:
-            records 列表；``score_source`` 恒为融合分来源
-            （``fusion_normalized``），与 ``sources/documents/rag_system.py`` 口径一致。
+            records 列表；``score_source`` 恒为 ``fusion_normalized``。
         """
         if not hits:
             self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
             return []
-        # 融合分线性压到 0~1（保序，最高分记 1.0），按分数配对降序。
         scores = normalize_scores([float(hit.get("score") or 0.0) for hit in hits])
         paired = sorted(zip(hits, scores), key=lambda pair: pair[1], reverse=True)
         records = []
@@ -394,3 +364,109 @@ class OntologyRetriever:
                 }
             )
         return records
+
+
+# ===========三、本体检索共享服务==========
+# ontology_config：本体配置单例（导入期即 fail-fast 校验 config.ini [ontology] 段）。
+ontology_config = OntologyConfig()
+# _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、不连接任何
+# 服务，首次经 _get_ontology_retriever 构建后进程内复用。
+_ontology_retriever = None
+
+
+def _get_ontology_retriever():
+    """取本体检索器单例（首次调用构造并缓存，懒就绪）。
+
+    测试通过替换本函数注入替身（不触碰真实 Milvus/本体平台）。
+
+    Returns:
+        ``OntologyRetriever`` 单例（以模块级 ``ontology_config`` 构造）。
+    """
+    global _ontology_retriever
+    if _ontology_retriever is None:
+        _ontology_retriever = OntologyRetriever(ontology_config)
+    return _ontology_retriever
+
+
+def _validate_element_type(element_type: str | None) -> None:
+    """校验单个元素类型参数是否在已入库类型内。
+
+    Args:
+        element_type: 元素类型；None 表示不做类型过滤。
+    Returns:
+        None。
+    Raises:
+        ValueError: 未入库（含拼错）时抛出，消息列出已入库可选类型。
+    """
+    if element_type is None:
+        return
+    if element_type not in ontology_config.INDEXED_ELEMENT_TYPES:
+        raise ValueError(
+            f"element_type={element_type!r} 未入库，可选："
+            f"{list(ontology_config.INDEXED_ELEMENT_TYPES)}"
+        )
+
+
+def _validate_project_id(project_id: str | None) -> None:
+    """校验项目过滤参数是否在已配置项目内。
+
+    Args:
+        project_id: 项目 ID；None 表示不指定项目（检索默认项目）。
+    Returns:
+        None。
+    Raises:
+        ValueError: 非法时抛出，消息列出已配置项目。
+    """
+    if project_id is None or project_id in ontology_config.PROJECT_IDS:
+        return
+    raise ValueError(
+        f"project_id={project_id!r} 不在本体配置项目内，"
+        f"可选：{ontology_config.PROJECT_IDS}"
+    )
+
+
+def search_ontology(
+    query: str,
+    top_k: int | None = None,
+    element_type: str | None = None,
+    score_threshold: float = 0.0,
+    include_disabled: bool = False,
+    project_id: str | None = None,
+) -> dict:
+    """执行本体检索：校验与钳制参数 → 委托本体检索编排层。
+
+    Args:
+        query: 检索查询文本（去空白后送检索器）。
+        top_k: 返回条数（钳制 1~MAX_TOP_K；None 取配置 ``RETRIEVAL_K``）。
+        element_type: 可选元素类型过滤（单值，须为已入库类型）。
+        score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
+        include_disabled: 是否包含已停用元素。
+        project_id: 可选目标项目（须在配置项目内）；None 检索默认项目。
+    Returns:
+        ``{model_id, query, count, elements}``；model_id 为指定的项目或
+        默认项目（未指定时）。
+    Raises:
+        ValueError: 查询为空、元素类型未入库或项目 ID 非法时抛出。
+        Exception: 本体检索器编码或 Milvus 查询失败时透传。
+    """
+    if not query or not query.strip():
+        raise ValueError("query 不能为空")
+    _validate_element_type(element_type)
+    _validate_project_id(project_id)
+    resolved_top_k = ontology_config.RETRIEVAL_K if top_k is None else int(top_k)
+    final_top_k = min(max(resolved_top_k, 1), MAX_TOP_K)
+    threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
+    records = _get_ontology_retriever().search(
+        query.strip(),
+        top_k=final_top_k,
+        element_types=[element_type] if element_type else None,
+        include_disabled=include_disabled,
+        score_threshold=threshold if threshold > 0 else None,
+        project_id=project_id,
+    )
+    return {
+        "model_id": project_id or ontology_config.DEFAULT_PROJECT_ID,
+        "query": query,
+        "count": len(records),
+        "elements": records,
+    }

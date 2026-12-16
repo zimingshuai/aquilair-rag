@@ -13,8 +13,8 @@ import dataclasses
 import pytest
 
 from base.config import Config
-from pipeline import retriever as retriever_module
-from pipeline.retriever import (
+from retrieval import service as retriever_module
+from retrieval.service import (
     RetrievalService,
     RetrievalTarget,
     retrieval_service,

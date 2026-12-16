@@ -37,7 +37,7 @@
 鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
 ``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
 创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索服务经共享模块 ``sources/documents/query_service.py`` 与 ``sources/ontology/query_service.py``
+（检索服务经共享模块 ``retrieval/knowledge.py`` 与 ``retrieval/ontology.py``
 提供，MCP 工具与 admin HTTP 检索端点 ``POST /api/search/*`` 共用同一实现）。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
