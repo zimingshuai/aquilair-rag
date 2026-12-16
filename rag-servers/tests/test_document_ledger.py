@@ -256,6 +256,38 @@ def test_get_documents_by_kb_escapes_special_characters(tmp_path) -> None:
     )
 
 
+def test_list_knowledge_bases_filters_sorts_and_projects(tmp_path) -> None:
+    """列举知识库只返回 knowledge 行、按 id 升序且强一致读、字段裁剪正确。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；混入文档行、排序或字段集不符即失败。
+    """
+    ledger, client, _ = make_ledger(tmp_path)
+    seed_collection(
+        client,
+        rows=[
+            build_document_row(
+                OTHER_KB_ID,
+                kind=KIND_KNOWLEDGE,
+                knowledge_id=OTHER_KB_ID,
+                description="库二",
+            ),
+            build_document_row("doc-1"),
+            build_document_row(MOCK_KB_ID, kind=KIND_KNOWLEDGE, description="库一"),
+        ],
+    )
+    rows = ledger.list_knowledge_bases()
+    assert [row["id"] for row in rows] == sorted([MOCK_KB_ID, OTHER_KB_ID])
+    expected_fields = {"id", "knowledge_id", "description", "created_at", "updated_at"}
+    assert all(set(row) == expected_fields for row in rows)
+    call = client.query_iterator_calls[-1]
+    assert call["filter"] == f'kind == "{KIND_KNOWLEDGE}"'
+    assert call["batch_size"] == 1000
+    assert call["consistency_level"] == STRONG
+
+
 def test_knowledge_row_not_listed_as_document(tmp_path, caplog) -> None:
     """知识库登记行写入后不被 get_documents_by_kb 列出，登记日志可辨。
 
