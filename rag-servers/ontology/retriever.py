@@ -5,10 +5,11 @@
 主要 Output：按融合分归一化排序后的本体元素 records 列表、账本精简
 列举结果与单元素详情（或 None）。
 
-职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码
-与混合检索力学委托 ``core`` 既有组件，元素行的向量存取委托
-``ontology/store.py``（Milvus，按项目独立集合），元素精确查询委托
-``ontology/ledger.py``（按项目集合的标量查询）。项目范围：语义检索
+职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码与
+混合检索委托统一检索服务 ``pipeline/retriever.py``（一套方法通用），
+元素行的集合定位与客户端委托 ``ontology/store.py``（Milvus，按项目独立
+集合），元素精确查询委托 ``ontology/ledger.py``（按项目集合的标量查询）。
+项目范围：语义检索
 面向**单个项目**——缺省查默认项目（``config.DEFAULT_PROJECT_ID``），
 可传 ``project_id`` 指定其他项目（须在配置列表内），不存在「默认检索
 全部项目」；元素精确列举与单元素查询保留「None = 全部配置项目」的
@@ -21,14 +22,17 @@
 """
 
 from base.create_logger import logger
-from core.embedding_client import EmbeddingClient, embedding_client
+from core.embedding_client import EmbeddingClient
 from core.filters import escape_expr
 from core.hybrid_search import normalize_scores
 from core.rag_system import SCORE_SOURCE_FUSION
 from core.vector_schema import json_list
 from ontology.config import OntologyConfig
 from ontology.ledger import OntologyLedger
+from ontology.schema import ONTOLOGY_OUTPUT_FIELDS
 from ontology.store import OntologyStore
+from pipeline.retriever import RetrievalService, RetrievalTarget
+from pipeline.retriever import retrieval_service as retrieval_service_instance
 
 
 # ===========一、编排常量==========
@@ -43,7 +47,8 @@ class OntologyRetriever:
     Input:
         ``OntologyConfig`` 配置实例，及可注入的 store（Milvus 存储层）、
         embedder（双向量编码客户端）与 ledger（Milvus 账本）；
-        缺省取项目既有单例或按既有方式构造。
+        缺省取项目既有单例或按既有方式构造，检索统一委托
+        ``pipeline/retriever.py``。
     Return:
         ``search(...)`` 返回按融合分归一化排序后的本体元素 records
         列表；``list_elements(...)`` 返回账本精简列举；
@@ -61,9 +66,10 @@ class OntologyRetriever:
 
         Args:
             config: 本体检索配置（含项目 ID 列表、默认检索项目与检索调参项）。
-            store: Milvus 存储层；缺省按 ``OntologyConfig`` + 全局
-                ``[retrieval]`` 融合参数构造 ``OntologyStore``。
-            embedder: 双向量编码客户端；缺省取项目包级单例。
+            store: Milvus 存储层；缺省按 ``OntologyConfig`` 构造
+                ``OntologyStore``。
+            embedder: 双向量编码客户端；传入时构造带该编码器的统一检索
+                服务，缺省复用统一检索服务包级单例。
             ledger: 本体账本；缺省按既有方式构造 ``OntologyLedger``。
         Returns:
             None。
@@ -78,9 +84,15 @@ class OntologyRetriever:
         # 显式值为准；构造时固化）。
         self.default_project_id = config.DEFAULT_PROJECT_ID
         self.logger = logger
-        # 协作组件：Milvus 存储层、双向量编码与 Milvus 账本。
+        # 协作组件：Milvus 存储层、统一检索服务与 Milvus 账本。
         self.store = store or self._build_store(config)
-        self.embedder = embedder or embedding_client
+        # retrieval_service：统一检索服务（编码+混合检索统一由它完成）；
+        # 注入 embedder 时构造独立实例，否则复用包级单例。
+        self.retrieval_service = (
+            RetrievalService(embedder=embedder)
+            if embedder is not None
+            else retrieval_service_instance
+        )
         self.ledger = ledger or OntologyLedger()
         # _collection_ready：集合初始化标记（本进程只执行一次，
         # 对齐 mcp_server._milvus_ready 的懒就绪写法）。
@@ -117,7 +129,7 @@ class OntologyRetriever:
             ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
                 top_k 或阈值非法时抛出。
             RuntimeError: 双向量编码失败时透传（不吞，链路不静默降级）。
-            Exception: Milvus 检索失败时透传存储层异常。
+            Exception: Milvus 检索失败时透传统一检索服务异常。
         """
         #   1. 参数校验：非法输入直接报错，不静默修正。
         if query is None or not str(query).strip():
@@ -146,23 +158,26 @@ class OntologyRetriever:
         ):
             raise ValueError(f"score_threshold={score_threshold!r} 必须落在 0~1")
 
-        #   2. 编码查询：取稠密与稀疏向量（失败直接抛出，不吞）。
-        dense_vectors, sparse_vectors = self.embedder.encode([trimmed_query])
-
-        #   3. 集合就绪（本进程只执行一次，覆盖全部配置项目）后在目标项目
-        #      集合内混合检索，召回量按 top_k 放大；入库类型（规则/动作/函数）
-        #      的 parent_id 都是自身，无需服务端分组（不传 group_by_field）。
-        recall_limit = final_k * self.config.RECALL_RATIO
+        #   2. 集合就绪（本进程只执行一次，覆盖全部配置项目）→ 构造目标
+        #      集合检索目标 → 统一检索服务完成编码与混合召回；召回量按
+        #      top_k 放大；入库类型（规则/动作/函数）的 parent_id 都是自身，
+        #      无需服务端分组（group_by_field=None）。
         self._ensure_collection()
-        hits = self.store.search(
-            target_project,
-            dense_vectors[0],
-            sparse_vectors[0],
-            limit=recall_limit,
+        target = RetrievalTarget(
+            client=self.store.get_client(),
+            collection_name=self.store.collection_name_for(target_project),
+            output_fields=tuple(ONTOLOGY_OUTPUT_FIELDS),
+            metric_type=self.config.METRIC_TYPE,
+            group_by_field=None,
+        )
+        hits = self.retrieval_service.retrieve(
+            trimmed_query,
+            target,
+            limit=final_k * self.config.RECALL_RATIO,
             expr=self._build_expr(element_types, include_disabled, target_project),
         )
 
-        #   4. 融合分归一化 → 阈值过滤与 top_k 截断。
+        #   3. 融合分归一化 → 阈值过滤与 top_k 截断。
         records = self._score_and_build(hits, final_k, score_threshold)
         self.logger.info(
             "====本体检索完成==: query=%s, 召回 %s → 返回 %s 条",
@@ -283,10 +298,10 @@ class OntologyRetriever:
 
     @staticmethod
     def _build_store(config: OntologyConfig) -> OntologyStore:
-        """按本体配置与全局融合参数构造存储层（委托统一构造入口）。
+        """按本体配置构造存储层（委托统一构造入口）。
 
-        构造逻辑已上移到 ``OntologyStore.from_config``，与同步编排
-        （``ontology/indexer.py``）共用同一入口，保证融合参数口径一致。
+        构造逻辑上移到 ``OntologyStore.from_config``，与同步编排
+        （``ontology/indexer.py``）共用同一入口。
 
         Args:
             config: 本体检索配置（集合名与索引参数）。

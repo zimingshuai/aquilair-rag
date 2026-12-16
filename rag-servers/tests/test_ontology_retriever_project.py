@@ -31,17 +31,19 @@ def test_search_default_targets_first_project_when_default_unset(tmp_path) -> No
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；store 未收到首项目或表达式仍为 in 列表即失败。
+        None；检索目标集合不是首项目或表达式仍为 in 列表即失败。
     """
     store = FakeStore()
-    _retriever(
+    retriever = _retriever(
         tmp_path,
         store=store,
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询")
+    )
+    retriever.search("查询")
     # 缺省只查默认项目（回退取 project_ids 首项），不再检索全部项目。
-    assert store.search_args["project_id"] == MOCK_PROJECT_ID
-    assert store.search_args["expr"] == f'model_id == "{MOCK_PROJECT_ID}" and enabled == true'
+    args = retriever.retrieval_service.args
+    assert args["target"].collection_name == store.collection_name_for(MOCK_PROJECT_ID)
+    assert args["expr"] == f'model_id == "{MOCK_PROJECT_ID}" and enabled == true'
 
 
 def test_search_default_targets_configured_default_project(tmp_path) -> None:
@@ -53,14 +55,16 @@ def test_search_default_targets_configured_default_project(tmp_path) -> None:
         None；缺省目标与配置默认项目不符即失败。
     """
     store = FakeStore()
-    _retriever(
+    retriever = _retriever(
         tmp_path,
         store=store,
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
         default_project_id=MOCK_PROJECT_ID_2,
-    ).search("查询")
-    assert store.search_args["project_id"] == MOCK_PROJECT_ID_2
-    assert store.search_args["expr"] == (
+    )
+    retriever.search("查询")
+    args = retriever.retrieval_service.args
+    assert args["target"].collection_name == store.collection_name_for(MOCK_PROJECT_ID_2)
+    assert args["expr"] == (
         f'model_id == "{MOCK_PROJECT_ID_2}" and enabled == true'
     )
 
@@ -94,13 +98,15 @@ def test_search_with_project_id_targets_that_project(tmp_path) -> None:
         None；目标项目或表达式不符即失败。
     """
     store = FakeStore()
-    _retriever(
+    retriever = _retriever(
         tmp_path,
         store=store,
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询", project_id=MOCK_PROJECT_ID_2)
-    assert store.search_args["project_id"] == MOCK_PROJECT_ID_2
-    assert store.search_args["expr"] == (
+    )
+    retriever.search("查询", project_id=MOCK_PROJECT_ID_2)
+    args = retriever.retrieval_service.args
+    assert args["target"].collection_name == store.collection_name_for(MOCK_PROJECT_ID_2)
+    assert args["expr"] == (
         f'model_id == "{MOCK_PROJECT_ID_2}" and enabled == true'
     )
 
@@ -115,15 +121,16 @@ def test_search_with_invalid_project_id_raises(tmp_path) -> None:
     """
     embedder = FakeEmbedder()
     store = FakeStore()
+    retriever = _retriever(
+        tmp_path,
+        store=store,
+        embedder=embedder,
+        project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
+    )
     with pytest.raises(ValueError, match="project_id"):
-        _retriever(
-            tmp_path,
-            store=store,
-            embedder=embedder,
-            project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-        ).search("查询", project_id="not-configured")
+        retriever.search("查询", project_id="not-configured")
     assert embedder.texts is None  # 校验先于编码
-    assert store.search_args is None  # 校验先于检索
+    assert retriever.retrieval_service.args is None  # 校验先于检索
 
 
 # ===========三、集合预初始化与精确查询的项目语义==========

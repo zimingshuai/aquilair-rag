@@ -1,16 +1,12 @@
-"""验证本体存储层的写入、删除、计数与检索委托（不连真实 Milvus）。
+"""验证本体存储层的写入、删除、计数与客户端/集合名访问（不连真实 Milvus）。
 
-主要 Input：伪造的 MilvusClient 替身（见 ontology_store_fakes）与记录
-参数的 ``execute_hybrid_search`` 替身。
-主要 Output：空写入短路、写入/删除/计数的客户端调用轨迹、检索委托
-参数契约与服务端分组字段透传的验证结果。
+主要 Input：伪造的 MilvusClient 替身（见 ontology_store_fakes）。
+主要 Output：空写入短路、写入/删除/计数的客户端调用轨迹、客户端获取与
+项目集合名派生的验证结果。
 """
 
-import ontology.store as store_module
-from ontology.schema import ONTOLOGY_OUTPUT_FIELDS
 from ontology_store_fakes import (
     STORE_COLLECTION,
-    STORE_PARAMS,
     STORE_PROJECT_ID,
     _consistent_index_details,
     _patch_env,
@@ -69,78 +65,23 @@ def test_count_uses_server_count() -> None:
     assert fake_client.queried["output_fields"] == ["count(*)"]
 
 
-# ===========二、检索委托==========
-def test_search_delegates_with_contract_params(monkeypatch) -> None:
-    """验证检索委托携带客户端、集合名、输出字段白名单、度量与融合参数，
-    并透传 limit/expr 与服务端分组字段。
+# ===========二、客户端与集合名访问==========
+def test_get_client_returns_injected_client() -> None:
+    """验证公开 ``get_client`` 返回构造时注入的 MilvusClient 替身。
 
-    Args:
-        monkeypatch: pytest 属性替换工具（替换 execute_hybrid_search）。
     Returns:
-        None；断言失败说明委托参数与构造配置脱节。
+        None；断言失败说明检索层无法取得同一客户端。
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
-    captured: dict = {}
-    sentinel = [{"id": "hit-1", "score": 0.9, "entity": {"name": "元素"}}]
-
-    def fake_execute(**kwargs):
-        """按关键字参数记录全部调用参数并返回哨兵结果。
-
-        Args:
-            kwargs: 与 ``execute_hybrid_search`` 契约一致的关键字参数。
-        Returns:
-            预设的哨兵命中列表。
-        """
-        captured.update(kwargs)
-        return sentinel
-
-    monkeypatch.setattr(store_module, "execute_hybrid_search", fake_execute)
-    result = store.search(
-        STORE_PROJECT_ID,
-        [0.1, 0.2], {3: 0.5}, 5, expr='element_type == "entity"', group_by_field="parent_id"
-    )
-    assert result is sentinel
-    # client 与 collection_name 都随委托传递（MilvusClient 接口）。
-    assert captured["client"] is fake_client
-    assert captured["collection_name"] == STORE_COLLECTION
-    assert captured["output_fields"] == ONTOLOGY_OUTPUT_FIELDS
-    assert captured["metric_type"] == STORE_PARAMS["metric_type"]
-    assert captured["fusion_strategy"] == STORE_PARAMS["fusion_strategy"]
-    assert captured["dense_weight"] == STORE_PARAMS["dense_weight"]
-    assert captured["sparse_weight"] == STORE_PARAMS["sparse_weight"]
-    assert captured["rrf_k"] == STORE_PARAMS["rrf_k"]
-    assert captured["limit"] == 5
-    assert captured["expr"] == 'element_type == "entity"'
-    assert captured["dense_vec"] == [0.1, 0.2]
-    assert captured["sparse_vec"] == {3: 0.5}
-    # 服务端分组字段按调用方指定透传。
-    assert captured["group_by_field"] == "parent_id"
+    assert store.get_client() is fake_client
+    assert store.get_client() is fake_client
 
 
-def test_search_group_by_field_defaults_to_none(monkeypatch) -> None:
-    """验证未指定分组字段时以 None 透传（不做服务端分组）。
+def test_collection_name_for_derives_project_collection_name() -> None:
+    """验证项目集合名按前缀 + 项目 ID 规范化派生。
 
-    Args:
-        monkeypatch: pytest 属性替换工具（替换 execute_hybrid_search）。
     Returns:
-        None；断言失败说明默认路径携带了意外分组字段。
+        None；断言失败说明检索目标集合名与存储层不一致。
     """
     store, _ = _patch_env(exists=True, index_details=_consistent_index_details())
-    captured: dict = {}
-
-    def fake_execute(**kwargs):
-        """记录调用参数并返回空命中。
-
-        Args:
-            kwargs: 与 ``execute_hybrid_search`` 契约一致的关键字参数。
-        Returns:
-            空命中列表。
-        """
-        captured.update(kwargs)
-        return []
-
-    monkeypatch.setattr(store_module, "execute_hybrid_search", fake_execute)
-    store.search(STORE_PROJECT_ID, [0.1], {1: 0.2}, 3)
-    assert captured["expr"] is None
-    assert captured["limit"] == 3
-    assert captured["group_by_field"] is None
+    assert store.collection_name_for(STORE_PROJECT_ID) == STORE_COLLECTION

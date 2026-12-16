@@ -16,6 +16,7 @@ import pytest
 
 from ontology.config import OntologyConfig
 from ontology.retriever import OntologyRetriever
+from ontology.schema import ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、测试常量==========
@@ -34,29 +35,48 @@ RECORD_FIELDS = {"element_id", "model_id", "element_type", "ref_code", "name", "
 
 # ===========二、替身与辅助==========
 class FakeStore:
-    """Milvus 存储替身：记录按项目集合的初始化与检索参数，返回预设命中。"""
+    """Milvus 存储替身：记录按项目集合的初始化与集合访问，返回预设命中。"""
 
     def __init__(self, hits=None) -> None:
         self.hits = hits or []  # 预设命中列表
         self.ensure_calls = 0  # ensure_collection 调用次数
         self.ensure_project_ids = []  # ensure_collection 收到的项目 ID（按序）
-        self.search_args = None  # 最近一次 search 的参数快照
+        self.client = object()  # get_client 返回的占位客户端
 
     def ensure_collection(self, project_id=None):
         self.ensure_calls += 1
         self.ensure_project_ids.append(project_id)
         return object()
 
-    def search(self, project_id, dense_vec, sparse_vec, limit, expr=None, group_by_field=None):
-        self.search_args = {
-            "project_id": project_id,
-            "dense": dense_vec,
-            "sparse": sparse_vec,
+    def get_client(self):
+        """返回占位客户端，供统一检索服务目标构造。"""
+        return self.client
+
+    def collection_name_for(self, project_id):
+        """按项目 ID 派生占位集合名。"""
+        return f"elements_{project_id.replace('-', '_')}"
+
+
+class FakeRetrievalService:
+    """统一检索服务替身：记录检索入参（查询/目标/召回/过滤）并返回预设命中。"""
+
+    def __init__(self, store, embedder) -> None:
+        self.store = store  # 预设命中来源
+        self.embedder = embedder  # 编码替身（记录送编码文本）
+        self.args = None  # 最近一次 retrieve 的参数快照
+
+    def retrieve(self, query, target, limit, expr=None):
+        """模拟统一检索服务：先编码查询，再记录参数并返回预设命中。"""
+        dense_vectors, sparse_vectors = self.embedder.encode([query])
+        self.args = {
+            "query": query,
+            "target": target,
             "limit": limit,
             "expr": expr,
-            "group_by_field": group_by_field,
+            "dense": dense_vectors[0],
+            "sparse": sparse_vectors[0],
         }
-        return list(self.hits)
+        return list(self.store.hits)
 
 
 class FakeEmbedder:
@@ -120,7 +140,7 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None,
 
 
 def _hit(element_id, score, element_type="action", enabled=True) -> dict:
-    """构造与 ``store.search`` 输出同构的命中（id/score/entity）。
+    """构造与统一检索服务输出同构的命中（id/score/entity）。
 
     Args:
         element_id: 元素主键（同时是各字段取值的取样来源）。
@@ -161,12 +181,17 @@ def _retriever(tmp_path, store=None, embedder=None, ledger=None,
         tmp_path, project_id=project_id, project_ids=project_ids,
         default_project_id=default_project_id,
     ))
-    return OntologyRetriever(
+    resolved_store = store or FakeStore()
+    resolved_embedder = embedder or FakeEmbedder()
+    retriever = OntologyRetriever(
         config,
-        store=store or FakeStore(),
-        embedder=embedder or FakeEmbedder(),
+        store=resolved_store,
+        embedder=resolved_embedder,
         ledger=ledger or FakeLedger(),
     )
+    # 统一检索服务替换为边界替身：记录入参并返回预设命中（不连真实服务）。
+    retriever.retrieval_service = FakeRetrievalService(resolved_store, resolved_embedder)
+    return retriever
 
 
 # ===========三、过滤表达式==========
@@ -179,9 +204,10 @@ def test_expr_full_three_clauses(tmp_path) -> None:
         None；表达式与期望字符串不一致即失败。
     """
     store = FakeStore()
-    _retriever(tmp_path, store=store).search("查询", element_types=("action", "function"))
+    retriever = _retriever(tmp_path, store=store)
+    retriever.search("查询", element_types=("action", "function"))
     # 单项目配置缺省检索默认项目（= 配置首项）：项目子句恒为等值。
-    assert store.search_args["expr"] == (
+    assert retriever.retrieval_service.args["expr"] == (
         f'model_id == "{MOCK_PROJECT_ID}"'
         ' and element_type in ["action", "function"]'
         " and enabled == true"
@@ -197,8 +223,11 @@ def test_expr_escapes_project_id_quotes(tmp_path) -> None:
         None；引号未转义导致表达式畸形即失败。
     """
     store = FakeStore()
-    _retriever(tmp_path, store=store, project_id='proj"ject').search("查询")
-    assert store.search_args["expr"] == 'model_id == "proj\\"ject" and enabled == true'
+    retriever = _retriever(tmp_path, store=store, project_id='proj"ject')
+    retriever.search("查询")
+    assert retriever.retrieval_service.args["expr"] == (
+        'model_id == "proj\\"ject" and enabled == true'
+    )
 
 
 def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
@@ -210,8 +239,11 @@ def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
         None；出现多余子句即失败。
     """
     store = FakeStore()
-    _retriever(tmp_path, store=store).search("查询", include_disabled=True)
-    assert store.search_args["expr"] == f'model_id == "{MOCK_PROJECT_ID}"'
+    retriever = _retriever(tmp_path, store=store)
+    retriever.search("查询", include_disabled=True)
+    assert retriever.retrieval_service.args["expr"] == (
+        f'model_id == "{MOCK_PROJECT_ID}"'
+    )
 
 
 # ===========四、参数校验==========
@@ -225,12 +257,11 @@ def test_invalid_element_type_raises_named_value(tmp_path) -> None:
     """
     embedder = FakeEmbedder()
     store = FakeStore()
+    retriever = _retriever(tmp_path, store=store, embedder=embedder)
     with pytest.raises(ValueError, match="bad_type"):
-        _retriever(tmp_path, store=store, embedder=embedder).search(
-            "查询", element_types=["action", "bad_type"]
-        )
+        retriever.search("查询", element_types=["action", "bad_type"])
     assert embedder.texts is None
-    assert store.search_args is None
+    assert retriever.retrieval_service.args is None
 
 
 def test_unindexed_element_type_raises_listing_options(tmp_path) -> None:
@@ -306,21 +337,41 @@ def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
         None；limit 未按放大倍数传入即失败。
     """
     store = FakeStore()
-    _retriever(tmp_path, store=store).search("查询", top_k=2)
-    assert store.search_args["limit"] == 6
+    retriever = _retriever(tmp_path, store=store)
+    retriever.search("查询", top_k=2)
+    assert retriever.retrieval_service.args["limit"] == 6
 
 
 def test_search_does_not_pass_group_by_field(tmp_path) -> None:
-    """验证检索不再携带服务端分组字段（入库类型 parent_id 都是自身）。
+    """验证检索目标不携带服务端分组字段（入库类型 parent_id 都是自身）。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
-        None；store.search 收到 group_by_field 即失败。
+        None；目标 group_by_field 非 None 即失败。
     """
     store = FakeStore()
-    _retriever(tmp_path, store=store).search("查询")
-    assert store.search_args["group_by_field"] is None
+    retriever = _retriever(tmp_path, store=store)
+    retriever.search("查询")
+    assert retriever.retrieval_service.args["target"].group_by_field is None
+
+
+def test_search_builds_target_for_project_collection(tmp_path) -> None:
+    """验证检索目标声明项目集合、输出字段白名单与本体度量。
+
+    Args:
+        tmp_path: pytest 提供的临时目录。
+    Returns:
+        None；目标字段与存储层/配置脱节即失败。
+    """
+    store = FakeStore()
+    retriever = _retriever(tmp_path, store=store)
+    retriever.search("查询")
+    target = retriever.retrieval_service.args["target"]
+    assert target.client is store.get_client()
+    assert target.collection_name == store.collection_name_for(MOCK_PROJECT_ID)
+    assert target.output_fields == tuple(ONTOLOGY_OUTPUT_FIELDS)
+    assert target.metric_type == retriever.config.METRIC_TYPE
 
 
 def test_hits_are_scored_without_client_side_dedupe(tmp_path) -> None:
@@ -354,10 +405,12 @@ def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
     """
     embedder = FakeEmbedder()
     store = FakeStore()
-    _retriever(tmp_path, store=store, embedder=embedder).search("  库存风险评估  ")
+    retriever = _retriever(tmp_path, store=store, embedder=embedder)
+    retriever.search("  库存风险评估  ")
     assert embedder.texts == ["库存风险评估"]
-    assert store.search_args["dense"] == MOCK_DENSE
-    assert store.search_args["sparse"] == MOCK_SPARSE
+    assert retriever.retrieval_service.args["query"] == "库存风险评估"
+    assert retriever.retrieval_service.args["dense"] == MOCK_DENSE
+    assert retriever.retrieval_service.args["sparse"] == MOCK_SPARSE
 
 
 def test_ensure_collection_called_once_across_searches(tmp_path) -> None:

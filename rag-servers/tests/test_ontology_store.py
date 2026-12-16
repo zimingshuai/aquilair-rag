@@ -10,7 +10,6 @@ import pytest
 from pymilvus import DataType
 from types import SimpleNamespace
 
-from ontology import store as ontology_store_module
 from ontology.schema import SCALAR_INDEX_TYPE, build_ontology_fields
 from ontology.store import (
     DENSE_INDEX_TYPE,
@@ -58,28 +57,12 @@ def test_init_accepts_every_metric_type() -> None:
         assert store.METRIC_TYPE == metric_type
 
 
-def test_from_config_passes_database_name_from_ontology_config(monkeypatch) -> None:
-    """验证 from_config 透传本体配置的 database 名（本体独立 database 的关键契约）。
+def test_from_config_passes_fields_from_ontology_config() -> None:
+    """验证 from_config 透传本体配置的 database 名、集合前缀与度量。
 
-    Args:
-        monkeypatch: pytest 属性替换工具（替换全局 ``Config()`` 构造）。
     Returns:
-        None；database 名未透传、融合参数取错来源或构造触碰 Milvus 即失败。
+        None；配置字段未透传、构造触碰 Milvus 或融合参数属性残留即失败。
     """
-
-    class _FakeGlobalConfig:
-        """全局 ``Config()`` 替身：只提供 ``[retrieval]`` 融合参数假值。
-
-        Return:
-            融合策略、稠密/稀疏权重与 RRF k 的固定假值（不含 Milvus 连接）。
-        """
-
-        FUSION_STRATEGY = "weighted"
-        DENSE_WEIGHT = 0.6
-        SPARSE_WEIGHT = 0.4
-        RRF_K = 30
-
-    monkeypatch.setattr(ontology_store_module, "Config", _FakeGlobalConfig)
     # config：本体配置替身（from_config 只访问 database 名、集合前缀与度量三项）。
     config = SimpleNamespace(
         DATABASE_NAME="ontology_db_test",
@@ -90,13 +73,11 @@ def test_from_config_passes_database_name_from_ontology_config(monkeypatch) -> N
     assert store.DATABASE_NAME == "ontology_db_test"
     assert store.COLLECTION_PREFIX == "elements_test"
     assert store.METRIC_TYPE == "IP"
-    # 融合参数取自全局 [retrieval] 段替身（而非本体配置）。
-    assert store.FUSION_STRATEGY == "weighted"
-    assert store.DENSE_WEIGHT == 0.6
-    assert store.SPARSE_WEIGHT == 0.4
-    assert store.RRF_K == 30
     # 客户端惰性创建：构造阶段不触碰 Milvus。
     assert store._client is None
+    # 融合参数归统一检索服务管理，存储层不再保留融合配置属性。
+    for gone in ("FUSION_STRATEGY", "DENSE_WEIGHT", "SPARSE_WEIGHT", "RRF_K"):
+        assert not hasattr(store, gone), gone
 
 
 def test_legacy_index_tuning_attributes_removed() -> None:

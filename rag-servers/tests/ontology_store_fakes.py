@@ -31,10 +31,6 @@ STORE_PARAMS = {
     "collection_prefix": "ontology_elements_test",
     "database_name": "ontology_db_test",
     "metric_type": "IP",
-    "fusion_strategy": "rrf",
-    "dense_weight": 0.7,
-    "sparse_weight": 0.3,
-    "rrf_k": 60,
 }
 # STORE_PROJECT_ID：store 层测试用的本体项目 ID（全零 UUID 假值）。
 STORE_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
