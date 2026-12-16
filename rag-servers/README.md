@@ -24,7 +24,7 @@
 ```
 rag-servers/
 ├── config.ini                  # 配置（Milvus / 豆包向量模型 / 检索参数 / 本体检索）
-├── pyproject.toml              # 依赖定义（uv 管理，2026-08-31 收编 requirements.txt）
+├── pyproject.toml              # 依赖定义（事实源，uv 管理）
 ├── uv.lock                     # 依赖锁定（279 包闭包；uv sync 按此复现环境）
 ├── .python-version             # 解释器版本锚（3.12，实测锁定组合的前提）
 ├── base/                       # 配置、日志与通用基础能力

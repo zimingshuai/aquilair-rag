@@ -1,7 +1,7 @@
 # ============================================================
 # rag-servers 项目定义（uv 管理）
 #   安装依赖：uv sync        运行：uv run <cmd>        升级：uv lock --upgrade
-# 2026-08-31 由 requirements.txt 收编而来，约束语义保持一致：
+# 依赖约束语义说明：
 #   - 锁定组合（torch / modelscope / transformers / datasets / setuptools）
 #     是 Windows / Python 3.12 的实测结论，升级前先看注释里的踩坑记录
 #   - 其余依赖用范围约束，可复现性由 uv.lock 负责（应用项目，直接依赖
