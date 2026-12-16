@@ -176,10 +176,6 @@ class Config:
         )
         self.RETRIEVAL_K = self.cf.getint("retrieval", "retrieval_k", fallback=3)
         self.RECALL_RATIO = self.cf.getint("retrieval", "recall_ratio", fallback=3)
-        # MAX_SUB_QUERIES：子查询策略的最大子问题数（与提示词约定一致）。
-        self.MAX_SUB_QUERIES = self.cf.getint(
-            "retrieval", "max_sub_queries", fallback=3
-        )
 
         #   7a. 向量度量 / 粗排融合（调参项）
         # METRIC_TYPE：稠密向量度量方式 L2/IP/COSINE（向量客户端已做 L2 归一化，建议 IP）；
@@ -201,13 +197,9 @@ class Config:
         self.SPARSE_WEIGHT = self.cf.getfloat(
             "retrieval", "sparse_weight", fallback=0.7
         )
-        # QUERY_REWRITE_STRATEGY：查询改写策略开关（设计文档 §7.2）；
-        # false 时跳过 LLM 策略选择，恒走直接检索。
-        self.QUERY_REWRITE_STRATEGY = self.cf.getboolean(
-            "retrieval", "query_rewrite_strategy", fallback=True
-        )
 
-        #   8. 查询改写 LLM 配置（OpenAI 兼容 Chat Completions 接口）
+        #   8. 通用 LLM 客户端配置（OpenAI 兼容 Chat Completions 接口；
+        #      评估裁判缺省回退此段配置）
         # LLM_BASE_URL：服务根地址（不含 /chat/completions）。
         self.LLM_BASE_URL = self.cf.get(
             "llm",
@@ -217,8 +209,8 @@ class Config:
         # LLM_MODEL：对话模型名称。
         self.LLM_MODEL = self.cf.get("llm", "model", fallback="qwen-plus")
         # LLM_API_KEY：鉴权 Key（环境变量优先于配置文件）；两者皆空时
-        # 回退复用火山方舟账号级 ARK_API_KEY——查询改写接入点与 OCR 豆包
-        # 视觉同属方舟平台，Key 不区分接入点。
+        # 回退复用火山方舟账号级 ARK_API_KEY——评估裁判缺省回退与 OCR
+        # 豆包视觉同属方舟平台，Key 不区分接入点。
         self.LLM_API_KEY = (
             os.getenv(
                 LLM_API_KEY_ENV,
@@ -235,7 +227,7 @@ class Config:
             )
             or self.ARK_API_KEY
         )
-        # LLM_TEMPERATURE：采样温度（改写类任务用低温度保证输出稳定）。
+        # LLM_TEMPERATURE：采样温度（低温度保证输出稳定）。
         self.LLM_TEMPERATURE = self.cf.getfloat("llm", "temperature", fallback=0.1)
         # LLM_TIMEOUT_SECONDS：单次补全请求超时（秒）。
         self.LLM_TIMEOUT_SECONDS = self.cf.getint("llm", "timeout_seconds", fallback=30)
@@ -267,9 +259,9 @@ class Config:
         self.EVAL_REPORT_DIR = os.path.join(PROJECT_ROOT, eval_report_dir)
         # EVAL_MAX_RECORDS：单次评估集记录数上限（LLM 裁判按记录×指标计费）。
         self.EVAL_MAX_RECORDS = self.cf.getint("eval", "max_records", fallback=200)
-        # EVAL_LLM_*：评估裁判 LLM（LLM-as-judge），与 [llm] 查询改写模型
-        # 分开——base_url / api_key 留空时回退复用 [llm] 已解析值（含方舟
-        # 账号级 Key 回退链），model 必填方舟接入点。
+        # EVAL_LLM_*：评估裁判 LLM（LLM-as-judge），独立配置在 [eval]——
+        # base_url / api_key 留空时回退复用 [llm] 已解析值（含方舟账号级
+        # Key 回退链），model 必填。
         self.EVAL_LLM_BASE_URL = (
             self.cf.get("eval", "llm_base_url", fallback="").strip()
             or self.LLM_BASE_URL
@@ -346,7 +338,6 @@ class Config:
         positive_items = (
             ("retrieval_k", self.RETRIEVAL_K),
             ("recall_ratio", self.RECALL_RATIO),
-            ("max_sub_queries", self.MAX_SUB_QUERIES),
             ("rrf_k", self.RRF_K),
             ("parent_chunk_size", self.PARENT_CHUNK_SIZE),
             ("child_chunk_size", self.CHILD_CHUNK_SIZE),

@@ -3,8 +3,8 @@
 主要 Input：提示词文本。
 主要 Output：模型生成的补全文本。
 
-供查询改写链路使用（策略选择 / HyDE / 子查询 / 回溯），
-连接参数来自config.ini ``[llm]`` 段，
+供评估裁判等 LLM 调用使用（核心配置在 config.ini ``[llm]`` 段，
+评估裁判缺省回退此配置），
 API Key 从环境变量 ``RAG_LLM_API_KEY`` 读取
 （为空时回退复用火山方舟账号级 ``RAG_ARK_API_KEY``）；
 HTTP 复用项目统一的 requests 栈，不新增 openai SDK 依赖。
@@ -40,7 +40,7 @@ class LLMClient:
             base_url: OpenAI 兼容服务根地址（不含 ``/chat/completions``）。
             api_key: 鉴权 Key；为空时读配置（含环境变量回退）。
             model: 对话模型名称。
-            temperature: 采样温度；改写类任务用低温度保证稳定。
+            temperature: 采样温度；低温度保证输出稳定。
             timeout: 单次请求超时秒数。
         Returns:
             None。

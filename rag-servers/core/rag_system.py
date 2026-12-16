@@ -1,39 +1,31 @@
-"""通用 RAG 文档库检索编排：查询策略选择、改写调度与结果组装。
-本服务只做检索，答案生成由调用方智能体完成
+"""文档库检索编排：过滤表达式构造、统一检索调用与 records 组装。
+本服务只做检索，答案生成由调用方智能体完成。
 
 主要 Input：检索请求的 query、knowledge_id、top_k、score_threshold
 和可选 metadata_condition。
 主要 Output：按相关度降序的去重父块 records 列表（content/title/metadata/score）。
 
-编排遵循设计文档 §6.1 检索流程与 §7.2 查询改写策略：
-策略选择（可配置开关，LLM 失败回退直接检索）→ 按策略决定「拿什么文本去搜」→ 混合检索
-召回（knowledge_id 隔离过滤）→ 父块归并 → 按融合分归一化排序 → 截断 top_k 并按分数阈值过滤。
+检索链路：查询编码 → 混合检索（稠密+稀疏）→ 过滤 → 融合排序 → 父块去重
+→ 融合分归一化排序 → 截断 top_k 并按分数阈值过滤。
 
-职责边界（重要）：本模块是编排层，只回答「问什么、怎么问、结果怎么裁」，
-不理解 Milvus 连接与检索力学细节；编码/混合检索/父块去重等检索力学统一委托 ``core/searcher.py``。
-
-任何改写环节失败都降级到可用性最高的路径，链路不中断。
+职责边界（重要）：本模块是文档库编排层，只回答「查哪个集合、怎么裁、
+怎么组装」；编码与混合检索委托统一检索服务 ``pipeline/retriever.py``，
+父块去重与溯源元数据委托 ``core/searcher.py``。编码或检索失败原样抛出，
+不做静默降级。
 """
 
-import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from base.config import Config
 from base.create_logger import logger
 from core.filters import FILTERABLE_FIELDS as _FILTERABLE_FIELDS
 from core.filters import build_expr as _build_filter_expr
 from core.hybrid_search import normalize_scores
-from core.llm_client import llm_client as llm_client_instance
-from core.prompts import RAGPrompts
 from core.searcher import searcher as searcher_instance
-from core.strategy_selector import (
-    STRATEGY_BACKTRACKING,
-    STRATEGY_DIRECT,
-    STRATEGY_HYDE,
-    STRATEGY_SUB_QUERY,
-)
-from core.strategy_selector import strategy_selector as strategy_selector_instance
+from core.vector_schema import HYBRID_OUTPUT_FIELDS
+from core.vector_store import vector_store
+from pipeline.retriever import RetrievalTarget
+from pipeline.retriever import retrieval_service as retrieval_service_instance
 
 
 # ===========一、编排常量==========
@@ -44,7 +36,7 @@ FILTERABLE_FIELDS = _FILTERABLE_FIELDS
 # Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
 SCORE_SOURCE_FUSION = "fusion_normalized"
 # GROUP_BY_PARENT_FIELD：服务端分组字段——检索下放 Milvus 按 parent_id
-# 分组、每组只返回分值最佳的 1 条子块（客户端仍保留多路合并后去重）。
+# 分组、每组只返回分值最佳的 1 条子块（客户端仍保留父块去重）。
 GROUP_BY_PARENT_FIELD = "parent_id"
 
 
@@ -53,7 +45,7 @@ class RAGSystem:
     """面向通用 RAG 调用方的文档库检索编排器。
 
     Input:
-        ``Config`` 的检索参数，及 LLM、策略选择与检索器单例。
+        ``Config`` 的检索参数、统一检索服务与文档库父块去重器单例。
     Return:
         ``retrieve(...)`` 返回按融合分归一化排序的父块 records 列表。
     """
@@ -66,14 +58,11 @@ class RAGSystem:
         """
         self.conf = Config()
         self.logger = logger
-        # 协作组件：LLM 改写、策略选择与检索力学门面。
-        self.llm = llm_client_instance
-        self.strategy_selector = strategy_selector_instance
+        # 协作组件：统一检索服务（编码+混合检索）与文档库父块去重器。
+        self.retrieval_service = retrieval_service_instance
         self.searcher = searcher_instance
-        # 编排参数：召回放大倍数、子查询上限与查询改写开关（设计文档 §7.2）。
+        # 编排参数：召回放大倍数（设计文档 §7.2）。
         self.recall_ratio = max(self.conf.RECALL_RATIO, 1)
-        self.max_sub_queries = self.conf.MAX_SUB_QUERIES
-        self.query_rewrite_enabled = self.conf.QUERY_REWRITE_STRATEGY
 
     def retrieve(
         self,
@@ -83,7 +72,7 @@ class RAGSystem:
         score_threshold: float | None = None,
         metadata_condition: dict | None = None,
     ) -> list[dict]:
-        """执行完整检索流水线并返回父块 records。
+        """执行完整文档库检索流水线并返回父块 records。
 
         Args:
             query: 用户检索查询。
@@ -99,8 +88,18 @@ class RAGSystem:
         start_time = time.time()
         final_k = top_k or self.conf.RETRIEVAL_K
         expr = self._build_expr(knowledge_id, metadata_condition)
-
-        hits = self.retrieve_and_merge(query, expr, final_k)
+        recall_limit = max(final_k * self.recall_ratio, final_k)
+        # target：文档库集合检索目标（输出字段白名单与按 parent_id 服务端分组）。
+        target = RetrievalTarget(
+            client=vector_store.get_client(),
+            collection_name=vector_store.collection_name,
+            output_fields=tuple(HYBRID_OUTPUT_FIELDS),
+            metric_type=self.conf.METRIC_TYPE,
+            group_by_field=GROUP_BY_PARENT_FIELD,
+        )
+        hits = self.retrieval_service.retrieve(
+            query, target, limit=recall_limit, expr=expr
+        )
         parents = self.searcher.dedupe_parents(hits)
         records = self._build_records(parents, final_k, score_threshold)
         self.logger.info(
@@ -112,153 +111,7 @@ class RAGSystem:
         )
         return records
 
-    def retrieve_and_merge(self, query: str, expr: str, top_k: int) -> list[dict]:
-        """按所选策略完成召回，返回未去重的子块命中列表。
-
-        Args:
-            query: 用户原始查询（策略选择与查询改写的输入）。
-            expr: Milvus 标量过滤表达式。
-            top_k: 目标返回数量（召回量按其放大）。
-        Returns:
-            混合检索命中列表（``id``/``score``/``entity`` 字典）。
-        """
-        recall_limit = max(top_k * self.recall_ratio, top_k)
-        strategy = self._select_strategy(query)
-
-        # 各策略统一走服务端按父块分组召回：recall_limit 语义为「分组组数」。
-        if strategy == STRATEGY_HYDE:
-            hits = self._retrieve_with_hyde(query, expr, recall_limit)
-        elif strategy == STRATEGY_SUB_QUERY:
-            hits = self._retrieve_with_sub_queries(query, expr, recall_limit)
-        elif strategy == STRATEGY_BACKTRACKING:
-            hits = self._retrieve_with_backtracking(query, expr, recall_limit)
-        else:
-            hits = self.searcher.search(
-                query, expr, recall_limit, group_by_field=GROUP_BY_PARENT_FIELD
-            )
-
-        self.logger.info("====策略 '%s' 召回完成==: %s 个候选子块", strategy, len(hits))
-        return hits
-
-    # ===========三、策略实现==========
-    def _select_strategy(self, query: str) -> str:
-        """按配置开关决定是否走 LLM 策略选择。
-
-        Args:
-            query: 用户原始查询。
-        Returns:
-            策略名称；开关关闭时恒为「直接检索」。
-        """
-        if not self.query_rewrite_enabled:
-            return STRATEGY_DIRECT
-        return self.strategy_selector.select_strategy(query)
-
-    def _retrieve_with_hyde(self, query: str, expr: str, limit: int) -> list[dict]:
-        """假设问题检索：先生成假设答案，再以假设答案召回。
-
-        Args:
-            query: 用户原始查询。
-            expr: Milvus 标量过滤表达式。
-            limit: 召回数量上限。
-        Returns:
-            命中列表；改写失败时回退原始查询直接检索。
-        """
-        self.logger.info("使用 假设问题检索")
-        try:
-            hypothetical = self.llm.generate(
-                RAGPrompts.hyde_prompt().format(query=query)
-            ).strip()
-            self.logger.info("====HyDE 假设答案==: %s", hypothetical[:100])
-            search_text = hypothetical
-        except Exception as exc:
-            self.logger.warning("====HyDE 改写失败，回退直接检索==: %s", exc)
-            search_text = query
-        return self.searcher.search(
-            search_text, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
-        )
-
-    def _retrieve_with_sub_queries(
-        self, query: str, expr: str, limit: int
-    ) -> list[dict]:
-        """子查询检索：拆分子问题分别召回后合并。
-
-        每路分摊召回预算 ``ceil(limit / 子问题数)``，保证合并去重后仍有
-        ≥limit 个候选（recall_ratio 因此对子查询策略同样生效）。
-
-        Args:
-            query: 用户原始查询。
-            expr: Milvus 标量过滤表达式。
-            limit: 整体召回数量上限。
-        Returns:
-            按 chunk id 去重、按融合分降序的合并命中列表；
-            拆分失败时回退原始查询直接检索。
-        Raises:
-            Exception: 任一路检索失败时原样向上抛出（不吞异常，由 MCP
-                门面转结构化错误），不做静默降级。
-        """
-        self.logger.info("使用 子查询检索")
-        try:
-            raw_output = self.llm.generate(
-                RAGPrompts.subquery_prompt().format(query=query)
-            )
-            sub_queries = [
-                line.strip() for line in raw_output.splitlines() if line.strip()
-            ][: self.max_sub_queries]
-        except Exception as exc:
-            self.logger.warning("====子查询拆分失败，回退直接检索==: %s", exc)
-            sub_queries = []
-
-        if not sub_queries:
-            return self.searcher.search(
-                query, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
-            )
-
-        self.logger.info("====子问题列表==: %s", sub_queries)
-        # per_query：每个子问题的召回预算，向上取整避免总量不足 limit。
-        per_query = max(1, math.ceil(limit / len(sub_queries)))
-        #   1. 子问题互相独立，线程池并发召回缩短多路总时延：
-        #      pool.map 保序，结果顺序与子问题列表一致；任一路抛出的
-        #      异常经 map 向上传递，不吞不降级。
-        #   2. 每路按父块分组召回；合并后同一父块可能跨路再现，
-        #      由 retrieve() 的 dedupe_parents 做客户端去重。
-        with ThreadPoolExecutor(max_workers=len(sub_queries)) as pool:
-            groups = list(
-                pool.map(
-                    lambda sub_query: self.searcher.search(
-                        sub_query, expr, per_query, group_by_field=GROUP_BY_PARENT_FIELD
-                    ),
-                    sub_queries,
-                )
-            )
-        return self.searcher.merge_hits(groups)
-
-    def _retrieve_with_backtracking(
-        self, query: str, expr: str, limit: int
-    ) -> list[dict]:
-        """回溯问题检索：先简化问题，再以简化问题召回。
-
-        Args:
-            query: 用户原始查询。
-            expr: Milvus 标量过滤表达式。
-            limit: 召回数量上限。
-        Returns:
-            命中列表；简化失败时回退原始查询直接检索。
-        """
-        self.logger.info("使用 回溯问题检索")
-        try:
-            simplified = self.llm.generate(
-                RAGPrompts.backtracking_prompt().format(query=query)
-            ).strip()
-            self.logger.info("====回溯简化问题==: %s", simplified)
-            search_text = simplified
-        except Exception as exc:
-            self.logger.warning("====回溯简化失败，回退直接检索==: %s", exc)
-            search_text = query
-        return self.searcher.search(
-            search_text, expr, limit, group_by_field=GROUP_BY_PARENT_FIELD
-        )
-
-    # ===========四、结果排序与组装==========
+    # ===========三、结果排序与组装==========
     def _build_records(
         self,
         parents: list[dict],
@@ -274,16 +127,15 @@ class RAGSystem:
         Returns:
             按 ``score`` 降序的 records 列表；``metadata.score_source`` 恒为
             ``SCORE_SOURCE_FUSION``。融合分归一化到 0~1 以满足调用方
-            （融合分原始尺度取决于策略：加权权重和可 >1，RRF 约 1/(k+rank)，
-            都不落在 0~1）。
+            （融合分原始尺度取决于融合策略：加权权重和可 >1，RRF 约
+            1/(k+rank)，都不落在 0~1）。
         """
         if not parents:
             self.logger.warning("====没有检索到相似文档，返回空结果==")
             return []
 
-        # 候选已由上游保证按融合分降序：直接检索路来自 Milvus 服务端
-        # 排序，子查询路经 merge_hits 重排，dedupe_parents 保持原序；
-        # 此处只做归一化与逐条过滤，不再重复排序。
+        # 候选已由上游保证按融合分降序（来自 Milvus 服务端融合排序，
+        # dedupe_parents 保持原序）；此处只做归一化与逐条过滤，不再重复排序。
         paired = [(parent, parent["fusion_score"]) for parent in parents]
         ordered = [parent for parent, _ in paired]
         ordered_scores = self._normalize_scores([score for _, score in paired])
@@ -328,7 +180,7 @@ class RAGSystem:
         """
         return normalize_scores(values)
 
-    # ===========五、过滤表达式构造==========
+    # ===========四、过滤表达式构造==========
     def _build_expr(self, knowledge_id: str, metadata_condition: dict | None) -> str:
         """构造知识库隔离 + 元数据过滤的完整表达式。
 
@@ -344,16 +196,13 @@ class RAGSystem:
         return _build_filter_expr(knowledge_id, metadata_condition)
 
 
-# ===========六、模块导出==========
+# ===========五、模块导出==========
 # 包级单例
 rag_system = RAGSystem()
 
 
 if __name__ == "__main__":
-    # 调试入口：检索力学经 searcher 落到 vector_store，连接约定同 sync_service；
-    # LLM 未配置 Key 时策略选择自动回退直接检索。
-    from core.vector_store import vector_store
-
+    # 调试入口：统一检索服务经 vector_store 取文档库客户端，连接约定同 sync_service。
     vector_store.connect()
     vector_store.create_collection_if_not_exists()
     results = rag_system.retrieve(

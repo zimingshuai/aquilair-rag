@@ -111,7 +111,7 @@ def test_invalid_parent_split_strategy_raises(tmp_path) -> None:
 
 # ===========四、数值项 fail-fast==========
 def test_non_positive_numbers_raise(tmp_path) -> None:
-    """验证 retrieval_k / recall_ratio / max_sub_queries 等须为正数。
+    """验证 retrieval_k / recall_ratio / rrf_k 等须为正数。
 
     Returns:
         None；断言失败说明非正数被接受。
@@ -119,7 +119,6 @@ def test_non_positive_numbers_raise(tmp_path) -> None:
     for line in (
         "retrieval_k = 0",
         "recall_ratio = 0",
-        "max_sub_queries = 0",
         "rrf_k = 0",
     ):
         with pytest.raises(ValueError):
