@@ -38,7 +38,7 @@
 ``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
 创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
 （检索服务经共享模块 ``retrieval/knowledge.py`` 与 ``retrieval/ontology.py``
-提供，MCP 工具与 admin HTTP 检索端点 ``POST /api/search/*`` 共用同一实现）。
+提供，HTTP 检索端点 ``POST /api/search/*`` 委托共享查询服务）。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
 重建是 OCR 秒级/页的分钟级任务，``_trigger_sync`` 把 ``sync_once`` 放进

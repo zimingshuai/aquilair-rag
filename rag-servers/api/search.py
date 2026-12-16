@@ -1,4 +1,4 @@
-"""检索服务 HTTP 入口：文档库与本体语义检索（与 MCP 工具共用检索服务）。
+"""检索服务 HTTP 入口：文档库与本体语义检索（委托共享查询服务）。
 
 主要 Input：``POST /api/search/knowledge`` 与 ``POST /api/search/ontology``
 的 JSON 请求体（经统一管理 Bearer 鉴权；query 必填，其余为可选检索参数）。

@@ -1,13 +1,13 @@
 """本体检索模块：语义检索编排、精确列举/取元素与共享查询服务入口。
 
 主要 Input：检索查询（元素类型、项目、分数阈值等可选参数）、列举过滤
-条件、平台引用码与 MCP/HTTP 入口的查询参数。
+条件、平台引用码与 HTTP 入口的查询参数。
 主要 Output：按融合分归一化排序后的本体元素 records 列表、账本精简
 列举结果、单元素详情（或 None）与 ``{model_id, query, count, elements}``
 共享服务返回字典。
 
-本模块合并原编排层（OntologyRetriever）与查询服务（MCP 工具 / HTTP
-检索端点共用入口）：编码与混合检索委托 ``retrieval.service``，元素集合
+本模块合并原编排层（OntologyRetriever）与查询服务（HTTP 检索端点
+共用入口）：编码与混合检索委托 ``retrieval.service``，元素集合
 定位与客户端委托 ``vector_store.collections.OntologyStore``，精确查询委托
 ``vector_store.ontology_ledger.OntologyLedger``。语义检索面向单个项目
 （缺省默认项目；显式 ``project_id`` 须在配置列表内）；精确列举与单元素

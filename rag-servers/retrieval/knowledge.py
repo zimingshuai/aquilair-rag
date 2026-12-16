@@ -6,7 +6,7 @@
 ``{knowledge_id, query, count, records}`` 共享服务返回字典。
 
 本模块合并原编排层（RAGSystem）、后处理（父块去重与溯源元数据）与
-查询服务（MCP 工具 / HTTP 检索端点共用入口）：编码与混合检索委托
+查询服务（HTTP 检索端点与直接调用共用入口）：编码与混合检索委托
 ``retrieval.service``，检索失败原样抛出，不做静默降级。
 """
 
