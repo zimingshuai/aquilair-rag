@@ -25,7 +25,7 @@
 rag-servers/
 ├── config.ini                  # 配置（Milvus / 豆包向量模型 / 检索参数 / 本体检索）
 ├── pyproject.toml              # 依赖定义（事实源，uv 管理）
-├── uv.lock                     # 依赖锁定（279 包闭包；uv sync 按此复现环境）
+├── uv.lock                     # 依赖锁定（全量解析含可选 extras；uv sync 按此复现默认环境）
 ├── .python-version             # 解释器版本锚（3.12，实测锁定组合的前提）
 ├── base/                       # 配置、日志与通用基础能力
 │   ├── config.py               # 配置管理（Config + 再导出 OntologyConfig，初始化 fail-fast 校验）
@@ -311,7 +311,12 @@ rag-servers/
 #    （.env 已被 .gitignore 忽略；同名环境变量可临时覆盖 .env 值）
 
 # 2. 安装依赖（按 uv.lock 精确复现；升级用 uv lock --upgrade）
+#    默认 = API + 检索 + 存储 + 文档解析（不含本地语义切分模型与 RAGAS 两个重依赖场景）
 uv sync
+# 按场景加装可选依赖：
+#   uv sync --extra semantic   本地语义切分（torch / modelscope / transformers / datasets）
+#   uv sync --extra eval       RAGAS 离线评估
+#   uv sync --all-extras       全量（开发/完整部署）
 
 # 3. 验证向量模型连通（真实调用豆包，产生少量 API 调用；需 .env 已配 RAG_EMBEDDING_API_KEY 或 RAG_ARK_API_KEY）
 uv run -m vector_store.embedding_client
@@ -336,3 +341,18 @@ curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" -H "Content-Type: ap
 curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" -H "Content-Type: application/json" \
   -d '{"query":"出库动作做什么"}' http://127.0.0.1:8001/api/search/ontology
 ```
+
+## 依赖安全与 SBOM
+
+依赖事实源只有 `pyproject.toml` + `uv.lock`（`requirements.txt` 已移除）。可选重依赖按场景拆 `extras`：`semantic`（语义切分）、`eval`（RAGAS 评估）；默认安装不含它们。dev 组带 `pip-audit` 与 `cyclonedx-bom`：
+
+```bash
+# 漏洞扫描（审计当前环境）
+uv run pip-audit
+
+# SBOM 生成（CycloneDX JSON；用 lock 导出清单保证与锁定版本一致）
+uv export --format requirements-txt --no-hashes --no-dev -o .tmp-req.txt
+uv run cyclonedx-py requirements .tmp-req.txt -o sbom.json
+```
+
+已知待办：`langchain-core` / `langchain-text-splitters` 的漏洞修复版本为 1.x，与 `eval` extra 中 RAGAS 0.2 依赖的 langchain 0.3 约束冲突（升级 RAGAS 时一并处理）；`orjson`（传递依赖）上游暂无修复版本。

@@ -14,68 +14,69 @@ version = "0.1.0"
 description = "供应链知识库 RAG 检索服务（FastAPI HTTP 检索与管理端点，供任意智能体接入）"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # ---- Web 框架 ----
+    # ---- Web 框架（API 服务默认安装）----
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
     "python-multipart>=0.0.9",  # api/admin.py 文档上传 multipart/form-data 解析
-    "httpx>=0.27",              # tests：starlette TestClient 传输层（运行时非必需）
+    "pydantic>=2",              # API 请求/响应模型
 
-    # ---- HTTP 客户端（embedding / rerank / 方舟 LLM 调用）----
+    # ---- HTTP 客户端（embedding / 方舟 LLM 调用）----
     "requests>=2.31",
     "arkruntime>=0.28,<1",  # 火山方舟官方 SDK：向量模型（多模态向量接口）
 
     # ---- 向量库 / 对象存储 ----
     "pymilvus>=3.0.4",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
-                                # 2026-12-15 起全部读写检索走 MilvusClient（旧 ORM 接口已不再使用），
-                                # 不再锁 <3.1 上界；升级 SDK 前确认 MilvusClient 接口兼容
-    "minio>=7.2.0",             # MinIO S3 客户端（原始文件存储）
+                            # 2026-12-15 起全部读写检索走 MilvusClient（旧 ORM 接口已不再使用），
+                            # 不再锁 <3.1 上界；升级 SDK 前确认 MilvusClient 接口兼容
+    "minio>=7.2.0",         # MinIO S3 客户端（原始文件存储）
 
     # ---- 复用模块依赖（加载器 / 切分器复用 langchain 生态）----
-    # 仅需 core（Document/BaseLoader）与 text-splitters（Recursive/Character）；
-    # langchain-community 为参考项目需求遗留，全代码库无 import，2026-08-27
-    # 迁移 uv 时移除（装上反而牵入从未验证过的 langchain-classic 链）
+    # 仅需 core（Document/BaseLoader）与 text-splitters（Recursive/Character）
     "langchain-core>=0.2.0",
     "langchain-text-splitters>=0.2.0",
 
-    # ---- 语义切分（达摩院 nlp_bert_document-segmentation_chinese-base）----
-    # 父块语义切分走本地 CPU 推理；模型目录已随项目分发。
-    # 版本组合经实测锁定（Windows / Python 3.12）：
-    #   - modelscope 1.39 的 pipeline 会向预处理器多传 trust_remote_code，不兼容
-    #   - datasets>=5.0 缺 modelscope 1.23 所需的 get_metadata_patterns
-    #   - torch 2.13 在本机报 c10.dll WinError 1114，2.5.1 实测可用；
-    #     走下方 pytorch-cpu 显式源取 +cpu 构建（与本机现役版本一致）
-    #   - setuptools>=81 移除 pkg_resources（modelscope 1.23 仍依赖）
+    # ---- 配置 ----
+    "python-dotenv>=1.0",   # .env 凭据加载
+
+    # ---- 文档解析（PDF/Word/PPT/图片/Excel/HTML，入库默认能力）----
+    "pymupdf>=1.24",        # fitz，PDF 解析
+    "python-docx>=1.1",     # Word 解析
+    "python-pptx>=0.6.23",  # PPT 解析
+    "pillow>=10.0",         # 图像
+    "opencv-python>=4.9",   # cv2，图片旋转等
+    "numpy>=1.26",
+    "openpyxl>=3.1",        # Excel（.xlsx）解析
+    "beautifulsoup4>=4.12", # HTML 解析
+    "tqdm>=4.66",           # 加载器进度条（ingestion/edu_document_loaders 直接导入）
+]
+
+# ---- 按场景可选的重依赖（默认不安装）----
+# uv sync                     默认：服务运行所需（API + 检索 + 存储 + 文档解析）
+# uv sync --extra semantic    启用本地语义切分（父块策略 semantic 的模型推理）
+# uv sync --extra eval        启用 RAGAS 离线评估
+# uv sync --all-extras        全量（开发/完整部署）
+[project.optional-dependencies]
+# 语义切分（达摩院 nlp_bert_document-segmentation_chinese-base，本地 CPU 推理）：
+# 版本组合经实测锁定（Windows / Python 3.12）：
+#   - modelscope 1.39 的 pipeline 会向预处理器多传 trust_remote_code，不兼容
+#   - datasets>=5.0 缺 modelscope 1.23 所需的 get_metadata_patterns
+#   - torch 2.13 在本机报 c10.dll WinError 1114，2.5.1 实测可用；
+#     走下方 pytorch-cpu 显式源取 +cpu 构建（与本机现役版本一致）
+#   - setuptools>=81 移除 pkg_resources（modelscope 1.23 仍依赖）
+semantic = [
     "modelscope==1.23.0",
     "transformers==4.45.0",
     "datasets==3.0.1",
     "torch==2.5.1",
-    "addict",
-    "simplejson",
-    "sortedcontainers",
-    "multiprocess",
-    "dill",
-    "pyarrow",
-    "xxhash",
     "setuptools<81",
-
-    # ---- 评估（rag_evaluate，RAGAS 离线评估闭环，设计文档 §9）----
-    # LLM 裁判 + 语义相似度量化检索/生成质量；其 langchain* / openai 传递
-    # 依赖仅为 ragas 自身所需，业务代码不 import（HTTP 栈仍走 requests）。
-    # 锁 0.2 线：经典四指标（faithfulness / answer_relevancy /
-    # context_precision / context_recall）+ LangchainLLMWrapper 的成熟组合；
-    # 0.3 会牵入 langchain 1.x（发布时间晚于 ragas 0.3.2，兼容性未经上游验证）
+]
+# 评估（rag_evaluate，RAGAS 离线评估闭环，设计文档 §9）：
+# LLM 裁判 + 语义相似度量化检索/生成质量；其 langchain* / openai 传递依赖
+# 仅为 ragas 自身所需，业务代码不 import（HTTP 栈仍走 requests）。
+# 锁 0.2 线：经典四指标 + LangchainLLMWrapper 的成熟组合；0.3 会牵入
+# langchain 1.x（兼容性未经上游验证）
+eval = [
     "ragas>=0.2,<0.3",
-
-    # ---- 文档解析（PDF/Word/PPT/图片 OCR）----
-    "pymupdf>=1.24",            # fitz，PDF 解析
-    "python-docx>=1.1",         # Word 解析
-    "python-pptx>=0.6.23",      # PPT 解析
-    "pillow>=10.0",             # 图像
-    "opencv-python>=4.9",       # cv2，图片旋转等
-    "numpy>=1.26",
-    "openpyxl>=3.1",            # Excel（.xlsx）解析
-    "beautifulsoup4>=4.12",     # HTML 解析
-    "python-dotenv>=1.0",       # .env 凭据加载
 ]
 
 # OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，
@@ -85,6 +86,9 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "httpx>=0.27",       # tests：starlette TestClient 传输层（运行时非必需）
+    "pip-audit>=2.7",    # 依赖漏洞扫描：uv run pip-audit
+    "cyclonedx-bom>=4",  # SBOM 生成（CycloneDX）：uv run cyclonedx-py environment -o sbom.json
 ]
 
 [tool.uv]
