@@ -51,7 +51,7 @@ def _autofill_contexts(
     """
     if not knowledge_id:
         raise EvalFailure("autofill_contexts=true 需要同时提供 knowledge_id")
-    # 延迟导入：检索编排单例的装配成本（策略选择器等）只在评估时支付。
+    # 延迟导入：检索编排单例的装配成本只在评估时支付。
     from core.rag_system import rag_system
 
     filled = 0
@@ -95,7 +95,7 @@ def _run_ragas(dataset_rows: dict[str, list], metric_names: list[str]) -> list[d
 
     conf = Config()
     # judge_llm：评估裁判专用客户端（[eval] llm_* 段，缺省回退 [llm]），
-    # 与查询改写模型解耦——换裁判模型不影响线上检索。
+    # 独立于检索链路——换裁判模型不影响线上检索。
     judge_llm = LLMClient(
         base_url=conf.EVAL_LLM_BASE_URL,
         api_key=conf.EVAL_LLM_API_KEY,

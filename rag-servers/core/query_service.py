@@ -5,7 +5,7 @@
 检索编排层返回的 content/score/title/metadata 四元组列表）。
 
 职责边界：本模块只做参数校验、值域钳制、默认知识库解析与 Milvus 懒就绪，
-检索力学仍委托 ``core.rag_system``（LLM 策略选择与改写链路不变）。MCP 门面
+检索编排委托 ``core.rag_system``（编码→混合检索→融合排序）。MCP 门面
 与 admin HTTP 检索端点共用本模块，保证两套入口校验口径一致；参数非法直接
 抛 ``ValueError``，由调用方按各自协议转换为结构化错误或 HTTP 400。
 """

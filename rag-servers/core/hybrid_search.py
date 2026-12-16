@@ -3,7 +3,7 @@
 主要 Input：MilvusClient、集合名、稠密/稀疏查询向量、召回与融合策略参数、过滤表达式。
 主要 Output：融合排序后的命中列表（id/score/entity）与归一化到 0~1 的分数列表。
 
-检索力学与编排解耦的共享层：``core/searcher.py`` 与 ``core/rag_system.py``
+检索力学与编排解耦的共享层：统一检索服务 ``pipeline/retriever.py``
 委托本模块完成请求构造、融合排序、命中解析与分数归一化；新增 Milvus
 集合（如本体元数据集合）可直接复用同一套逻辑，保证多集合检索行为一致。
 

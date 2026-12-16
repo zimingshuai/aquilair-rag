@@ -28,7 +28,7 @@ records 返回 ``payload`` 完整定义与 ``name``/``ref_code``/``element_type`
 无传输层鉴权：仅限可信内网使用，公网暴露必须前置网关做鉴权。
 
 同步工具函数由 MCP SDK 自动放入线程池执行——检索链路内嵌秒级阻塞调用
-（LLM 策略选择/重排/同步 Milvus 客户端），不会阻塞事件循环。
+（向量编码、同步 Milvus 客户端），不会阻塞事件循环。
 """
 
 import time

@@ -4,8 +4,8 @@
 主要 Output：可用的 MilvusClient、写入/删除结果或实体数量统计。
 
 职责边界（重要）：本模块只负责「存」——集合生命周期（连接/建表/加载/
-索引）、分块写入与删除；检索侧（混合检索与命中解析）已移交
-``core/searcher.py`` 与 ``core/hybrid_search.py``。集合结构单一事实源是
+索引）、分块写入与删除；检索侧（查询编码→混合检索与命中解析）已移交
+``pipeline/retriever.py`` 与 ``core/hybrid_search.py``。集合结构单一事实源是
 ``core/vector_schema.py``；建表、字段/索引一致性校验与集合就绪由共享底座
 ``pipeline/store.py`` 执行；索引固定为：稠密 ``AUTOINDEX``（度量由
 config.ini ``[retrieval] metric_type`` 指定）+ 稀疏
@@ -48,7 +48,7 @@ class VectorStore:
         ``Config`` 中的 Milvus 连接参数、集合名与稠密度量方式。
     Return:
         提供连接管理、集合初始化、写入删除与计数能力；客户端经
-        ``get_client()`` 供 searcher 执行混合检索。
+        ``get_client()`` 供统一检索服务执行混合检索。
     """
 
     def __init__(self) -> None:
