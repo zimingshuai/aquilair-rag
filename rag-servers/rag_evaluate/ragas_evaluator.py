@@ -51,8 +51,8 @@ def _autofill_contexts(
     """
     if not knowledge_id:
         raise EvalFailure("autofill_contexts=true 需要同时提供 knowledge_id")
-    # 延迟导入：检索编排单例的装配成本（策略选择器等）只在评估时支付。
-    from core.rag_system import rag_system
+    # 延迟导入：检索编排单例的装配成本只在评估时支付。
+    from retrieval.knowledge import rag_system
 
     filled = 0
     for record in records:
@@ -91,11 +91,11 @@ def _run_ragas(dataset_rows: dict[str, list], metric_names: list[str]) -> list[d
     from ragas.run_config import RunConfig
 
     from rag_evaluate.langchain_bridge import RagasChatModel, RagasEmbeddings
-    from core.llm_client import LLMClient
+    from base.llm_client import LLMClient
 
     conf = Config()
     # judge_llm：评估裁判专用客户端（[eval] llm_* 段，缺省回退 [llm]），
-    # 与查询改写模型解耦——换裁判模型不影响线上检索。
+    # 独立于检索链路——换裁判模型不影响线上检索。
     judge_llm = LLMClient(
         base_url=conf.EVAL_LLM_BASE_URL,
         api_key=conf.EVAL_LLM_API_KEY,
@@ -210,7 +210,7 @@ def run_evaluation(
         "model": {
             "llm_base_url": conf.EVAL_LLM_BASE_URL,
             "llm_model": conf.EVAL_LLM_MODEL,
-            "embedding_url": conf.BGE_M3_HYBRID_URL,
+            "embedding_model": conf.EMBEDDING_MODEL,
         },
         "aggregate": aggregate,
         "per_record": per_record,

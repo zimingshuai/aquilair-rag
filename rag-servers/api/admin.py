@@ -7,10 +7,13 @@
 实际变更。
 
 职责边界：本模块只做鉴权、参数校验、信封组装与编排委托——入库与重建
-的唯一写入链路仍是 ``core/sync_service``（含 §5.4 入库前幂等清理与单
-文档失败隔离），账本读写归 ``storage/postgres_client``，对象存储归
-``storage/minio_client``，向量清理归 ``core/vector_store``。管理接口不
-复制任何入库逻辑，只把变更意图投递到既有链路。
+的唯一写入链路仍是 ``ingestion/sync_service``（含 §5.4 入库前幂等清理与单
+文档失败隔离），本体元数据同步的唯一写入链路是 ``ingestion/ontology/indexer.py``
+（拉取→校验→编码→写 Milvus→写账本），文档库账本读写归
+``vector_store/document_ledger``（Milvus 文档账本），本体账本归
+``vector_store/ontology_ledger``，对象存储归 ``ingestion/minio_client``，向量清理归
+``vector_store/collections``。管理接口不复制任何写入逻辑，只把变更意图投递到
+既有链路。
 
 端点一览（§8.2 + 运维补充）：
 - ``POST /api/kb``                            登记知识库（upsert 语义）
@@ -22,13 +25,20 @@
 - ``POST /api/kb/{kb_id}/sync``               手动触发一轮增量同步
 - ``POST /api/eval``                          触发 RAGAS 评估（后台执行，返回 report_id）
 - ``GET  /api/eval/{report_id}``              轮询评估作业状态 / 获取报告
+- ``POST /api/ontology/sync``                 触发本体元数据同步（后台执行）
+- ``GET  /api/ontology/model``                查询本体模型同步状态
+- ``GET  /api/ontology/elements``             列举本体元素（类型/关键字过滤）
+- ``GET  /api/ontology/elements/{ref_code}``  查询单个本体元素全量账本行
+- ``GET  /api/system/overview``               Milvus 库/集合摘要与文档知识库统计
+- ``POST /api/search/knowledge``              文档库检索（HTTP 检索入口）
+- ``POST /api/search/ontology``               本体语义检索（HTTP 检索入口）
 - ``GET  /healthz``                           管理服务健康检查（公开，免鉴权）
 
 鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
 ``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
 创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索侧已无独立鉴权白名单：对外能力收敛于 MCP 门面，
-2026-08-27 撤除 Dify /retrieval 协议层时一并移除）。
+（检索服务经共享模块 ``retrieval/knowledge.py`` 与 ``retrieval/ontology.py``
+提供，HTTP 检索端点 ``POST /api/search/*`` 委托共享查询服务）。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
 重建是 OCR 秒级/页的分钟级任务，``_trigger_sync`` 把 ``sync_once`` 放进
@@ -37,7 +47,6 @@
 """
 
 import asyncio
-import hmac
 import os
 import shutil
 import tempfile
@@ -59,13 +68,24 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from typing import Annotated
 
+from api.envelope import (
+    AdminAuthError,
+    admin_auth_error_handler,
+    auth_failure,
+    error,
+    ok,
+)
+from api.ontology import create_ontology_router
+from api.search import create_search_router
+from api.system import create_system_router
 from base.config import Config
 from base.create_logger import logger
-from core.sync_service import sync_service
-from core.vector_store import vector_store
+from ingestion.sync_service import sync_service
+from vector_store.collections import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
-from storage.minio_client import minio_client
-from storage.postgres_client import postgres_client, stable_doc_id
+from ingestion.doc_ids import stable_doc_id
+from vector_store.document_ledger import document_ledger
+from ingestion.minio_client import minio_client
 
 
 # ===========一、模块常量==========
@@ -88,7 +108,7 @@ class KnowledgeBaseCreate(BaseModel):
 
     # kb_id：知识库唯一标识；禁止路径分隔符与首尾空白（要进对象键）。
     kb_id: str = Field(min_length=1)
-    # name：知识库名称（账本 knowledge_base.name 非空约束）。
+    # name：知识库名称（仅随信封回显；账本行不落名称字段，登记行按 kb_id 标识）。
     name: str = Field(min_length=1)
     # description：可选说明；缺省登记为默认描述。
     description: str | None = None
@@ -110,104 +130,26 @@ class KnowledgeBaseCreate(BaseModel):
         return raw
 
 
-# ===========三、信封与鉴权辅助==========
-def _ok(data: object = None, message: str = "ok") -> dict:
-    """构造 §8.3 成功信封。
-
-    Args:
-        data: 业务数据（FastAPI 自动完成 datetime 等类型的 JSON 编码）。
-        message: 面向调用方的结果说明。
-    Returns:
-        ``{"code": 0, "message", "data"}`` 字典。
-    """
-    return {"code": 0, "message": message, "data": data}
-
-
-def _error(status_code: int, message: str) -> JSONResponse:
-    """构造 §8.3 失败信封（code 取 HTTP 状态码，便于脚本统一判断）。
-
-    Args:
-        status_code: HTTP 状态码，同时作为业务错误码。
-        message: 面向调用方的错误说明（内部细节只进日志）。
-    Returns:
-        已写入信封结构的 JSONResponse。
-    """
-    return JSONResponse(
-        status_code=status_code,
-        content={"code": status_code, "message": message, "data": None},
-    )
-
-
-def _auth_failure(authorization: str | None) -> JSONResponse | None:
-    """校验管理 Bearer 密钥；通过返回 ``None``，否则返回错误响应。
-
-    服务端未配置 ``RAG_ADMIN_API_KEY`` 时 fail-closed：全部请求 401，
-    并在日志提示补配。密钥比较走 ``hmac.compare_digest`` 恒时路径。
-
-    Args:
-        authorization: 请求的 Authorization 头原文。
-    Returns:
-        放行 ``None``；头格式非法或密钥不符/未配置返回 401 信封。
-    """
-    if not authorization:
-        return _error(401, "缺少 Authorization 头")
-    scheme, _, token = authorization.strip().partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        return _error(401, 'Authorization 头必须为 "Bearer <ADMIN_API_KEY>" 格式')
-    if not ADMIN_API_KEY:
-        logger.warning(
-            "====管理鉴权拒绝==: 服务端未配置 RAG_ADMIN_API_KEY（fail-closed）"
-        )
-        return _error(401, "服务端未配置 RAG_ADMIN_API_KEY，请在 .env 补配后重启")
-    if not hmac.compare_digest(token.encode("utf-8"), ADMIN_API_KEY.encode("utf-8")):
-        return _error(401, "鉴权失败")
-    return None
-
-
-class _AdminAuthError(Exception):
-    """管理鉴权失败信号：携带已构造好的 §8.3 信封响应。"""
-
-    def __init__(self, response: JSONResponse) -> None:
-        """记录待返回的信封响应。
-
-        Args:
-            response: ``_auth_failure`` 构造的 401 信封。
-        Returns:
-            None。
-        """
-        self.response = response
-
-
+# ===========三、鉴权依赖与投递辅助==========
 def _require_admin(
     authorization: Annotated[str | None, Header()] = None,
 ) -> None:
-    """FastAPI 依赖：校验管理 Bearer 密钥，失败抛 ``_AdminAuthError``。
+    """FastAPI 依赖：校验管理 Bearer 密钥，失败抛 ``AdminAuthError``。
 
-    由 ``secure_router`` 统一挂载，``/api/*`` 各端点无需重复鉴权样板。
+    判定逻辑委托 ``api.envelope.auth_failure``（信封与鉴权辅助已抽到共用
+    模块供本体路由复用）；密钥在调用时读取本模块全局 ``ADMIN_API_KEY``
+    ——测试替换该变量即改变鉴权行为。
 
     Args:
         authorization: 请求的 Authorization 头原文。
     Returns:
         None（放行）。
     Raises:
-        _AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
+        AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
     """
-    failure = _auth_failure(authorization)
+    failure = auth_failure(authorization, ADMIN_API_KEY)
     if failure is not None:
-        raise _AdminAuthError(failure)
-
-
-def _admin_auth_error_handler(request: Request, exc: _AdminAuthError) -> JSONResponse:
-    """把鉴权失败信号还原为信封响应（应用级异常处理器）。
-
-    Args:
-        request: 触发鉴权失败的请求（未使用，签名占位）。
-        exc: 携带信封响应的鉴权失败异常。
-    Returns:
-        已构造的 401 信封 JSONResponse。
-    """
-    return exc.response
+        raise AdminAuthError(failure)
 
 
 def _find_document(kb_id: str, doc_id: str) -> dict | None:
@@ -217,12 +159,13 @@ def _find_document(kb_id: str, doc_id: str) -> dict | None:
         kb_id: 知识库标识。
         doc_id: 稳定文档标识。
     Returns:
-        文档字段字典；不存在时返回 ``None``。
+        文档字段字典；不存在或行不属于该知识库时返回 ``None``。
     """
-    for row in postgres_client.get_documents_by_kb(kb_id):
-        if row.get("id") == doc_id:
-            return row
-    return None
+    # get_document_by_id 按主键取行，再校验归属知识库（主键不隔离知识库）。
+    row = document_ledger.get_document_by_id(doc_id)
+    if row is None or row.get("knowledge_id") != kb_id:
+        return None
+    return row
 
 
 def _trigger_sync(knowledge_id: str) -> bool:
@@ -272,15 +215,15 @@ def create_knowledge_base(payload: KnowledgeBaseCreate) -> dict | JSONResponse:
         成功信封携带知识库字段；账本写入失败 500。
     """
     try:
-        postgres_client.upsert_knowledge_base(
+        document_ledger.upsert_knowledge_base(
             payload.kb_id,
             payload.name,
             description=payload.description or "由管理接口登记",
         )
     except Exception:
         logger.exception("====知识库登记失败==: %s", payload.kb_id)
-        return _error(500, "知识库登记失败，请检查 PostgreSQL 可用性")
-    return _ok(
+        return error(500, "知识库登记失败，请检查 Milvus 可用性")
+    return ok(
         {
             "kb_id": payload.kb_id,
             "name": payload.name,
@@ -308,11 +251,11 @@ def upload_document(
         缺失 422，对象上传或账本登记失败 500。
     """
     if "/" in kb_id or "\\" in kb_id:
-        return _error(400, "kb_id 不可包含路径分隔符")
+        return error(400, "kb_id 不可包含路径分隔符")
     # filename：归一化文件名（剥目录、统一分隔符），作为标题与对象键尾段。
     filename = os.path.basename((file.filename or "").replace("\\", "/")).strip()
     if not filename:
-        return _error(400, "缺少有效的文件名")
+        return error(400, "缺少有效的文件名")
     doc_id = stable_doc_id(kb_id, filename)
     object_key = f"{kb_id}/{doc_id}/{filename}"
     # suffix：保留扩展名——临时文件与账本 file_type 都依赖它选加载器。
@@ -329,7 +272,7 @@ def upload_document(
         minio_client.put_object(tmp.name, object_key)
     except Exception:
         logger.exception("====文档对象上传失败==: %s", object_key)
-        return _error(500, "对象上传失败，请检查 MinIO 可用性")
+        return error(500, "对象上传失败，请检查 MinIO 可用性")
     finally:
         try:
             os.remove(tmp.name)
@@ -339,11 +282,8 @@ def upload_document(
             )
 
     try:
-        #   2. 确保知识库已登记（document 外键约束），登记文档为 pending
-        postgres_client.upsert_knowledge_base(
-            kb_id, kb_id, description="由管理接口自动登记"
-        )
-        postgres_client.upsert_document(
+        #   2. 登记文档为 pending（入库状态由同步链路推进）
+        document_ledger.upsert_document(
             doc_id,
             kb_id,
             filename,
@@ -351,13 +291,13 @@ def upload_document(
             file_type=suffix.lstrip(".") or None,
             file_name=filename,
         )
-        postgres_client.mark_document_status(doc_id, "pending")
+        document_ledger.mark_document_status(doc_id, "pending")
     except Exception:
         logger.exception("====文档账本登记失败==: %s", object_key)
-        return _error(500, "对象已上传但账本登记失败，请检查 PostgreSQL 后重试上传")
+        return error(500, "对象已上传但账本登记失败，请检查 Milvus 后重试上传")
 
     sync_triggered = _trigger_sync(kb_id)
-    return _ok(
+    return ok(
         {
             "doc_id": doc_id,
             "file_name": filename,
@@ -379,11 +319,11 @@ def list_documents(kb_id: str) -> dict | JSONResponse:
         成功信封携带 ``{kb_id, total, documents}``。
     """
     try:
-        documents = postgres_client.get_documents_by_kb(kb_id)
+        documents = document_ledger.get_documents_by_kb(kb_id)
     except Exception:
         logger.exception("====文档列表查询失败==: %s", kb_id)
-        return _error(500, "文档列表查询失败，请检查 PostgreSQL 可用性")
-    return _ok({"kb_id": kb_id, "total": len(documents), "documents": documents})
+        return error(500, "文档列表查询失败，请检查 Milvus 可用性")
+    return ok({"kb_id": kb_id, "total": len(documents), "documents": documents})
 
 
 @secure_router.get("/api/kb/{kb_id}/documents/{doc_id}", response_model=None)
@@ -400,10 +340,10 @@ def get_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====文档状态查询失败==: %s/%s", kb_id, doc_id)
-        return _error(500, "文档状态查询失败，请检查 PostgreSQL 可用性")
+        return error(500, "文档状态查询失败，请检查 Milvus 可用性")
     if document is None:
-        return _error(404, f"文档不存在: {doc_id}")
-    return _ok(document)
+        return error(404, f"文档不存在: {doc_id}")
+    return ok(document)
 
 
 @secure_router.delete("/api/kb/{kb_id}/documents/{doc_id}", response_model=None)
@@ -412,7 +352,7 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
 
     顺序沿用同步链路口径并前置源头清理：先删 MinIO 对象（失败即中止，
     账本未动，不存在「源头还在却被清账」的复活窗口），再删 Milvus
-    向量，最后清账本（含 chunk_map）。任一步失败可整接口重试（各步幂等）。
+    向量，最后清账本。任一步失败可整接口重试（各步幂等）。
 
     Args:
         kb_id: 知识库标识。
@@ -424,18 +364,18 @@ def delete_document(kb_id: str, doc_id: str) -> dict | JSONResponse:
         document = _find_document(kb_id, doc_id)
     except Exception:
         logger.exception("====删除前文档定位失败==: %s/%s", kb_id, doc_id)
-        return _error(500, "删除失败，请检查 PostgreSQL 可用性")
+        return error(500, "删除失败，请检查 Milvus 可用性")
     if document is None or document.get("status") == "deleted":
-        return _error(404, f"文档不存在或已删除: {doc_id}")
+        return error(404, f"文档不存在或已删除: {doc_id}")
     object_key = document["object_key"]
     try:
         minio_client.remove_object(object_key)
         vector_store.delete_by_doc_id(doc_id)
-        postgres_client.delete_document_rows(doc_id)
+        document_ledger.delete_document_rows(doc_id)
     except Exception:
         logger.exception("====文档删除未完全执行==: %s/%s（可幂等重试）", kb_id, doc_id)
-        return _error(500, "删除未完全执行，请检查服务日志后重试")
-    return _ok({"doc_id": doc_id, "object_key": object_key, "deleted": True})
+        return error(500, "删除未完全执行，请检查服务日志后重试")
+    return ok({"doc_id": doc_id, "object_key": object_key, "deleted": True})
 
 
 @secure_router.post("/api/kb/{kb_id}/reindex", response_model=None)
@@ -454,18 +394,18 @@ def reindex_knowledge_base(kb_id: str) -> dict | JSONResponse:
         scheduled 为本轮改写指纹、将被强制重建的文档数。
     """
     try:
-        documents = postgres_client.get_documents_by_kb(kb_id)
+        documents = document_ledger.get_documents_by_kb(kb_id)
         scheduled = 0
         for document in documents:
             if document.get("status") == "deleted" or not document.get("etag"):
                 continue
-            postgres_client.update_document_etag(document["id"], REINDEX_ETAG)
+            document_ledger.update_document_etag(document["id"], REINDEX_ETAG)
             scheduled += 1
     except Exception:
         logger.exception("====重建计划生成失败==: %s", kb_id)
-        return _error(500, "重建计划生成失败，请检查 PostgreSQL 可用性")
+        return error(500, "重建计划生成失败，请检查 Milvus 可用性")
     sync_triggered = _trigger_sync(kb_id)
-    return _ok(
+    return ok(
         {
             "kb_id": kb_id,
             "scheduled": scheduled,
@@ -486,8 +426,8 @@ def trigger_sync(kb_id: str) -> dict | JSONResponse:
         触发成功信封；已有一轮触发式同步在执行返回 409。
     """
     if not _trigger_sync(kb_id):
-        return _error(409, "已有一轮同步在执行，请稍后再触发")
-    return _ok({"kb_id": kb_id, "triggered": True}, message="同步已在后台启动")
+        return error(409, "已有一轮同步在执行，请稍后再触发")
+    return ok({"kb_id": kb_id, "triggered": True}, message="同步已在后台启动")
 
 
 @secure_router.post("/api/eval", response_model=None)
@@ -507,8 +447,8 @@ def trigger_evaluation(payload: EvalRequest) -> dict | JSONResponse:
     """
     job = start_evaluation(payload)
     if job is None:
-        return _error(409, "已有一轮评估在执行，请稍后再触发")
-    return _ok(job, message="评估已在后台启动，可用 report_id 轮询状态端点获取报告")
+        return error(409, "已有一轮评估在执行，请稍后再触发")
+    return ok(job, message="评估已在后台启动，可用 report_id 轮询状态端点获取报告")
 
 
 @secure_router.get("/api/eval/{report_id}", response_model=None)
@@ -523,14 +463,14 @@ def get_evaluation_status(report_id: str) -> dict | JSONResponse:
     """
     job = get_evaluation(report_id)
     if job is None:
-        return _error(404, f"评估作业不存在: {report_id}")
-    return _ok(job)
+        return error(404, f"评估作业不存在: {report_id}")
+    return ok(job)
 
 
 @router.get("/healthz")
 def healthz() -> dict:
     """管理服务健康检查：进程存活即 200（公开，免鉴权）。"""
-    return _ok({"status": "ok"})
+    return ok({"status": "ok"})
 
 
 # ===========五、应用装配==========
@@ -556,26 +496,19 @@ def _validation_error_handler(
 
 
 def _prepare_runtime() -> None:
-    """启动期准备：账本库/表与 Milvus 集合就绪（fail-fast）。
+    """启动期准备：Milvus 集合就绪（fail-fast）。
 
+    文档账本集合由 ``document_ledger`` 在首次读写时惰性创建；
     连接失败让进程带着明确堆栈退出，避免管理端口开着却处处 500。
 
     Returns:
         None。
     Raises:
-        Exception: 账本初始化或 Milvus 连接失败时透传对应异常。
+        Exception: Milvus 连接或集合准备失败时透传对应异常。
     """
-    postgres_client.ensure_database()
-    postgres_client.ensure_tables()
     vector_store.connect()
     vector_store.create_collection_if_not_exists()
-    logger.info(
-        "====管理接口运行时就绪==: 账本 %s@%s:%s，集合 %s",
-        config.PG_DATABASE,
-        config.PG_HOST,
-        config.PG_PORT,
-        config.MILVUS_COLLECTION_NAME,
-    )
+    logger.info("====管理接口运行时就绪==: 集合 %s", config.MILVUS_COLLECTION_NAME)
 
 
 @asynccontextmanager
@@ -605,7 +538,12 @@ def create_admin_app() -> FastAPI:
     )
     application.include_router(router)
     application.include_router(secure_router)
-    application.add_exception_handler(_AdminAuthError, _admin_auth_error_handler)
+    # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
+    application.include_router(create_ontology_router(_require_admin))
+    # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
+    application.include_router(create_system_router(_require_admin))
+    application.include_router(create_search_router(_require_admin))
+    application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application
 

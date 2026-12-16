@@ -1,12 +1,12 @@
 """验证同步服务的删除与入库崩溃恢复边界。
 
-主要 Input：伪造的 PostgreSQL 文档记录、MinIO 对象和存储客户端调用。
+主要 Input：伪造的账本文档记录、MinIO 对象和存储客户端调用。
 主要 Output：删除按安全顺序执行，pending 文档能在下一轮恢复入库。
 """
 
 import pytest
 
-import core.sync_service as sync_mod
+import ingestion.sync_service as sync_mod
 
 
 # ===========一、删除顺序==========
@@ -25,7 +25,7 @@ def test_delete_document_marks_ledger_after_vector_cleanup(monkeypatch) -> None:
         lambda doc_id: calls.append(f"vectors:{doc_id}"),
     )
     monkeypatch.setattr(
-        sync_mod.postgres_client,
+        sync_mod.document_ledger,
         "delete_document_rows",
         lambda doc_id: calls.append(f"ledger:{doc_id}"),
     )
@@ -59,7 +59,7 @@ def test_delete_document_vector_failure_preserves_ledger(monkeypatch) -> None:
 
     monkeypatch.setattr(sync_mod.vector_store, "delete_by_doc_id", fail_vector_delete)
     monkeypatch.setattr(
-        sync_mod.postgres_client,
+        sync_mod.document_ledger,
         "delete_document_rows",
         lambda doc_id: ledger_calls.append(doc_id),
     )
@@ -92,17 +92,12 @@ def test_sync_once_retries_pending_document_with_matching_etag(monkeypatch) -> N
     retry_calls: list[tuple[str, str, dict, str]] = []
 
     monkeypatch.setattr(
-        sync_mod.postgres_client,
-        "upsert_knowledge_base",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
         sync_mod.minio_client,
         "list_objects",
         lambda knowledge_id: [{"object_key": object_key, "etag": "etag-1"}],
     )
     monkeypatch.setattr(
-        sync_mod.postgres_client,
+        sync_mod.document_ledger,
         "get_documents_by_kb",
         lambda knowledge_id: [pending_document],
     )

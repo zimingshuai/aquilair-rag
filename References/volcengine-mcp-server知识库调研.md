@@ -4,6 +4,8 @@
 > 调研日期：2026-02（本会话）
 > 对照项目：Aquilair-dify-RAG / rag-servers（`RAG设计文档.md` v1.2 为基准）
 > 本地克隆：`%TEMP%\volcengine-mcp-server`（浅克隆，含全部源码，可直接查阅）
+>
+> **现状（2026-12-16）**：rag-servers 对外统一走 FastAPI HTTP 端点，不设 MCP 门面；下文 §4 与 §8 行动项 3 关于 MCP 门面的建议未采用。
 
 ---
 
@@ -125,6 +127,6 @@
 
 1. ⬜ `document.status` 补 `'deleting'` 中间态 + 启动扫描续删（§3，小改动，堵一致性漏洞）；
 2. ⬜ `knowledge_base.description` 按面向 LLM 路由的标准重写（§6.1，零成本）;
-3. ⬜ `rag_system.py` 完成后追加可选 `mcp_server.py` 门面（§4，100~200 行）；
+3. ❌ 不设 MCP 门面——对外统一走 FastAPI HTTP 端点（原 §4 建议未采用）；
 4. ⬜ `_to_expr()` 否定过滤（must_not）补测试（§6.2）；
 5. ❌ 不引入该仓库任何代码或依赖——除 auth 签名外无可复用源码，通读 30 分钟即为全部价值（已完成）。

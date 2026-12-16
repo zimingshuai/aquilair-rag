@@ -1,17 +1,83 @@
-"""验证检索编排的分数契约、阈值过滤与子查询召回预算。
+"""验证文档库检索编排：分数契约、阈值过滤与统一检索服务委托。
 
-主要 Input：伪造的父块候选、重排结果与子查询召回结果。
-主要 Output：records 分数落在 0~1、阈值逐条过滤、子查询预算分摊的验证结果。
+主要 Input：伪造的父块候选、统一检索服务替身与文档库集合替身。
+主要 Output：records 分数落在 0~1、阈值逐条过滤、统一检索目标字段、
+召回放大倍数与服务端分组字段透传的验证结果。
 
-覆盖审查提出的缺口：重排降级后融合分必须归一化到 Dify 要求的 0~1 且
-重新排序；``score_threshold`` 过滤不再在首个低分处 break；子查询策略
-每路按 ``ceil(limit / 子问题数)`` 分摊预算，使 recall_ratio 真正生效。
+覆盖口径：融合分归一化到 0~1（候选由上游保证降序，``_build_records``
+不再重复排序）；``score_threshold`` 过滤不在首个低分处 break；文档库
+检索经统一检索服务执行，检索目标声明集合名、输出字段白名单、度量与
+``group_by_field="parent_id"``（服务端按父块分组）。
 """
 
-from core.rag_system import SCORE_SOURCE_FUSION, SCORE_SOURCE_RERANK, rag_system
+import pytest
+
+import retrieval.knowledge as rag_system_module
+from retrieval.service import SCORE_SOURCE_FUSION
+from retrieval.knowledge import (
+    GROUP_BY_PARENT_FIELD,
+    rag_system,
+)
+from vector_store.schemas import HYBRID_OUTPUT_FIELDS
 
 
 # ===========一、测试辅助==========
+class _FakeVectorStore:
+    """文档库存储替身：提供客户端与集合名访问器。"""
+
+    collection_name = "chunks"
+
+    def __init__(self) -> None:
+        """初始化占位客户端对象。
+
+        Returns:
+            None。
+        """
+        self.client = object()  # 占位 MilvusClient
+
+    def get_client(self):
+        """返回占位客户端对象。
+
+        Returns:
+            占位 object 实例。
+        """
+        return self.client
+
+
+class _FakeRetrievalService:
+    """统一检索服务替身：记录检索入参并返回预设命中。"""
+
+    def __init__(self, hits: list[dict] | None = None) -> None:
+        """初始化预设命中与调用记录。
+
+        Args:
+            hits: retrieve 返回的命中列表。
+        Returns:
+            None。
+        """
+        self.hits = list(hits or [])  # retrieve 返回的命中列表
+        self.captured = None  # 最近一次 retrieve 的入参快照
+
+    def retrieve(self, query, target, limit, expr=None):
+        """记录检索入参并返回预设命中。
+
+        Args:
+            query: 查询文本。
+            target: 检索目标。
+            limit: 召回上限。
+            expr: 过滤表达式。
+        Returns:
+            预设命中列表。
+        """
+        self.captured = {
+            "query": query,
+            "target": target,
+            "limit": limit,
+            "expr": expr,
+        }
+        return list(self.hits)
+
+
 def _parent(parent_id: str, fusion_score: float) -> dict:
     """构造一个父块候选。
 
@@ -30,41 +96,18 @@ def _parent(parent_id: str, fusion_score: float) -> dict:
 
 
 # ===========二、分数契约==========
-def test_records_keep_rerank_scores_and_mark_source(monkeypatch) -> None:
-    """验证重排成功时按重排分降序并标注分数来源。
+def test_fusion_scores_are_normalized_in_order() -> None:
+    """验证候选按融合分降序传入时，归一化保持顺序且落在 0~1。
 
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
+    候选按融合分降序构造（上游契约：Milvus 服务端融合排序后经
+    dedupe_parents 保序）；融合分刻意超出 1（加权权重和 1.7 的
+    真实量级）。
+
     Returns:
-        None；断言失败时由 pytest 报告顺序或来源标记异常。
+        None；断言失败说明分数不满足 Dify 0~1 契约。
     """
-    monkeypatch.setattr(
-        rag_system.searcher, "rerank_scores", lambda query, parents: [0.2, 0.95]
-    )
-    records = rag_system._build_records(
-        "查询", [_parent("p1", 1.5), _parent("p2", 0.1)], top_k=2, score_threshold=None
-    )
-    assert [record["score"] for record in records] == [0.95, 0.2]
-    assert records[0]["metadata"]["score_source"] == SCORE_SOURCE_RERANK
-    assert records[0]["metadata"]["parent_id"] == "p2"
-
-
-def test_fusion_fallback_scores_are_normalized_and_reordered(monkeypatch) -> None:
-    """验证重排失败时融合分归一化到 0~1 且重新按分数降序。
-
-    候选顺序刻意乱序（模拟子查询按子问题追加的拼接结果），
-    融合分刻意超出 1（加权权重和 1.7 的真实量级）。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败说明降级分数不满足 Dify 0~1 契约。
-    """
-    monkeypatch.setattr(
-        rag_system.searcher, "rerank_scores", lambda query, parents: None
-    )
-    parents = [_parent("p1", 0.4), _parent("p2", 1.6), _parent("p3", 0.8)]
-    records = rag_system._build_records("查询", parents, top_k=3, score_threshold=None)
+    parents = [_parent("p2", 1.6), _parent("p3", 0.8), _parent("p1", 0.4)]
+    records = rag_system._build_records(parents, top_k=3, score_threshold=None)
 
     assert [record["metadata"]["parent_id"] for record in records] == [
         "p2",
@@ -93,25 +136,16 @@ def test_normalize_scores_edge_cases() -> None:
 
 
 # ===========三、阈值过滤==========
-def test_score_threshold_filters_each_record(monkeypatch) -> None:
-    """验证阈值过滤逐条进行，不在首个低分处丢弃后续候选。
+def test_score_threshold_filters_each_record() -> None:
+    """验证阈值过滤按归一化融合分进行，低于阈值的记录被丢弃。
 
-    重排服务可能给出非单调的分数序列（或分数并列），逐条过滤保证
-    后面的合格片段仍能返回。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
     Returns:
-        None；断言失败说明合格片段被连带丢弃。
+        None；断言失败说明阈值过滤失效或误丢合格记录。
     """
-    monkeypatch.setattr(
-        rag_system.searcher,
-        "rerank_scores",
-        lambda query, parents: [0.9, 0.2, 0.75],
-    )
-    parents = [_parent("p1", 1.0), _parent("p2", 1.0), _parent("p3", 1.0)]
-    records = rag_system._build_records("查询", parents, top_k=3, score_threshold=0.5)
-    assert [record["metadata"]["parent_id"] for record in records] == ["p1", "p3"]
+    parents = [_parent("p1", 1.0), _parent("p2", 0.4), _parent("p3", 0.2)]
+    records = rag_system._build_records(parents, top_k=3, score_threshold=0.5)
+    assert [record["metadata"]["parent_id"] for record in records] == ["p1"]
+    assert [record["score"] for record in records] == [1.0]
 
 
 def test_empty_parents_return_empty_records() -> None:
@@ -120,105 +154,114 @@ def test_empty_parents_return_empty_records() -> None:
     Returns:
         None；断言失败说明空结果路径异常。
     """
-    assert rag_system._build_records("查询", [], top_k=3, score_threshold=None) == []
+    assert rag_system._build_records([], top_k=3, score_threshold=None) == []
 
 
-# ===========四、子查询召回预算==========
-def test_sub_query_budget_is_split_across_sub_queries(monkeypatch) -> None:
-    """验证每个子问题分摊 ``ceil(limit / 子问题数)`` 的召回预算。
+# ===========四、统一检索服务委托==========
+def test_retrieve_builds_target_and_delegates_to_retrieval_service(monkeypatch) -> None:
+    """验证文档库检索构造统一目标、透传召回倍数并组装去重父块 records。
 
     Args:
-        monkeypatch: pytest 提供的属性替换工具。
+        monkeypatch: pytest 属性替换工具。
     Returns:
-        None；断言失败说明 recall_ratio 对子查询策略仍不起作用。
+        None；目标字段、召回参数或 records 组装不符即失败。
     """
-    monkeypatch.setattr(
-        rag_system.llm, "generate", lambda prompt: "子问题一\n子问题二\n子问题三"
+    fake_store = _FakeVectorStore()
+    hits = [
+        {
+            "id": "c1",
+            "score": 0.9,
+            "entity": {
+                "parent_id": "p1",
+                "parent_content": "父块一",
+                "title": "标题一",
+                "knowledge_id": "kb",
+            },
+        },
+        {
+            "id": "c2",
+            "score": 0.5,
+            "entity": {"parent_id": "p1", "parent_content": "重复父块"},
+        },
+        {
+            "id": "c3",
+            "score": 0.4,
+            "entity": {"parent_id": "p2", "parent_content": "父块二"},
+        },
+    ]
+    fake_service = _FakeRetrievalService(hits)
+    monkeypatch.setattr(rag_system_module, "vector_store", fake_store)
+    monkeypatch.setattr(rag_system, "retrieval_service", fake_service)
+
+    records = rag_system.retrieve("原始查询", knowledge_id="kb", top_k=3)
+
+    captured = fake_service.captured
+    assert captured["query"] == "原始查询"
+    assert captured["expr"] == 'knowledge_id == "kb"'
+    # recall_limit = top_k × recall_ratio（语义为「服务端分组组数」）。
+    assert captured["limit"] == 3 * rag_system.recall_ratio
+    target = captured["target"]
+    assert target.client is fake_store.client
+    assert target.collection_name == "chunks"
+    assert target.output_fields == tuple(HYBRID_OUTPUT_FIELDS)
+    assert target.metric_type == rag_system.conf.METRIC_TYPE
+    assert target.group_by_field == GROUP_BY_PARENT_FIELD
+    # 重复父块被去重；records 保留首个父块内容与溯源元数据。
+    assert [record["metadata"]["parent_id"] for record in records] == ["p1", "p2"]
+    assert records[0]["content"] == "父块一"
+    assert records[0]["title"] == "标题一"
+    assert records[0]["metadata"]["score_source"] == SCORE_SOURCE_FUSION
+
+
+def test_retrieve_uses_configured_top_k_and_metadata_filter(monkeypatch) -> None:
+    """验证未传 top_k 取配置默认值且 metadata_condition 进入过滤表达式。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；默认条数或过滤条件未生效即失败。
+    """
+    fake_service = _FakeRetrievalService()
+    monkeypatch.setattr(rag_system_module, "vector_store", _FakeVectorStore())
+    monkeypatch.setattr(rag_system, "retrieval_service", fake_service)
+
+    rag_system.retrieve(
+        "查询", knowledge_id="kb", metadata_condition={"doc_id": "d1"}
     )
-    # requested_limits：记录每路实际请求的召回条数。
-    requested_limits: list[int] = []
 
-    def _fake_search(query_text: str, expr: str, limit: int) -> list[dict]:
-        """记录召回预算并按预算返回同等数量的伪命中。
-
-        Args:
-            query_text: 子问题文本。
-            expr: 过滤表达式。
-            limit: 该路的召回预算。
-        Returns:
-            长度为 ``limit`` 的伪命中列表。
-        """
-        requested_limits.append(limit)
-        return [
-            {
-                "id": f"{query_text}-{index}",
-                "score": 0.5,
-                "entity": {"parent_id": f"p-{query_text}-{index}"},
-            }
-            for index in range(limit)
-        ]
-
-    monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
-    hits = rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=9)
-
-    assert requested_limits == [3, 3, 3]
-    assert len(hits) == 9
-
-
-def test_sub_query_budget_rounds_up(monkeypatch) -> None:
-    """验证预算向上取整，保证合并后候选量不少于 limit。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败说明 top_k=5 时可能返回不足 5 条。
-    """
-    monkeypatch.setattr(rag_system.llm, "generate", lambda prompt: "问一\n问二\n问三")
-    requested_limits: list[int] = []
-
-    def _fake_search(query_text: str, expr: str, limit: int) -> list[dict]:
-        """仅记录召回预算。
-
-        Args:
-            query_text: 子问题文本。
-            expr: 过滤表达式。
-            limit: 该路的召回预算。
-        Returns:
-            空命中列表。
-        """
-        requested_limits.append(limit)
-        return []
-
-    monkeypatch.setattr(rag_system.searcher, "search", _fake_search)
-    rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=5)
-    assert requested_limits == [2, 2, 2]
-
-
-def test_sub_query_falls_back_to_direct_search(monkeypatch) -> None:
-    """验证子问题拆分失败时回退原始查询直接检索。
-
-    Args:
-        monkeypatch: pytest 提供的属性替换工具。
-    Returns:
-        None；断言失败说明降级路径不可用。
-    """
-
-    def _raise(prompt: str) -> str:
-        """模拟 LLM 调用失败。
-
-        Args:
-            prompt: 提示词。
-        Returns:
-            不返回，直接抛出异常。
-        """
-        raise RuntimeError("LLM 401")
-
-    monkeypatch.setattr(rag_system.llm, "generate", _raise)
-    calls: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        rag_system.searcher,
-        "search",
-        lambda query_text, expr, limit: calls.append((query_text, limit)) or [],
+    final_k = rag_system.conf.RETRIEVAL_K
+    assert fake_service.captured["limit"] == max(
+        final_k * rag_system.recall_ratio, final_k
     )
-    rag_system._retrieve_with_sub_queries("原始查询", "expr", limit=7)
-    assert calls == [("原始查询", 7)]
+    assert fake_service.captured["expr"] == 'knowledge_id == "kb" and doc_id == "d1"'
+
+
+def test_retrieve_propagates_retrieval_error(monkeypatch) -> None:
+    """验证统一检索服务异常原样向上抛出（不吞、不降级）。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；异常被吞或转为空结果即失败。
+    """
+
+    class _FailingService:
+        """模拟检索失败的统一服务替身。"""
+
+        def retrieve(self, query, target, limit, expr=None):
+            """固定抛出检索异常。
+
+            Args:
+                query: 查询文本。
+                target: 检索目标。
+                limit: 召回上限。
+                expr: 过滤表达式。
+            Raises:
+                RuntimeError: 固定模拟服务不可用。
+            """
+            raise RuntimeError("向量服务不可用")
+
+    monkeypatch.setattr(rag_system_module, "vector_store", _FakeVectorStore())
+    monkeypatch.setattr(rag_system, "retrieval_service", _FailingService())
+    with pytest.raises(RuntimeError, match="向量服务不可用"):
+        rag_system.retrieve("查询", knowledge_id="kb")

@@ -4,11 +4,10 @@
 主要 Output：§8.3 统一信封（code/message/data）与对账本/对象存储/
 向量库的预期投递调用。
 
-隔离策略：postgres_client / minio_client / vector_store / sync_service
+隔离策略：document_ledger / minio_client / vector_store / sync_service
 的方法一律替换为可断言的桩函数——单元测试不触碰真实存储；触发式同步
 替换 ``_trigger_sync`` 本身，不真正起后台线程；TestClient 不进入上下文
-管理器时 lifespan（含账本与 Milvus 准备）不会执行，个别用例单独验证
-启动接线。
+管理器时 lifespan（含 Milvus 准备）不会执行，个别用例单独验证启动接线。
 """
 
 import pytest
@@ -16,7 +15,7 @@ from fastapi.testclient import TestClient
 
 import api.admin as admin_mod
 from api.admin import create_admin_app
-from storage.postgres_utils import stable_doc_id
+from ingestion.doc_ids import stable_doc_id
 
 
 # ===========一、测试辅助==========
@@ -153,10 +152,12 @@ def test_create_knowledge_base_upserts(client, monkeypatch) -> None:
     """
     captured: dict = {}
 
-    def fake_upsert(kb_id, name, description=None, config=None):
+    def fake_upsert(kb_id, name, description=None):
         captured.update({"kb_id": kb_id, "name": name, "description": description})
 
-    monkeypatch.setattr(admin_mod.postgres_client, "upsert_knowledge_base", fake_upsert)
+    monkeypatch.setattr(
+        admin_mod.document_ledger, "upsert_knowledge_base", fake_upsert
+    )
     response = client.post(
         "/api/kb",
         json={"kb_id": "kb-a", "name": "供应链库", "description": "d"},
@@ -186,11 +187,6 @@ def test_upload_registers_pending_and_triggers_sync(client, monkeypatch) -> None
         return object_key
 
     monkeypatch.setattr(admin_mod.minio_client, "put_object", fake_put)
-    monkeypatch.setattr(
-        admin_mod.postgres_client,
-        "upsert_knowledge_base",
-        lambda *args, **kwargs: None,
-    )
 
     def fake_upsert_document(doc_id, knowledge_id, title, object_key, **kwargs):
         registered.update(
@@ -203,11 +199,11 @@ def test_upload_registers_pending_and_triggers_sync(client, monkeypatch) -> None
         )
 
     monkeypatch.setattr(
-        admin_mod.postgres_client, "upsert_document", fake_upsert_document
+        admin_mod.document_ledger, "upsert_document", fake_upsert_document
     )
     status_calls: list[tuple] = []
     monkeypatch.setattr(
-        admin_mod.postgres_client,
+        admin_mod.document_ledger,
         "mark_document_status",
         lambda doc_id, status, *a: status_calls.append((doc_id, status)),
     )
@@ -269,7 +265,12 @@ def test_list_and_detail_documents(client, monkeypatch) -> None:
     """
     rows = [_document_row("doc-1"), _document_row("doc-2", status="pending")]
     monkeypatch.setattr(
-        admin_mod.postgres_client, "get_documents_by_kb", lambda kb: rows
+        admin_mod.document_ledger, "get_documents_by_kb", lambda kb: rows
+    )
+    monkeypatch.setattr(
+        admin_mod.document_ledger,
+        "get_document_by_id",
+        lambda doc_id: next((row for row in rows if row["id"] == doc_id), None),
     )
     listed = client.get("/api/kb/kb-a/documents", headers=_auth_header())
     assert listed.status_code == 200
@@ -318,13 +319,13 @@ def test_delete_order_and_not_found(client, monkeypatch) -> None:
 
     monkeypatch.setattr(admin_mod.minio_client, "remove_object", fake_remove)
     monkeypatch.setattr(
-        admin_mod.postgres_client, "delete_document_rows", fake_delete_rows
+        admin_mod.document_ledger, "delete_document_rows", fake_delete_rows
     )
     monkeypatch.setattr(admin_mod.vector_store, "delete_by_doc_id", fake_delete_vectors)
     monkeypatch.setattr(
-        admin_mod.postgres_client,
-        "get_documents_by_kb",
-        lambda kb: [_document_row("doc-1")],
+        admin_mod.document_ledger,
+        "get_document_by_id",
+        lambda doc_id: _document_row("doc-1") if doc_id == "doc-1" else None,
     )
 
     ok = client.delete("/api/kb/kb-a/documents/doc-1", headers=_auth_header())
@@ -338,9 +339,11 @@ def test_delete_order_and_not_found(client, monkeypatch) -> None:
 
     calls.clear()
     monkeypatch.setattr(
-        admin_mod.postgres_client,
-        "get_documents_by_kb",
-        lambda kb: [_document_row("doc-1", status="deleted")],
+        admin_mod.document_ledger,
+        "get_document_by_id",
+        lambda doc_id: _document_row("doc-1", status="deleted")
+        if doc_id == "doc-1"
+        else None,
     )
     gone = client.delete("/api/kb/kb-a/documents/doc-1", headers=_auth_header())
     assert gone.status_code == 404
@@ -358,9 +361,9 @@ def test_delete_vector_failure_keeps_document_retryable(client, monkeypatch) -> 
     """
     calls: list[str] = []
     monkeypatch.setattr(
-        admin_mod.postgres_client,
-        "get_documents_by_kb",
-        lambda kb: [_document_row("doc-1")],
+        admin_mod.document_ledger,
+        "get_document_by_id",
+        lambda doc_id: _document_row("doc-1") if doc_id == "doc-1" else None,
     )
     monkeypatch.setattr(
         admin_mod.minio_client,
@@ -381,7 +384,7 @@ def test_delete_vector_failure_keeps_document_retryable(client, monkeypatch) -> 
 
     monkeypatch.setattr(admin_mod.vector_store, "delete_by_doc_id", fail_vector_delete)
     monkeypatch.setattr(
-        admin_mod.postgres_client,
+        admin_mod.document_ledger,
         "delete_document_rows",
         lambda doc_id: calls.append(f"ledger:{doc_id}"),
     )
@@ -406,12 +409,12 @@ def test_reindex_only_marks_fingerprinted_documents(client, monkeypatch) -> None
     """
     marked: list[tuple] = []
     monkeypatch.setattr(
-        admin_mod.postgres_client,
+        admin_mod.document_ledger,
         "update_document_etag",
         lambda doc_id, etag: marked.append((doc_id, etag)),
     )
     monkeypatch.setattr(
-        admin_mod.postgres_client,
+        admin_mod.document_ledger,
         "get_documents_by_kb",
         lambda kb: [
             _document_row("doc-1"),
