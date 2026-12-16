@@ -6,9 +6,10 @@
 
 职责边界：本模块只负责「存与取」——持有本体知识库独立的 Milvus
 database 连接（``[ontology] database_name``，与文档库 database 隔离），
-按项目独立的元素集合初始化（含字段与索引一致性的 fail-fast 校验）、
-元素写入、按项目删除、混合检索委托（``core.hybrid_search``）、计数与
-项目集合删除；元素生成、同步编排、检索编排不在本模块。集合按本体项目
+按项目独立的元素集合初始化（建表与字段/索引一致性 fail-fast 校验委托
+共享底座 ``pipeline/store.py``）、元素写入、按项目删除、混合检索委托
+（``core.hybrid_search``）、计数与项目集合删除；元素生成、同步编排、
+检索编排不在本模块。集合按本体项目
 物理隔离：集合名 = ``[ontology] collection_prefix`` 前缀 + 项目 ID 规范化
 （命名单一来源 ``ontology.schema.project_collection_name``），同名/同引用
 码的元素绝不互相混入检索结果。全部配置（database 名、集合前缀、度量与
@@ -18,39 +19,43 @@ database 连接（``[ontology] database_name``，与文档库 database 隔离）
 配置不一致时抛错拒绝服务，不做任何「沿用现状继续跑」的降级路径。
 """
 
-from pymilvus import DataType, MilvusClient
-from pymilvus.milvus_client.index import IndexParams
+from pymilvus import MilvusClient
 
 # VALID_METRIC_TYPES：度量枚举，与全局 [retrieval] 及 [ontology] 段共用同一份取值。
 from base.config import VALID_METRIC_TYPES, Config
 from base.create_logger import logger
 from core.filters import escape_expr
 from core.hybrid_search import execute_hybrid_search
-from core.vector_schema import DENSE_DIM, SPARSE_METRIC_TYPE
 from ontology.config import OntologyConfig
 from ontology.schema import (
-    DEFINITION_FIELDS,
     ONTOLOGY_OUTPUT_FIELDS,
     SCALAR_INDEXED_FIELDS,
-    SCALAR_INDEX_TYPE,
     build_ontology_fields,
     project_collection_name,
+)
+from pipeline.store import (
+    DENSE_INDEX_TYPE,
+    SCALAR_INDEX_TYPE,
+    SPARSE_INDEX_TYPE,
+    CollectionIndexMismatchError,
+    CollectionSchemaMismatchError,
+    CollectionSpec,
+    ensure_collection as ensure_shared_collection,
 )
 
 
 # ===========一、模块常量与异常==========
-# DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：固定索引类型（无调参机制）。
-DENSE_INDEX_TYPE = "AUTOINDEX"
-SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
+# DENSE_INDEX_TYPE / SCALAR_INDEX_TYPE / SPARSE_INDEX_TYPE：索引类型常量由
+# pipeline.store 统一提供并在此保留别名（兼容既有 import 路径）。
 # COLLECTION_DESCRIPTION：集合说明文本（建集合时写入）。
 COLLECTION_DESCRIPTION = "ontology metadata elements (dense+sparse hybrid)"
 
 
-class OntologySchemaMismatchError(RuntimeError):
+class OntologySchemaMismatchError(CollectionSchemaMismatchError):
     """本体元数据集合现存字段与定义不一致时抛出，调用方需删除集合重建。"""
 
 
-class OntologyIndexMismatchError(RuntimeError):
+class OntologyIndexMismatchError(CollectionIndexMismatchError):
     """本体元数据集合现存索引与配置不一致时抛出，调用方需删除集合重建。"""
 
 
@@ -202,31 +207,22 @@ class OntologyStore:
         client = self._get_client()
         # collection_name：该项目独立的元素集合名（前缀 + 项目 ID 规范化）。
         collection_name = self.collection_name_for(project_id)
-        if not client.has_collection(collection_name):
-            #   1. 集合不存在：按定义字段建表，随后按固定类型建全部索引。
-            client.create_collection(
-                collection_name=collection_name,
-                schema=self._build_schema(client),
-                index_params=self._build_index_params(),
-            )
-            self.logger.info(
-                "====本体元素集合创建完成==: %s（项目 %s，稠密 %s/%s，稀疏 %s/%s）",
-                collection_name,
-                project_id,
-                DENSE_INDEX_TYPE,
-                self.METRIC_TYPE,
-                SPARSE_INDEX_TYPE,
-                SPARSE_METRIC_TYPE,
-            )
-        else:
-            #   2. 集合已存在：先字段一致性校验，再索引一致性校验与标量补建。
-            self._check_schema(client, collection_name)
-            self._check_indexes(client, collection_name)
-        #   3. 加载集合（幂等：已加载时服务端直接返回）。
-        client.load_collection(collection_name)
-        self.logger.info(
-            "====本体元素集合准备完成==: %s（项目 %s）", collection_name, project_id
+        # spec：共享存储底座的集合规格（字段来自 ontology.schema，索引与度量取本层配置）。
+        spec = CollectionSpec(
+            fields=tuple(build_ontology_fields()),
+            description=COLLECTION_DESCRIPTION,
+            metric_type=self.METRIC_TYPE,
+            scalar_index_fields=SCALAR_INDEXED_FIELDS,
         )
+        try:
+            # 建集合 / 字段与索引一致性校验 / 标量补建 / 加载统一由共享底座执行。
+            ensure_shared_collection(
+                client, collection_name, spec, logger=self.logger
+            )
+        except CollectionSchemaMismatchError as exc:
+            raise OntologySchemaMismatchError(str(exc)) from exc
+        except CollectionIndexMismatchError as exc:
+            raise OntologyIndexMismatchError(str(exc)) from exc
 
     def drop_collection(self, project_id: str) -> bool:
         """删除指定项目的元素集合（项目下线清理用，幂等）。
@@ -253,201 +249,6 @@ class OntologyStore:
             "====本体元素集合删除完成==: %s（项目 %s）", collection_name, project_id
         )
         return True
-
-    def _build_schema(self, client: MilvusClient):
-        """按 ``ontology.schema`` 的字段描述构造集合 Schema。
-
-        Args:
-            client: Milvus 客户端（提供 ``create_schema`` 工厂）。
-        Returns:
-            已填齐全部字段的 ``CollectionSchema``。
-        """
-        # schema：固定主键非自增、关闭动态字段（字段白名单契约）。
-        schema = client.create_schema(
-            auto_id=False,
-            enable_dynamic_field=False,
-            description=COLLECTION_DESCRIPTION,
-        )
-        # 逐字段构造：name/dtype/kwargs 来自 ontology.schema.build_ontology_fields。
-        for field_name, dtype, field_kwargs in build_ontology_fields():
-            schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
-        return schema
-
-    def _build_index_params(self) -> IndexParams:
-        """构造集合全部索引参数（稠密 + 稀疏 + 标量，固定类型）。
-
-        Returns:
-            可交给 ``create_collection`` / ``create_index`` 的 ``IndexParams``。
-        """
-        # index_params：稠密 AUTOINDEX + 稀疏倒排 + 两个标量字段的 INVERTED。
-        index_params = IndexParams()
-        index_params.add_index(
-            field_name="dense_vector",
-            index_type=DENSE_INDEX_TYPE,
-            metric_type=self.METRIC_TYPE,
-        )
-        index_params.add_index(
-            field_name="sparse_vector",
-            index_type=SPARSE_INDEX_TYPE,
-            metric_type=SPARSE_METRIC_TYPE,
-        )
-        for field_name in SCALAR_INDEXED_FIELDS:
-            index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
-        return index_params
-
-    def _check_schema(self, client: MilvusClient, collection_name: str) -> None:
-        """校验现存集合字段与定义完全一致（缺一、多一、类型或维度漂移都不一致）。
-
-        以 ``client.describe_collection`` 返回的字段描述为基准（每项含
-        ``name`` / ``type``（DataType 枚举）/ ``params``）：字段名集合一致
-        后按定义顺序逐字段比较 dtype，``dense_vector`` 额外比较 dim 等于
-        ``DENSE_DIM``；VARCHAR 的 max_length 不比较——放宽长度上限属兼容
-        变更，不应因此拒绝服务。
-
-        Args:
-            client: Milvus 客户端。
-            collection_name: 目标项目元素集合名（错误消息定位用）。
-        Returns:
-            None。
-        Raises:
-            OntologySchemaMismatchError: 缺少定义字段、存在未定义字段、
-                字段类型漂移或稠密维度漂移时抛出。
-        """
-        # info：describe_collection 返回的集合描述（fields 为字段描述列表）。
-        info = client.describe_collection(collection_name)
-        # existing_fields：现存字段名 → 字段描述 dict。
-        existing_fields = {field["name"]: field for field in info.get("fields", [])}
-        # required_names：期望字段全集（结构字段 + 业务定义字段）。
-        required_names = {
-            "id",
-            "dense_vector",
-            "sparse_vector",
-            "timestamp",
-            *DEFINITION_FIELDS,
-        }
-        missing = sorted(required_names - existing_fields.keys())
-        extra = sorted(existing_fields.keys() - required_names)
-        if missing or extra:
-            raise OntologySchemaMismatchError(
-                f"本体元素集合 {collection_name} 字段与定义不一致："
-                f"缺少的字段={missing}，多出的字段={extra}；请删除集合重建"
-            )
-        #   1. 字段名一致：按定义逐字段比较类型；消息中类型名取枚举 name。
-        for field_name, dtype, _ in build_ontology_fields():
-            existing_field = existing_fields[field_name]
-            if existing_field["type"] != dtype:
-                raise OntologySchemaMismatchError(
-                    f"本体元素集合 {collection_name} 字段 "
-                    f"{field_name} 类型与定义不一致：现存 "
-                    f"{DataType(existing_field['type']).name}，定义 "
-                    f"{dtype.name}；请删除集合重建"
-                )
-            if field_name != "dense_vector":
-                continue
-            #   2. 稠密向量额外校验 dim 必须等于 DENSE_DIM。
-            existing_dim = (existing_field.get("params") or {}).get("dim")
-            if existing_dim != DENSE_DIM:
-                raise OntologySchemaMismatchError(
-                    f"本体元素集合 {collection_name} 字段 dense_vector "
-                    f"维度与定义不一致：现存 dim={existing_dim}，"
-                    f"定义 dim={DENSE_DIM}；请删除集合重建"
-                )
-
-    def _check_indexes(self, client: MilvusClient, collection_name: str) -> None:
-        """校验现存向量索引与固定配置一致，缺失标量索引幂等补建（fail-fast）。
-
-        读取方式：``client.list_indexes`` 按期望字段过滤取索引名，再经
-        ``client.describe_index`` 取索引详情（顶层含 field_name /
-        index_type / metric_type）。完全无索引时补建全部索引自愈。
-
-        Args:
-            client: Milvus 客户端。
-            collection_name: 目标项目元素集合名。
-        Returns:
-            None。
-        Raises:
-            OntologyIndexMismatchError: 稠密索引缺失、类型/度量与固定配置
-                不一致或稀疏索引缺失时抛出。
-        """
-        #   1. 全无索引（建索引中断的极端半建状态）：补建全部索引自愈。
-        if not client.list_indexes(collection_name):
-            client.create_index(collection_name, self._build_index_params())
-            self.logger.info(
-                "====本体元素集合索引建立==: %s（%s/%s）",
-                collection_name,
-                DENSE_INDEX_TYPE,
-                self.METRIC_TYPE,
-            )
-            return
-        #   2. 稠密索引：必须存在且类型/度量与固定配置一致，否则拒绝服务。
-        dense_info = self._describe_field_index(client, collection_name, "dense_vector")
-        if dense_info is None:
-            raise OntologyIndexMismatchError(
-                f"本体元素集合 {collection_name} 缺少 dense_vector 索引；"
-                "请删除集合重建"
-            )
-        if (
-            dense_info.get("index_type") != DENSE_INDEX_TYPE
-            or dense_info.get("metric_type") != self.METRIC_TYPE
-        ):
-            raise OntologyIndexMismatchError(
-                f"本体元素集合 {collection_name} 稠密索引与配置不一致："
-                f"现存 {dense_info.get('index_type')}/{dense_info.get('metric_type')}，"
-                f"配置 {DENSE_INDEX_TYPE}/{self.METRIC_TYPE}；请删除集合重建"
-            )
-        #   3. 稀疏索引：必须存在（Milvus 稀疏度量固定 IP）。
-        if self._describe_field_index(client, collection_name, "sparse_vector") is None:
-            raise OntologyIndexMismatchError(
-                f"本体元素集合 {collection_name} 缺少 sparse_vector 索引；"
-                "请删除集合重建"
-            )
-        #   4. 向量索引一致时标量索引仍可能缺失（建索引中断的半建状态）：
-        #      幂等补建，不重复加载集合。
-        self._ensure_scalar_indexes(client, collection_name)
-
-    def _describe_field_index(
-        self, client: MilvusClient, collection_name: str, field_name: str
-    ) -> dict | None:
-        """取指定集合中指定字段的索引详情（该字段无索引时返回 ``None``）。
-
-        Args:
-            client: Milvus 客户端。
-            collection_name: 目标项目元素集合名。
-            field_name: 目标字段名。
-        Returns:
-            ``describe_index`` 的索引详情 dict（含 field_name /
-            index_type / metric_type）；该字段无索引时 ``None``。
-        """
-        # index_names：该字段的索引名列表（同一字段至多一个索引）。
-        index_names = client.list_indexes(collection_name, field_name=field_name)
-        if not index_names:
-            return None
-        return client.describe_index(collection_name, index_names[0])
-
-    def _ensure_scalar_indexes(self, client: MilvusClient, collection_name: str) -> None:
-        """对 ``SCALAR_INDEXED_FIELDS`` 中缺失的标量字段幂等补建倒排索引。
-
-        标量索引只影响过滤性能、不影响正确性，因此缺失时补建而不是
-        抛错；已建的字段跳过，保证重复调用幂等。
-
-        Args:
-            client: Milvus 客户端。
-            collection_name: 目标项目元素集合名。
-        Returns:
-            None。
-        Raises:
-            Exception: Milvus 建索引失败时透传客户端异常。
-        """
-        for field_name in SCALAR_INDEXED_FIELDS:
-            if self._describe_field_index(client, collection_name, field_name) is not None:
-                continue
-            # field_params：单字段标量倒排索引参数（每次补建一个字段）。
-            field_params = IndexParams()
-            field_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
-            client.create_index(collection_name, field_params)
-            self.logger.info(
-                "====本体元素集合标量索引建立==: %s（%s）", collection_name, field_name
-            )
 
     # ===========三、写入删除与检索==========
     def insert(self, project_id: str, rows: list[dict]) -> int:

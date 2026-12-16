@@ -9,7 +9,8 @@
 集合名 = ``[ontology] collection_prefix`` 前缀 + 项目 ID 规范化（命名
 单一来源 ``ontology.schema.project_collection_name``）——同名/同引用码的
 元素绝不超过项目边界互相混入。跨项目精确查询按配置项目逐集合查询后
-合并。设计约束（两条 Milvus 事实限制）：
+合并。模型账本集合生命周期（惰性客户端、建集合、字段一致性校验、加载）
+继承 ``pipeline.ledger.MilvusLedgerBase``。设计约束（两条 Milvus 事实限制）：
 1. Milvus 集合必须至少有一个向量字段——账本集合的 ``placeholder_vector``
    仅用于满足该约束，永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引；
 2. 工作区模型快照约 370 KB，超过 JSON 字段单行大小上限——账本不保存快照。
@@ -18,14 +19,21 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
-from pymilvus.milvus_client.index import IndexParams
+from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
 from core.filters import escape_expr
 from ontology.config import OntologyConfig
 from ontology.schema import project_collection_name
+from pipeline.ledger import (
+    PLACEHOLDER_INDEX_TYPE,
+    PLACEHOLDER_METRIC_TYPE,
+    PLACEHOLDER_VECTOR_DIM,
+    PLACEHOLDER_VECTOR_FIELD,
+    MilvusLedgerBase,
+    build_placeholder_field,
+)
 
 
 # ===========一、模块常量==========
@@ -47,20 +55,9 @@ LEDGER_VARCHAR_LIMITS = {
     "synced_at": 64,      # 最近一次成功同步时间（ISO 8601 UTC 字符串）
     "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
 }
-# PLACEHOLDER_VECTOR_FIELD：占位向量字段名——仅用于满足 Milvus
-# 「集合必须至少有一个向量字段」的约束，永不用于检索，写入固定 [0.0, 0.0]。
-PLACEHOLDER_VECTOR_FIELD = "placeholder_vector"
-# PLACEHOLDER_VECTOR_DIM：占位向量的维度（固定 2 维）。Milvus 服务端要求稠密
-# 向量维度落在 2~32768 之间，1 维会被拒绝（create_collection 报 invalid dimension）。
-PLACEHOLDER_VECTOR_DIM = 2
-# PLACEHOLDER_VECTOR_VALUE：每次写入占位向量字段的固定取值。
+# PLACEHOLDER_*：占位向量字段常量复用 pipeline.ledger（在此保留别名兼容既有
+# import 路径），永不用于检索，写入固定 [0.0, 0.0]。
 PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
-# PLACEHOLDER_INDEX_TYPE / PLACEHOLDER_METRIC_TYPE：占位向量的索引类型与度量
-# （FLAT + IP，仅保证集合可加载，不参与任何相似度检索）。
-PLACEHOLDER_INDEX_TYPE = "FLAT"
-PLACEHOLDER_METRIC_TYPE = "IP"
-# LEDGER_COLLECTION_DESCRIPTION：账本集合的说明文本（建集合时写入）。
-LEDGER_COLLECTION_DESCRIPTION = "ontology model ledger (placeholder vector only)"
 # MODEL_OUTPUT_FIELDS：模型账本行返回字段全集（不含快照与占位向量）。
 MODEL_OUTPUT_FIELDS = (
     "id",
@@ -126,14 +123,12 @@ def build_ledger_fields() -> list[FieldSchema]:
         FieldSchema(name="updated_at", dtype=DataType.VARCHAR, max_length=limits["updated_at"]),
         # 占位向量：仅用于满足 Milvus「集合必须至少有一个向量字段」的约束，
         # 永不用于检索；写入固定 [0.0, 0.0]，建 FLAT + IP 索引。
-        FieldSchema(
-            name=PLACEHOLDER_VECTOR_FIELD, dtype=DataType.FLOAT_VECTOR, dim=PLACEHOLDER_VECTOR_DIM
-        ),
+        build_placeholder_field(),
     ]
 
 
 # ===========三、Milvus 账本==========
-class OntologyLedger:
+class OntologyLedger(MilvusLedgerBase):
     """维护本体模型账本集合（Milvus）并提供按项目元素集合的精确查询委托。
 
     Input:
@@ -158,107 +153,21 @@ class OntologyLedger:
             None。
         """
         self.config = config or OntologyConfig()
-        # _client：Milvus 客户端；注入替身时直接复用，缺省惰性构造真实客户端。
-        self._client: Any | None = client
-        self.logger = logger
+        # conf：全局连接配置（仅取 Milvus 主机与端口；database / 超时取本体段值）。
+        conf = Config()
+        super().__init__(
+            collection_name=self.config.LEDGER_COLLECTION_NAME,
+            database=self.config.DATABASE_NAME,
+            host=conf.MILVUS_HOST,
+            port=int(conf.MILVUS_PORT),
+            client=client,
+            timeout=self.config.TIMEOUT_SECONDS,
+            logger=logger,
+        )
 
-    def _get_client(self) -> Any:
-        """获取 Milvus 客户端（缺省惰性创建真实客户端）。
-
-        Returns:
-            注入的客户端替身或真实 ``MilvusClient`` 实例。
-        Raises:
-            Exception: 真实客户端创建或连接失败时透传客户端异常。
-        """
-        if self._client is None:
-            # conf：全局连接配置（仅取 Milvus 地址与端口；database 用本体段值）。
-            conf = Config()
-            self._client = MilvusClient(
-                uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
-                db_name=self.config.DATABASE_NAME,
-                timeout=self.config.TIMEOUT_SECONDS,
-            )
-        return self._client
-
-    def ensure_collection(self) -> None:
-        """确保账本集合存在且字段与定义一致，并加载集合（幂等）。
-
-        Returns:
-            None。
-        Raises:
-            RuntimeError: 现存集合字段名集合或字段 dtype 与定义不一致时抛出
-                （提示删除集合重建）。
-            Exception: Milvus 查询、建集合、建索引或加载失败时透传。
-        """
-        client = self._get_client()
-        # collection_name：账本集合名（取自 [ontology] ledger_collection_name）。
-        collection_name = self.config.LEDGER_COLLECTION_NAME
-        if not client.has_collection(collection_name):
-            # index_params：占位向量索引（FLAT + IP），与 schema 一并交给
-            # create_collection 创建，避免额外建索引调用。
-            index_params = IndexParams()
-            index_params.add_index(
-                field_name=PLACEHOLDER_VECTOR_FIELD,
-                index_type=PLACEHOLDER_INDEX_TYPE,
-                metric_type=PLACEHOLDER_METRIC_TYPE,
-            )
-            schema = CollectionSchema(
-                build_ledger_fields(), description=LEDGER_COLLECTION_DESCRIPTION
-            )
-            client.create_collection(
-                collection_name=collection_name, schema=schema, index_params=index_params
-            )
-            self.logger.info("====本体账本集合创建完成==: %s", collection_name)
-        else:
-            # info：describe_collection 返回的现存集合描述（fields 为字段描述列表）。
-            info = client.describe_collection(collection_name)
-            self._check_schema_fields(collection_name, info.get("fields", []))
-        client.load_collection(collection_name)
-
-    @staticmethod
-    def _check_schema_fields(collection_name: str, existing_fields: list[dict]) -> None:
-        """校验现存账本集合字段名集合与各字段 dtype 与定义一致。
-
-        Args:
-            collection_name: 账本集合名（用于错误消息定位）。
-            existing_fields: ``describe_collection`` 返回的字段描述列表。
-        Returns:
-            None。
-        Raises:
-            RuntimeError: 缺少字段、多出字段或字段 dtype 漂移时抛出。
-        """
-        # existing_types：现存字段名 → dtype 映射。
-        existing_types = {field["name"]: field["type"] for field in existing_fields}
-        # expected_fields：账本集合定义字段列表（校验基准）。
-        expected_fields = build_ledger_fields()
-        expected_names = [field.name for field in expected_fields]
-        missing = sorted(set(expected_names) - set(existing_types))
-        extra = sorted(set(existing_types) - set(expected_names))
-        if missing or extra:
-            raise RuntimeError(
-                f"本体账本集合 {collection_name} 字段与定义不一致："
-                f"缺少的字段={missing}，多出的字段={extra}；请删除集合重建"
-            )
-        for definition in expected_fields:
-            existing_type = existing_types[definition.name]
-            if existing_type != definition.dtype:
-                raise RuntimeError(
-                    f"本体账本集合 {collection_name} 字段 {definition.name} "
-                    f"类型与定义不一致：现存 {getattr(existing_type, 'name', existing_type)}，"
-                    f"定义 {definition.dtype.name}；请删除集合重建"
-                )
-
-    @staticmethod
-    def _project_row(row: dict, fields: tuple[str, ...]) -> dict:
-        """按输出字段白名单裁剪一行结果（只保留契约字段）。
-
-        Args:
-            row: Milvus 查询返回的原始行字典。
-            fields: 需要保留的输出字段元组。
-        Returns:
-            仅含白名单字段的新字典。
-        """
-        return {field: row.get(field) for field in fields}
+    def _fields_definition(self) -> list[FieldSchema]:
+        """返回本体模型账本集合完整字段定义（11 字段，含占位向量字段）。"""
+        return build_ledger_fields()
 
     def get_model(self, model_id: str) -> dict | None:
         """按项目 ID 查询本体模型账本行。
