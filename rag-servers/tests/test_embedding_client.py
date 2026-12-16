@@ -1,8 +1,8 @@
 """验证火山方舟向量客户端：参数校验、并发编码、归一化、失败与缓存语义。
 
-主要 Input：注入的 SDK 客户端替身与假配置参数。
+主要 Input：注入的客户端替身与假配置参数。
 主要 Output：编码结果、请求参数、服务失败/响应异常校验与查询缓存命中
-（SDK 调用计数）的验证结果。
+（客户端调用计数）的验证结果。
 
 隔离策略：全部使用进程内替身，不连接火山方舟或其他外部服务；
 模型 ID、接口地址与密钥均为假值。
@@ -11,7 +11,6 @@
 import math
 
 import pytest
-from arkruntime._exceptions import ArkError
 
 import vector_store.embedding_client as embedding_module
 from vector_store.embedding_client import EmbeddingClient
@@ -225,13 +224,13 @@ def test_max_workers_bounds_in_flight_requests() -> None:
 
 
 # ===========三、失败语义==========
-def test_sdk_exception_raises_runtime_error_without_key() -> None:
-    """验证 SDK 异常转成 ``RuntimeError`` 且消息不含密钥。
+def test_client_exception_raises_runtime_error_without_key() -> None:
+    """验证客户端异常转成 ``RuntimeError`` 且消息不含密钥。
 
     Returns:
         None；断言失败说明异常未被包装或泄露了密钥。
     """
-    fake = FakeArk(error=ArkError("fake failure"))
+    fake = FakeArk(error=RuntimeError("fake failure"))
     client = _client(fake)
 
     with pytest.raises(RuntimeError, match="向量服务调用失败") as exc_info:
@@ -442,16 +441,16 @@ def test_empty_api_key_raises_value_error_on_encode(monkeypatch) -> None:
     Args:
         monkeypatch: pytest 提供的属性替换夹具。
     Returns:
-        None；断言失败说明空密钥被带进 SDK 或未惰性校验。
+        None；断言失败说明空密钥被带进客户端或未惰性校验。
     """
     created = []
 
     def _forbidden_factory(**kwargs):
-        """禁止创建 SDK 客户端的替身工厂。"""
+        """禁止创建 HTTP 客户端的替身工厂。"""
         created.append(kwargs)
-        raise AssertionError("密钥为空时不应创建 SDK 客户端")
+        raise AssertionError("密钥为空时不应创建 HTTP 客户端")
 
-    monkeypatch.setattr(embedding_module, "Ark", _forbidden_factory)
+    monkeypatch.setattr(embedding_module, "_ArkHttpClient", _forbidden_factory)
     client = EmbeddingClient(
         model=FAKE_MODEL,
         base_url=FAKE_BASE_URL,
@@ -466,8 +465,8 @@ def test_empty_api_key_raises_value_error_on_encode(monkeypatch) -> None:
     assert created == []
 
 
-def test_lazy_ark_client_created_once_with_expected_params(monkeypatch) -> None:
-    """验证未注入客户端时首次编码惰性创建 ``Ark`` 且后续复用。
+def test_lazy_http_client_created_once_with_expected_params(monkeypatch) -> None:
+    """验证未注入客户端时首次编码惰性创建 HTTP 客户端且后续复用。
 
     Args:
         monkeypatch: pytest 提供的属性替换夹具。
@@ -478,11 +477,11 @@ def test_lazy_ark_client_created_once_with_expected_params(monkeypatch) -> None:
     created = []
 
     def _factory(**kwargs):
-        """记录构造参数并返回假 SDK 客户端。"""
+        """记录构造参数并返回假客户端。"""
         created.append(kwargs)
         return fake
 
-    monkeypatch.setattr(embedding_module, "Ark", _factory)
+    monkeypatch.setattr(embedding_module, "_ArkHttpClient", _factory)
     client = EmbeddingClient(
         model=FAKE_MODEL,
         base_url=FAKE_BASE_URL,

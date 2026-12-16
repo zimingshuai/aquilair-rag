@@ -9,7 +9,7 @@
 | 关注点 | 选型 |
 | --- | --- |
 | 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；两个 database：`aquilair_data_rag`（本体知识库：每个项目独立集合 `elements_<项目ID规范化>` + 共享账本 `ledger`）与 `text_rag`（文档库：`chunks` + 账本 `ledger`） |
-| Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；arkruntime SDK 逐条并发调用，客户端 L2 归一化后写入）；文档库与本体检索共用 |
+| Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；requests 直连 `/embeddings/multimodal`、逐条并发调用，客户端 L2 归一化后写入）；文档库与本体检索共用 |
 | 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量 `metric_type`，默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；文档库检索按 `parent_id` 由 Milvus 服务端分组（`group_by_field`）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒 `fusion_normalized` |
 | 对外接口 | 共享检索服务（`retrieval/knowledge.py` + `retrieval/ontology.py`）+ FastAPI HTTP 检索端点（`POST /api/search/knowledge`、`POST /api/search/ontology`，挂管理鉴权）；管理与总览端点 `/api/kb/*`、`/api/ontology/*`、`GET /api/system/overview`（Milvus 库/集合/文档统计） |
 
@@ -96,7 +96,7 @@ rag-servers/
 
 | 服务 | 端点 | 说明 |
 | --- | --- | --- |
-| 豆包向量模型（火山方舟） | SDK 调用：`arkruntime` 客户端，`config.ini [embedding] base_url` + 模型 `[embedding] model` | 多模态向量接口 `/embeddings/multimodal`（OpenAI 兼容 `/embeddings` 对该模型返回 400）；一次请求只产一个向量、稀疏恒开；密钥 `.env RAG_EMBEDDING_API_KEY`（缺省回退 `RAG_ARK_API_KEY`） |
+| 豆包向量模型（火山方舟） | HTTP 调用：`vector_store/embedding_client.py` 用 requests 直连，`config.ini [embedding] base_url` + 模型 `[embedding] model` | 多模态向量接口 `/embeddings/multimodal`（OpenAI 兼容 `/embeddings` 对该模型返回 400）；一次请求只产一个向量、稀疏恒开；密钥 `.env RAG_EMBEDDING_API_KEY`（缺省回退 `RAG_ARK_API_KEY`） |
 | 本体平台工作区模型接口 | `config.ini [ontology] platform_base_url` + `/v1/api/ontology/metadata/projects/{project_id}/agent/workspace-model` | Bearer 登录态 JWT（约 12 小时过期，过期后同步在拉取一步 401）；接口文档在平台 `/metadata/doc.html` |
 | Milvus WebUI（内置） | `http://192.168.1.150:9091/webui` | Milvus 3.0.7 内置运维面板（Home / Collections / Query / Tasks / Slow requests / Configurations / Tools）；2026-12-15 起 150 上 `9091` 绑定 `0.0.0.0`（原 `127.0.0.1`），内网直接访问（WebUI 无鉴权，150 ufw 未启用，同网段可访问；要限制来源另配防火墙）。偏系统可观测性与维护（慢请求阈值 `proxy.slowQuerySpanInSeconds`，显示最近 15 分钟） |
 | Attu（Milvus 可视化） | `http://192.168.1.150:3001` | 独立部署（v3.0.0，登录方式与资源配置见部署记录）；面向数据库管理与操作任务（集合/数据浏览、增删改查）；与 WebUI 分工互补 |
@@ -190,7 +190,7 @@ rag-servers/
 | --- | --- | --- |
 | 模型 / 服务地址 | `config.ini` → `[embedding] model / base_url` | 默认 `doubao-embedding-vision-251215` 与 `https://ark.cn-beijing.volces.com/api/v3`；构造校验非空 |
 | 稠密维度 | `config.ini` → `[embedding] dimensions` | 须等于 `vector_store/schemas.py` 的 `DENSE_DIM`（1024），否则初始化报错；稀疏向量恒随多模态请求返回 |
-| 单次请求超时 | `config.ini` → `[embedding] timeout_seconds` | 传给 `arkruntime.Ark(...)` 客户端（默认 60 秒） |
+| 单次请求超时 | `config.ini` → `[embedding] timeout_seconds` | 单次 HTTP 请求超时（requests，默认 60 秒） |
 | 批内并发 | `config.ini` → `[embedding] max_workers` | 豆包多模态接口一次请求只处理一条文本（同时返回该条的稠密与稀疏向量），批量按条并发（默认 8） |
 | 查询编码缓存 | `config.ini` → `[embedding] query_cache_size` | 单条查询文本编码的 LRU 缓存条数（默认 256；0=禁用）；命中时不调 SDK；批量写入不查不写缓存；返回值为新 list/dict 与缓存隔离 |
 | API Key | `.env` → `RAG_EMBEDDING_API_KEY`（`[embedding] api_key` 可覆盖） | 缺省回退 `RAG_ARK_API_KEY`；两者皆空时编码一步抛错 |

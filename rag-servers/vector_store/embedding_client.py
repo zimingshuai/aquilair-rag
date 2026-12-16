@@ -1,27 +1,99 @@
-"""封装火山方舟豆包视觉向量模型客户端（经官方 SDK 多模态向量接口编码）。
+"""封装火山方舟豆包视觉向量模型客户端（requests 直连多模态向量 HTTP 接口编码）。
 
 主要 Input：单条文本或文本列表。
 主要 Output：与输入逐条对应的 L2 归一化稠密向量和稀疏向量。
 
 查询编码缓存：单条文本（查询）编码经 LRU 缓存（``[embedding]
-query_cache_size``，0=禁用）；命中时不调用 SDK。批量编码（写入侧）不查
-不写缓存，恒走并发直编路径。
+query_cache_size``，0=禁用）；命中时不发起编码请求。批量编码（写入侧）不查
+不写缓存，恒走并发直编路径。传输层用 requests 直连方舟
+``/embeddings/multimodal``，不引入官方 SDK（避免牵入 volcengine SDK 全家桶）。
 """
 
 import functools
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
-from arkruntime import Ark
+import requests
 
 from base.config import Config
 from base.create_logger import logger
 from vector_store.collection import DENSE_DIM
 
 
-# ===========一、向量模型客户端==========
+# ===========一、HTTP 客户端（方舟多模态向量接口）==========
+class _ArkHttpClient:
+    """方舟多模态向量接口的最小 HTTP 客户端（requests 直连，不依赖官方 SDK）。
+
+    暴露与官方 SDK 一致的调用面 ``client.multimodal_embeddings.create(...)``，
+    使 ``EmbeddingClient`` 与测试注入替身无需区分传输实现。
+
+    Args:
+        base_url: 方舟 API 根地址（不含 /embeddings/multimodal）。
+        api_key: 方舟鉴权密钥。
+        timeout: 单次请求超时秒数。
+    """
+
+    def __init__(self, base_url: str, api_key: str, timeout: int) -> None:
+        # _url：多模态向量接口完整地址（配置 base_url 已含 /api/v3）。
+        self._url = f"{base_url.rstrip('/')}/embeddings/multimodal"
+        self._api_key = api_key
+        self._timeout = timeout
+        # multimodal_embeddings：与 SDK 同名的资源入口（create 即 POST 该接口）。
+        self.multimodal_embeddings = self
+
+    def create(
+        self,
+        *,
+        model: str,
+        input: list[dict],
+        dimensions: int | None = None,
+        sparse_embedding: dict | None = None,
+    ) -> SimpleNamespace:
+        """POST 多模态向量接口并把响应整理成 SDK 同形对象。
+
+        Args:
+            model: 向量模型 ID。
+            input: 输入项列表（``[{"type": "text", "text": ...}]``）。
+            dimensions: 稠密向量维度（None 时不下发）。
+            sparse_embedding: 稀疏向量开关（``{"type": "enabled"}``）。
+        Returns:
+            含 ``data.embedding`` 与 ``data.sparse_embedding``（下标/权重对象
+            列表）的响应对象。
+        Raises:
+            requests.RequestException: HTTP 调用失败时抛出（由上层包装成
+                RuntimeError）。
+        """
+        payload: dict[str, Any] = {"model": model, "input": input}
+        if dimensions is not None:
+            payload["dimensions"] = dimensions
+        if sparse_embedding is not None:
+            payload["sparse_embedding"] = sparse_embedding
+        response = requests.post(
+            self._url,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            json=payload,
+            timeout=self._timeout,
+        )
+        response.raise_for_status()
+        data = (response.json() or {}).get("data") or {}
+        if isinstance(data, list):  # 兼容个别网关返回单元素列表的形态
+            data = data[0] if data else {}
+        sparse_items = [
+            SimpleNamespace(index=item.get("index"), value=item.get("value"))
+            for item in (data.get("sparse_embedding") or [])
+        ]
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                embedding=data.get("embedding"),
+                sparse_embedding=sparse_items,
+            )
+        )
+
+
+# ===========二、向量模型客户端==========
 class EmbeddingClient:
     """火山方舟豆包视觉向量模型客户端。
 
@@ -123,7 +195,7 @@ class EmbeddingClient:
         # dense_dim：稠密向量维度，与 Milvus 集合字段维度一致。
         self.dense_dim = dimensions
         self.logger = logger
-        # _api_key：方舟鉴权密钥；_client：SDK 客户端；_client_lock：惰性创建互斥锁。
+        # _api_key：方舟鉴权密钥；_client：传输客户端；_client_lock：惰性创建互斥锁。
         self._api_key = api_key
         self._client = client
         self._client_lock = threading.Lock()
@@ -136,12 +208,12 @@ class EmbeddingClient:
             else functools.lru_cache(maxsize=query_cache_size)(self._embed_one_cached)
         )
 
-    # ===========二、向量编码==========
+    # ===========三、向量编码==========
     def _get_client(self) -> Any:
-        """返回 SDK 客户端；未注入时首次调用校验密钥并惰性创建 ``Ark``。
+        """返回传输客户端；未注入时首次调用校验密钥并惰性创建 HTTP 客户端。
 
         Returns:
-            注入的客户端或新建的 ``Ark`` 实例。
+            注入的客户端或新建的 ``_ArkHttpClient`` 实例。
         Raises:
             ValueError: 未注入客户端且鉴权密钥为空时抛出。
         """
@@ -154,7 +226,7 @@ class EmbeddingClient:
                         "向量模型鉴权密钥为空，请配置环境变量 "
                         "RAG_EMBEDDING_API_KEY 或 RAG_ARK_API_KEY"
                     )
-                self._client = Ark(
+                self._client = _ArkHttpClient(
                     base_url=self.base_url,
                     api_key=self._api_key,
                     timeout=self.timeout,
@@ -291,7 +363,7 @@ class EmbeddingClient:
         return dense_vectors
 
 
-# ===========三、模块导出与调试入口==========
+# ===========四、模块导出与调试入口==========
 # 包级单例：进程内复用（构造不发网络请求、不校验密钥，首次编码惰性创建 SDK 客户端）
 embedding_client = EmbeddingClient()
 
