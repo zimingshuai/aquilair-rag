@@ -38,15 +38,14 @@ rag-servers/
 │   ├── sync_service.py         # 【完成】MinIO 到 Milvus 增量同步（ETag 指纹比对，临时文件即用即删）
 │   ├── sync_helpers.py         # 【完成】同步流程纯数据转换（对象键解析、分块行组装）
 │   ├── pdf_flag.py             # 【完成】PDF 扩展名判断辅助
-│   ├── searcher.py             # 【完成】检索力学门面：混合检索(融合策略可配)+父块服务端分组（group_by_field）
-│   ├── hybrid_search.py        # 【完成】共享混合检索执行与融合分归一化（文档库与本体检索共用）
-│   ├── llm_client.py           # 【完成】查询改写用 OpenAI 兼容 LLM 客户端（requests 直连，[llm] 配置）
-│   ├── prompts.py              # 【完成】检索编排层提示词（策略选择/HyDE/子查询/回溯）
-│   ├── strategy_selector.py    # 【完成】LLM 检索策略选择，失败回退直接检索
+│   ├── searcher.py             # 【完成】文档库检索结果后处理：父块去重与溯源元数据
+│   ├── hybrid_search.py        # 【完成】共享混合检索执行与融合分归一化（供统一检索服务调用）
+│   ├── llm_client.py           # 【完成】通用 LLM 客户端（评估裁判缺省回退，requests 直连，[llm] 配置）
 │   ├── filters.py              # 【完成】metadata_condition → Milvus 表达式翻译（含否定路径）
-│   ├── rag_system.py           # 【完成】检索编排（策略改写调度 + 过滤契约 + records 组装）
+│   ├── rag_system.py           # 【完成】文档库检索编排（过滤契约 + 统一检索调用 + records 组装）
 │   └── query_service.py        # 【完成】文档库共享检索服务（MCP 与 HTTP 检索端点共用：校验/钳制/返回组装）
 ├── pipeline/                   # 【完成】通用流水线底座（与具体数据源无关）
+│   ├── retriever.py            #   统一检索服务：查询编码 → 混合检索（稠密+稀疏）→ 过滤 → 融合排序（文档库与本体共用）
 │   ├── store.py                #   Milvus 集合底座：Schema/索引构造、字段/索引漂移校验、集合就绪（文档库与本体共用）
 │   └── ledger.py               #   Milvus 占位向量账本基类：惰性客户端、建集合、字段/维度一致性校验（两类账本共用）
 ├── ontology/                   # 【完成】本体知识库（核心；只入 rule/action/function；配置速查见 1e）
@@ -58,12 +57,12 @@ rag-servers/
 │   ├── element_contract.py     #   元素契约校验（validate_elements 与契约常量，自 indexer 拆出）
 │   ├── flatten.py              #   通用 JSON 扁平化渲染（编码文本：字符串叶子收集、引用名解析、去重保序、按 UTF-8 字节截断）
 │   ├── schema.py               #   本体 Milvus 集合的字段定义与长度上限
-│   ├── store.py                #   本体元素集合存储层（MilvusClient；建表与字段/索引漂移校验委托 pipeline/store.py）
+│   ├── store.py                #   本体元素集合存储层（MilvusClient；写入/删除/计数/客户端与集合名访问；建表与漂移校验委托 pipeline/store.py）
 │   ├── ledger.py               #   本体账本（aquilair_data_rag 库 ledger 集合：每项目一行，读操作强一致；跨项目精确查；账本基类 pipeline/ledger.py）
 │   ├── element_payload.py      #   元素载荷（定义 + 反向关联）与哈希
 │   ├── elements.py             #   检索单元构建（标识、按字节长度校验）
 │   ├── indexer.py              #   同步编排（逐项目拉取 → 校验 → 单元化 → 编码 → 写库 → 写账本，结果汇总）
-│   ├── retriever.py            #   检索编排（语义检索 / 精确列举 / 精确取元素；project_id 过滤）
+│   ├── retriever.py            #   检索编排（语义检索目标构造 + 融合分排序 / 精确列举 / 精确取元素；统一委托 pipeline/retriever.py）
 │   └── query_service.py        #   本体共享检索服务（MCP 与 HTTP 检索端点共用：校验/钳制/返回组装）
 ├── api/
 │   ├── admin.py                # 【完成】内部管理接口（§8.2 知识库/文档运维 + 触发式同步 + §8.3 统一信封）
@@ -113,7 +112,7 @@ rag-servers/
 
 **配置 fail-fast**：`Config` 初始化即校验枚举与数值（拼错 `fusion_strategy = weigthed` 会直接抛 `ValueError`，不再静默回退导致调参结论错误）；`metric_type`（IP/COSINE/L2）与本体侧 `metric_type` 均由 `Config`/`OntologyConfig` 校验；稠密索引已固定 `AUTOINDEX`，无索引家族调参项。
 
-### 1) 检索链路（`core/searcher.py` + `core/rag_system.py`）
+### 1) 检索链路（`pipeline/retriever.py` + `core/rag_system.py` + `core/searcher.py`）
 
 | 参数 | 改哪里（文件 → 字段/常量） | 说明 |
 | --- | --- | --- |
@@ -122,11 +121,10 @@ rag-servers/
 | **粗排融合策略** | `config.ini` → `[retrieval] fusion_strategy`（`rrf` 默认 / `weighted` 可配） | rrf→`RRFRanker(k)`（官方推荐：无特别侧重时用 RRF，两路分数尺度不可比时更稳）；weighted→`WeightedRanker(w1,w2)`（分数尺度差异大，权重需经验调） |
 | 融合权重（weighted 专用） | `config.ini` → `[retrieval] dense_weight / sparse_weight` | 仅 `fusion_strategy=weighted` 生效 |
 | RRF 平滑常数（rrf 专用） | `config.ini` → `[retrieval] rrf_k` | 越大越偏多路共同命中，经典值 60 |
-| 服务端父块分组 | 无本地配置：`core/rag_system.py` 常量 `GROUP_BY_PARENT_FIELD="parent_id"`；`searcher.search(..., group_by_field=...)` | Milvus `hybrid_search` 的 kwargs `group_by_field`：同父块只返回分值最佳 1 条（取代放大召回后的客户端去重）；过滤 `expr` 必须放每路 `AnnSearchRequest` 上并两路都带 |
+| 统一检索服务 | `pipeline/retriever.py` → `RetrievalService` | 文档库与本体共用：查询编码 → 混合检索（稠密+稀疏）→ 过滤 → 融合排序；检索目标 `RetrievalTarget` 声明客户端/集合名/输出字段/度量/分组字段 |
+| 服务端父块分组 | 无本地配置：`core/rag_system.py` 常量 `GROUP_BY_PARENT_FIELD="parent_id"`；`pipeline/retriever.py` 的 `RetrievalTarget.group_by_field` 透传 | Milvus `hybrid_search` 的 kwargs `group_by_field`：同父块只返回分值最佳 1 条；过滤 `expr` 必须放每路 `AnnSearchRequest` 上并两路都带 |
 | 召回量上限/分数阈值 | 无本地字段——由调用方传入（MCP 工具参数 / 直接调用），经 `rag_system.retrieve(...)` 生效 | 参数不入 config.ini；阈值**逐条过滤**（不在首个低分处截断） |
 | 元数据过滤白名单 | `core/filters.py` → 常量 `FILTERABLE_FIELDS`（`rag_system` 兼容再导出） | 允许出现在 metadata_condition 的标量字段；比较符全集见同文件 `COMPARISON_OPERATORS` |
-| 查询改写策略开关 | `config.ini` → `[retrieval] query_rewrite_strategy` | false 时恒走直接检索 |
-| 子查询最大条数 | `config.ini` → `[retrieval] max_sub_queries` | 每路召回预算 = ⌈召回量 ÷ 子问题数⌉，多路并发执行，合并后按 chunk id 去重 |
 
 ### 1b) 内部管理接口（`api/admin.py`）
 
@@ -162,7 +160,7 @@ rag-servers/
 | 报告输出目录 | `config.ini` → `[eval] report_dir` | 报告 JSON 落盘位置（默认 `logs/eval`）；重启后 `GET /api/eval/{id}` 也从这里回读 |
 | 评估集上限 | `config.ini` → `[eval] max_records` | LLM 裁判按「记录 × 指标」次数调用，防御性上限（默认 200，超限 422） |
 | ragas RunConfig | `config.ini` → `[eval] max_workers / max_retries / max_wait / timeout` | 并发协程（过高触发方舟限流）、指标任务失败重试次数、重试退避上限（秒）、整体任务超时（秒） |
-| LLM 裁判 / 语义向量 | `config.ini` → `[eval] llm_base_url / llm_model / api_key`；语义向量复用 `core/embedding_client`（`[embedding]` 豆包向量模型） | 裁判与 `[llm]` 查询改写模型解耦（当前方舟 GLM-5.2 `ep-20260831174701-9mmz8`）；base_url/api_key 留空回退复用 `[llm]` 已解析值（含 `RAG_LLM_API_KEY`/`RAG_ARK_API_KEY` 回退链）；经 `langchain_bridge.py` 适配 ragas，不引入 langchain-openai / openai SDK 调用路径 |
+| LLM 裁判 / 语义向量 | `config.ini` → `[eval] llm_base_url / llm_model / api_key`；语义向量复用 `core/embedding_client`（`[embedding]` 豆包向量模型） | 裁判与 `[llm]` 通用 LLM 客户端配置分开，缺项回退 `[llm]`（当前方舟 GLM-5.2 `ep-20260831174701-9mmz8`）；base_url/api_key 留空回退复用 `[llm]` 已解析值（含 `RAG_LLM_API_KEY`/`RAG_ARK_API_KEY` 回退链）；经 `langchain_bridge.py` 适配 ragas，不引入 langchain-openai / openai SDK 调用路径 |
 | 指标选择 | 请求体 `metrics`（缺省全四项） | 白名单：`faithfulness` / `answer_relevancy` / `context_precision` / `context_recall`；字段覆盖不全的指标整指标剔除（记入报告 meta.dropped_metrics） |
 | 检索回归评估 | 请求体 `autofill_contexts + knowledge_id + top_k` | 为缺 contexts 的记录走生产检索链路自动补全；切分/索引参数变更后重跑即可对比 context 类指标 |
 
@@ -183,7 +181,7 @@ rag-servers/
 | 本体元素集合前缀 | `config.ini` → `[ontology] collection_prefix` | 默认 `elements`；每项目独立集合名 = `{prefix}_{项目ID规范化}`（项目 ID 的 `-` → `_`），如 `elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f`；现存集合的字段 / 索引与定义或配置不一致时拒绝服务（提示删除集合重建） |
 | 本体账本集合名 | `config.ini` → `[ontology] ledger_collection_name` | 默认 `ledger`（共享，位于 `aquilair_data_rag` 库）；每项目一行（修订号、状态、快照哈希 `content_hash`、失败原因），不存快照原文；带 2 维占位向量，读操作强一致；集合生命周期与字段校验由 `pipeline/ledger.py` 基类提供 |
 | 稠密索引 / 度量 | `config.ini` → `[ontology] metric_type`（`IP` / `COSINE` / `L2`） | 稠密索引固定 `AUTOINDEX`（该度量）、稀疏固定 `SPARSE_INVERTED_INDEX + IP`、标量 `model_id`/`element_type` INVERTED；无索引家族调参项，不一致时拒绝服务 |
-| 融合策略与权重 | 沿用 `[retrieval] fusion_strategy / dense_weight / sparse_weight / rrf_k` | 本体集合与文档库共用同一组融合参数（默认 `rrf`；`OntologyStore.from_config` 统一构造） |
+| 融合策略与权重 | 沿用 `[retrieval] fusion_strategy / dense_weight / sparse_weight / rrf_k` | 由统一检索服务 `pipeline/retriever.py` 读取；本体集合与文档库共用同一组融合参数（默认 `rrf`） |
 | 检索默认条数 / 召回放大倍数 | `config.ini` → `[ontology] retrieval_k / recall_ratio` | 默认 5 / 3；召回量 = 条数 × 倍数；按融合分排序归一化后截断（无重排层，`score_source` 恒为 `fusion_normalized`，口径同 9)） |
 | 编码批大小 | `config.ini` → `[ontology] encode_batch_size` | 同步时每批送编码的元素条数，默认 64；豆包向量接口一次请求只处理一条文本（同时返回该条的稠密+稀疏向量），批内逐条并发（`[embedding] max_workers`） |
 | 平台接口超时 | `config.ini` → `[ontology] timeout_seconds` | 默认 30 |
@@ -227,13 +225,12 @@ rag-servers/
 | 递归切分分隔符 | `edu_text_spliter/edu_chinese_recursive_text_splitter.py` 内部分隔符表 | 尾部保留 `""` 字符级兜底勿删 |
 | 父子块承载结构 | `core/document_processor.py`（普通 dict：`parent_id`/`parent_content`） | 2026-12-15 起移除 LlamaIndex 中转层，父子切分逻辑与字段不变 |
 
-### 5) 查询改写 LLM（`core/llm_client.py`）
+### 5) 通用 LLM 客户端（`core/llm_client.py`，评估裁判缺省回退）
 
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
 | 服务地址 / 模型 / 温度 / 超时 | `config.ini` → `[llm] base_url / model / temperature / timeout_seconds` | OpenAI 兼容 Chat Completions |
-| API Key | `.env` → `RAG_LLM_API_KEY` | 缺失时策略选择降级直接检索（401 回退已验证） |
-| 策略选择提示词 | `core/prompts.py` → `RAGPrompts.strategy_prompt()` | HyDE/子查询/回溯模板同文件 |
+| API Key | `.env` → `RAG_LLM_API_KEY` | 缺省回退 `RAG_ARK_API_KEY`；评估裁判 `[eval]` 缺项也回退 `[llm]` 已解析 Key |
 
 ### 6) 同步与 OCR
 
@@ -266,7 +263,7 @@ rag-servers/
 | `knowledge_id` / `source` | 知识库隔离标识 | — |
 | `score_source` | 分数体系标记，见下节 | — |
 
-> 过程溯源（策略/改写文本/两路召回明细/阈值淘汰名单）目前仅有汇总日志，**尚不可查**；评估与改造方案见 `../References/检索链路可溯源性评估.md`。
+> 过程溯源（两路召回明细/阈值淘汰名单）目前仅有汇总日志，**尚不可查**；评估与改造方案见 `../References/检索链路可溯源性评估.md`。
 
 ### 9) 分数体系（检索 `records[].score`）
 
@@ -274,7 +271,7 @@ rag-servers/
 | --- | --- | --- |
 | 融合分归一化（唯一路径，无重排层） | 混合检索融合分**按本批最高分归一化**到 0~1 的相对分，仅本次请求内可比 | `fusion_normalized` |
 
-> 融合分原始尺度不满足调用方的 0~1 契约（weighted 权重和可 >1，RRF 约 1/(k+rank)），因此归一化前先按融合分排序（多路子查询拼接的候选不保证全局降序），再归一化并逐条阈值过滤。默认 `fusion_strategy=rrf`。本体检索（`search_ontology`）沿用同一口径与同一组常量。
+> 融合分原始尺度不满足调用方的 0~1 契约（weighted 权重和可 >1，RRF 约 1/(k+rank)），因此归一化前先按融合分排序，再归一化并逐条阈值过滤。默认 `fusion_strategy=rrf`。本体检索（`search_ontology`）沿用同一口径与同一组常量。
 
 ## 当前进度
 
