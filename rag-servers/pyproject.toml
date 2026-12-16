@@ -82,8 +82,9 @@ dependencies = [
     "python-dotenv>=1.0",       # .env 凭据加载
 ]
 
-# OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，edu_document_loaders/
-# edu_vlm_ocr.py），本地不依赖 rapidocr / paddle / onnxruntime。
+# OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，
+# sources/documents/edu_document_loaders/edu_vlm_ocr.py），本地不依赖
+# rapidocr / paddle / onnxruntime。
 
 [dependency-groups]
 dev = [
