@@ -12,13 +12,13 @@
 
 import pytest
 
-import core.rag_system as rag_system_module
-from core.rag_system import (
+import sources.documents.rag_system as rag_system_module
+from pipeline.retriever import SCORE_SOURCE_FUSION
+from sources.documents.rag_system import (
     GROUP_BY_PARENT_FIELD,
-    SCORE_SOURCE_FUSION,
     rag_system,
 )
-from core.vector_schema import HYBRID_OUTPUT_FIELDS
+from sources.documents.vector_schema import HYBRID_OUTPUT_FIELDS
 
 
 # ===========一、测试辅助==========

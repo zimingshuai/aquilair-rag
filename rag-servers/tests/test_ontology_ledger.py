@@ -11,7 +11,7 @@ from datetime import datetime
 import pytest
 from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 
-from ontology.ledger import (
+from sources.ontology.ledger import (
     ELEMENT_OUTPUT_FIELDS,
     MODEL_OUTPUT_FIELDS,
     ERROR_MSG_MAX_LENGTH,
@@ -20,7 +20,7 @@ from ontology.ledger import (
     ONTOLOGY_STATUS_INGESTED,
     build_ledger_fields,
 )
-from ontology.schema import build_ontology_fields
+from sources.ontology.schema import build_ontology_fields
 from ontology_ledger_fakes import (
     LEDGER_COLLECTION,
     MOCK_BASE_URL,
@@ -41,7 +41,7 @@ PROJECT_FILTER = f'model_id == "{MOCK_PROJECT_ID}"'
 
 
 def _ontology_element_schema():
-    """按 ``ontology.schema`` 字段描述构造元素集合 Schema（MilvusClient 方式）。
+    """按 ``sources.ontology.schema`` 字段描述构造元素集合 Schema（MilvusClient 方式）。
 
     Returns:
         已填齐全部定义字段的 ``CollectionSchema``。

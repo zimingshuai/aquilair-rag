@@ -7,7 +7,7 @@
 溯源字段；父块内容缺失时回退子块文本。不连 Milvus。
 """
 
-from core.searcher import searcher
+from sources.documents.searcher import searcher
 
 
 # ===========一、父块去重==========

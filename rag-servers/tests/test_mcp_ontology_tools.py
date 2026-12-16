@@ -15,7 +15,7 @@ import json
 import pytest
 
 import mcp_server
-from ontology import query_service as ontology_query_service
+from sources.ontology import query_service as ontology_query_service
 
 
 # ===========一、替身与样例==========

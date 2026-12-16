@@ -338,7 +338,7 @@ def test_autofill_contexts_uses_retrieval(monkeypatch) -> None:
             filled.append((query, knowledge_id, top_k))
             return [{"content": f"{query} 的检索片段"}]
 
-    import core.rag_system as rag_system_mod
+    import sources.documents.rag_system as rag_system_mod
 
     monkeypatch.setattr(rag_system_mod, "rag_system", _FakeRAG())
     request = _request(

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 import api.admin as admin_mod
 from api.admin import create_admin_app
-from storage.doc_ids import stable_doc_id
+from sources.documents.doc_ids import stable_doc_id
 
 
 # ===========一、测试辅助==========

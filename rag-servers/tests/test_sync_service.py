@@ -6,7 +6,7 @@
 
 import pytest
 
-import core.sync_service as sync_mod
+import sources.documents.sync_service as sync_mod
 
 
 # ===========一、删除顺序==========

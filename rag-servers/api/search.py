@@ -7,8 +7,8 @@ count, records}`` 与本体 ``{model_id, query, count, elements}``；参数非�
 400 错误信封，未预期异常 500 错误信封。
 
 职责边界：本模块只做请求体建模、鉴权依赖挂载、信封组装与异常转换；参数
-校验、值域钳制与检索调用全部委托共享检索服务（``core/query_service.py``
-与 ``ontology/query_service.py``），不复制任何校验或检索逻辑。
+校验、值域钳制与检索调用全部委托共享检索服务（``sources/documents/query_service.py``
+与 ``sources/ontology/query_service.py``），不复制任何校验或检索逻辑。
 """
 
 from collections.abc import Callable
@@ -19,8 +19,8 @@ from pydantic import BaseModel, Field
 
 from api.envelope import error, ok
 from base.create_logger import logger
-from core import query_service as knowledge_query_service
-from ontology import query_service as ontology_query_service
+from sources.documents import query_service as knowledge_query_service
+from sources.ontology import query_service as ontology_query_service
 
 
 # ===========一、请求模型==========

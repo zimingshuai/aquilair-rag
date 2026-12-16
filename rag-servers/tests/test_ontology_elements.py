@@ -9,7 +9,7 @@ import copy
 
 import pytest
 
-from ontology.elements import (
+from sources.ontology.elements import (
     ELEMENT_FIELD_KEYS,
     build_elements,
     clip_utf8,
@@ -17,13 +17,13 @@ from ontology.elements import (
     payload_hash,
     utf8_size,
 )
-from ontology.model import (
+from sources.ontology.model import (
     INDEXABLE_ELEMENT_TYPES,
     MISSING_NAME,
     SECTION_BY_TYPE,
     ModelIndex,
 )
-from ontology.schema import (
+from sources.ontology.schema import (
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
     REF_CODE_MAX_LENGTH,

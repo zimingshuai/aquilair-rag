@@ -13,9 +13,9 @@ import math
 import pytest
 from arkruntime._exceptions import ArkError
 
-import core.embedding_client as embedding_module
-from core.embedding_client import EmbeddingClient
-from core.vector_schema import DENSE_DIM
+import pipeline.embedding_client as embedding_module
+from pipeline.embedding_client import EmbeddingClient
+from pipeline.store import DENSE_DIM
 from embedding_client_fakes import FakeArk, FakeSparseValue
 
 # ===========一、测试辅助==========

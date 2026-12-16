@@ -16,11 +16,11 @@ from datetime import datetime
 
 import pytest
 
-from ontology.elements import build_elements
-from ontology.indexer import compute_snapshot_hash
-from ontology.ledger import ONTOLOGY_STATUS_INGESTED
-from ontology.model import INDEXABLE_ELEMENT_TYPES, ModelIndex
-from ontology.validate import validate_model
+from sources.ontology.elements import build_elements
+from sources.ontology.indexer import compute_snapshot_hash
+from sources.ontology.ledger import ONTOLOGY_STATUS_INGESTED
+from sources.ontology.model import INDEXABLE_ELEMENT_TYPES, ModelIndex
+from sources.ontology.validate import validate_model
 from ontology_fixtures import make_entity, make_model, make_relation, sample_model
 from ontology_indexer_fakes import (
     EXPECTED_INGEST_SEQUENCE,

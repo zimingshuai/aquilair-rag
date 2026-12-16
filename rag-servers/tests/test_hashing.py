@@ -12,9 +12,9 @@
 import hashlib
 
 from base.hashing import chunk_text_hash, sha1_file, sha1_hex
-from core.sync_service import SyncService
-from core.vector_schema import chunk_content_hash
-from storage.minio_client import MinioClient
+from sources.documents.sync_service import SyncService
+from sources.documents.vector_schema import chunk_content_hash
+from sources.documents.minio_client import MinioClient
 
 
 # ===========一、已知常量校验==========

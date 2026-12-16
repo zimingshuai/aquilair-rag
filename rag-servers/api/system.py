@@ -6,7 +6,7 @@
 汇总文档总数与各状态计数。
 
 职责边界：本模块只读取与组装总览视图，不修改任何存储；Milvus 摘要经
-``MilvusClient`` 只读查询，文档统计委托 ``storage.document_ledger``
+``MilvusClient`` 只读查询，文档统计委托 ``sources.documents.document_ledger``
 （``list_knowledge_bases`` + ``get_documents_by_kb``）。连接/查询失败记录
 中文定界日志并返回 500 信封，不吞异常返回半截数据。
 """
@@ -21,8 +21,8 @@ from pymilvus import DataType, MilvusClient
 from api.envelope import error, ok
 from base.config import Config
 from base.create_logger import logger
-from ontology.config import OntologyConfig
-from storage.document_ledger import document_ledger
+from sources.ontology.config import OntologyConfig
+from sources.documents.document_ledger import document_ledger
 
 
 # ===========一、模块常量==========

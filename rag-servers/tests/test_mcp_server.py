@@ -15,7 +15,7 @@ from datetime import datetime
 import pytest
 
 import mcp_server
-from core import query_service as query_service_mod
+from sources.documents import query_service as query_service_mod
 
 
 # ===========一、测试辅助==========

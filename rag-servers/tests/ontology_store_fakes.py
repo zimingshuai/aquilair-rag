@@ -14,14 +14,14 @@ import copy
 
 from pymilvus import DataType
 
-from ontology.schema import (
+from sources.ontology.schema import (
     DEFINITION_FIELDS,
     SCALAR_INDEXED_FIELDS,
     SCALAR_INDEX_TYPE,
     build_ontology_fields,
     project_collection_name,
 )
-from ontology.store import OntologyStore
+from sources.ontology.store import OntologyStore
 
 
 # ===========一、共享常量==========

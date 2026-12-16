@@ -11,7 +11,7 @@
 
 import pytest
 
-from core.filters import (
+from pipeline.filters import (
     COMPARISON_OPERATORS,
     FILTERABLE_FIELDS,
     build_expr,

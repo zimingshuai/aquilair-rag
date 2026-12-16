@@ -52,7 +52,7 @@ def _autofill_contexts(
     if not knowledge_id:
         raise EvalFailure("autofill_contexts=true 需要同时提供 knowledge_id")
     # 延迟导入：检索编排单例的装配成本只在评估时支付。
-    from core.rag_system import rag_system
+    from sources.documents.rag_system import rag_system
 
     filled = 0
     for record in records:
@@ -91,7 +91,7 @@ def _run_ragas(dataset_rows: dict[str, list], metric_names: list[str]) -> list[d
     from ragas.run_config import RunConfig
 
     from rag_evaluate.langchain_bridge import RagasChatModel, RagasEmbeddings
-    from core.llm_client import LLMClient
+    from pipeline.llm_client import LLMClient
 
     conf = Config()
     # judge_llm：评估裁判专用客户端（[eval] llm_* 段，缺省回退 [llm]），

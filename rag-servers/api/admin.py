@@ -7,12 +7,12 @@
 实际变更。
 
 职责边界：本模块只做鉴权、参数校验、信封组装与编排委托——入库与重建
-的唯一写入链路仍是 ``core/sync_service``（含 §5.4 入库前幂等清理与单
-文档失败隔离），本体元数据同步的唯一写入链路是 ``ontology/indexer.py``
+的唯一写入链路仍是 ``sources/documents/sync_service``（含 §5.4 入库前幂等清理与单
+文档失败隔离），本体元数据同步的唯一写入链路是 ``sources/ontology/indexer.py``
 （拉取→校验→编码→写 Milvus→写账本），文档库账本读写归
-``storage/document_ledger``（Milvus 文档账本），本体账本归
-``ontology/ledger``，对象存储归 ``storage/minio_client``，向量清理归
-``core/vector_store``。管理接口不复制任何写入逻辑，只把变更意图投递到
+``sources/documents/document_ledger``（Milvus 文档账本），本体账本归
+``sources/ontology/ledger``，对象存储归 ``sources/documents/minio_client``，向量清理归
+``sources/documents/vector_store``。管理接口不复制任何写入逻辑，只把变更意图投递到
 既有链路。
 
 端点一览（§8.2 + 运维补充）：
@@ -37,7 +37,7 @@
 鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
 ``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
 创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索服务经共享模块 ``core/query_service.py`` 与 ``ontology/query_service.py``
+（检索服务经共享模块 ``sources/documents/query_service.py`` 与 ``sources/ontology/query_service.py``
 提供，MCP 工具与 admin HTTP 检索端点 ``POST /api/search/*`` 共用同一实现）。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
@@ -80,12 +80,12 @@ from api.search import create_search_router
 from api.system import create_system_router
 from base.config import Config
 from base.create_logger import logger
-from core.sync_service import sync_service
-from core.vector_store import vector_store
+from sources.documents.sync_service import sync_service
+from sources.documents.vector_store import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
-from storage.doc_ids import stable_doc_id
-from storage.document_ledger import document_ledger
-from storage.minio_client import minio_client
+from sources.documents.doc_ids import stable_doc_id
+from sources.documents.document_ledger import document_ledger
+from sources.documents.minio_client import minio_client
 
 
 # ===========一、模块常量==========
