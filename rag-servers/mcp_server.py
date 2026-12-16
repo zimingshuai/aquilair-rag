@@ -12,7 +12,8 @@ Claude Desktop 等）。
 ``project_id`` 参数指定其他已配置项目；元素集合按项目物理隔离）。
 本体只入库规则、动作、函数三类
 （``[ontology] indexed_element_types``），语义检索是唯一检索方式，
-records 已含可读全文与完整定义；元素精确列举与单元素详情归管理端点
+records 返回 ``payload`` 完整定义与 ``name``/``ref_code``/``element_type``
+等标识字段；元素精确列举与单元素详情归管理端点
 （运维用，不暴露给 LLM）。
 
 依据 volcengine-mcp-server 调研 §4/§5 的行动项实现：与 ``rag_system``
@@ -84,8 +85,8 @@ mcp = MCPServer(
         "了解库内文档与入库状态。"
         "另收录本体管理平台工作区模型中的规则、动作、函数三类定义，"
         "适用于「有哪些动作/函数、它们做什么、入参与调用关系是什么」"
-        "类问题。search_ontology 语义检索三类元素（带相关度、可读全文"
-        "与完整定义）；本体检索只查单个本体项目，缺省查默认项目 "
+        "类问题。search_ontology 语义检索三类元素（带相关度、"
+        "``payload`` 完整定义与标识字段）；本体检索只查单个本体项目，缺省查默认项目 "
         f"{ontology_config.DEFAULT_PROJECT_ID}，可用 project_id 指定"
         f"其他项目（可选：{','.join(ontology_config.PROJECT_IDS)}）。"
     ),
@@ -294,7 +295,7 @@ def _search_ontology_impl(
     Returns:
         ``{model_id, query, count, elements}``；model_id 为指定的项目或
         默认项目（未指定时），elements 为本体元素 records（含 score/
-        score_source/model_id/content/payload）。
+        score_source/model_id/payload）。
     """
     if not query or not query.strip():
         return {"error": "query 不能为空"}
@@ -398,7 +399,8 @@ def search_ontology(
     收录本体管理平台工作区模型中的规则、动作、函数三类定义（实体、
     属性、关系不入本库）。当需要了解「有哪些动作 / 函数、它们做什么、
     入参是什么、调用了什么」或「某条规则的触发与执行逻辑」时调用；
-    返回带 0~1 相关度、可读全文与完整结构化定义的元素。
+    返回带 0~1 相关度、``payload`` 完整定义与 ``name``/``ref_code``/
+    ``element_type`` 等标识字段的元素。
     score_threshold 过高会过滤掉全部结果，默认 0 即可。
 
     Args:

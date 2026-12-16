@@ -10,7 +10,6 @@ from pymilvus import DataType, MilvusClient
 
 from core.vector_schema import DENSE_DIM
 from ontology.schema import (
-    CONTENT_MAX_LENGTH,
     DEFINITION_FIELDS,
     ELEMENT_TYPE_MAX_LENGTH,
     ELEMENT_TYPES,
@@ -40,7 +39,6 @@ EXPECTED_FIELDS = [
     ("model_id", DataType.VARCHAR),
     ("parent_id", DataType.VARCHAR),
     ("search_text", DataType.VARCHAR),
-    ("content", DataType.VARCHAR),
     ("payload", DataType.JSON),
     ("content_hash", DataType.VARCHAR),
     ("timestamp", DataType.INT64),
@@ -54,7 +52,6 @@ EXPECTED_VARCHAR_LENGTHS = {
     "model_id": MODEL_ID_MAX_LENGTH,
     "parent_id": ID_MAX_LENGTH,
     "search_text": SEARCH_TEXT_MAX_LENGTH,
-    "content": CONTENT_MAX_LENGTH,
     "content_hash": HASH_MAX_LENGTH,
 }
 
@@ -70,7 +67,7 @@ def _fields_by_name() -> dict:
 
 
 def test_field_names_and_order_match_spec() -> None:
-    """验证字段名与顺序与规格表格完全一致（14 个字段）。
+    """验证字段名与顺序与规格表格完全一致（13 个字段）。
 
     Returns:
         None；断言失败时由 pytest 报告不一致的字段或顺序。

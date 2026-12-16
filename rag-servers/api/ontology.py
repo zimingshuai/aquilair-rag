@@ -47,7 +47,7 @@ MAX_LIST_LIMIT = 200
 # DEFAULT_LIST_LIMIT：元素列举默认返回条数。
 DEFAULT_LIST_LIMIT = 50
 # LIST_ELEMENT_FIELDS：元素列举返回的精简字段——model_id 标注来源项目
-# （多项目部署下区分来源），可读全文与结构化载荷走详情端点获取，
+# （多项目部署下区分来源），结构化载荷走详情端点获取，
 # 避免列表响应过大。
 LIST_ELEMENT_FIELDS = (
     "id",
@@ -266,7 +266,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                     if needle in str(item.get("name") or "").lower()
                     or needle in str(item.get("ref_code") or "").lower()
                 ]
-            #   3. 截断到条数上限并裁剪为精简字段（列表不带全文与载荷）。
+            #   3. 截断到条数上限并裁剪为精简字段（列表不带载荷）。
             trimmed = elements[:limit]
             summary = [
                 {field: item[field] for field in LIST_ELEMENT_FIELDS}
@@ -297,7 +297,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 未提供时跨全部配置项目查询，引用码命中多个项目时 400
                 （消息列出命中的项目，需带 project_id 重试）。
         Returns:
-            成功信封携带完整账本行（含可读全文与结构化载荷）；不存在
+            成功信封携带完整账本行（含结构化载荷）；不存在
             404；引用码歧义或参数非法 400；账本查询失败 500。
         """
         if project_id is not None and project_id not in ontology_config.PROJECT_IDS:

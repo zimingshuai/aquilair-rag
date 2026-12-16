@@ -29,7 +29,7 @@ MOCK_DENSE = [0.1, 0.2]
 MOCK_SPARSE = {7: 0.3}
 # RECORD_FIELDS：search 返回记录的字段契约。
 RECORD_FIELDS = {"element_id", "model_id", "element_type", "ref_code", "name", "enabled",
-                 "parent_id", "score", "score_source", "content", "payload"}
+                 "parent_id", "score", "score_source", "payload"}
 
 
 # ===========二、替身与辅助==========
@@ -137,7 +137,7 @@ def _hit(element_id, score, element_type="action", enabled=True) -> dict:
             "element_type": element_type,
             "ref_code": f"ref_{element_id}", "name": f"元素_{element_id}",
             "enabled": enabled, "model_id": MOCK_PROJECT_ID,
-            "parent_id": element_id, "content": f"内容_{element_id}",
+            "parent_id": element_id,
             "payload": {"ref": element_id}, "content_hash": f"hash_{element_id}",
         },
     }
@@ -440,7 +440,6 @@ def test_record_field_contract(tmp_path) -> None:
     assert records[0]["name"] == "元素_act_a"
     assert records[0]["enabled"] is True
     assert records[0]["parent_id"] == "act_a"
-    assert records[0]["content"] == "内容_act_a"
     assert records[0]["payload"] == {"ref": "act_a"}
 
 
@@ -469,7 +468,7 @@ def test_list_elements_passes_args_and_trims_fields(tmp_path) -> None:
     expected = {"id": "a1", "model_id": MOCK_PROJECT_ID, "element_type": "action",
                 "ref_code": "ACT_A", "name": "动作A", "enabled": True, "parent_id": "a1"}
     store = FakeStore()
-    ledger = FakeLedger(rows=[dict(expected, content="多余字段", payload={"x": 1})])
+    ledger = FakeLedger(rows=[dict(expected, search_text="多余字段", payload={"x": 1})])
     items = _retriever(tmp_path, store=store, ledger=ledger).list_elements(
         element_type="action", include_disabled=True
     )

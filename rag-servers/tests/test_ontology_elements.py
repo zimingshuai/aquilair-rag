@@ -10,7 +10,6 @@ import copy
 import pytest
 
 from ontology.elements import (
-    CONTENT_TRUNCATION_MARK,
     ELEMENT_FIELD_KEYS,
     build_elements,
     clip_utf8,
@@ -25,7 +24,6 @@ from ontology.model import (
     ModelIndex,
 )
 from ontology.schema import (
-    CONTENT_MAX_LENGTH,
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
     REF_CODE_MAX_LENGTH,
@@ -81,7 +79,7 @@ def test_build_elements_only_configured_types() -> None:
 
 
 def test_element_output_contract() -> None:
-    """契约：恰好 11 个固定键、类型正确、model_id 正确、id 全列表唯一。"""
+    """契约：恰好 10 个固定键、类型正确、model_id 正确、id 全列表唯一。"""
     elements = _build(sample_model())
     ids = []
     for element in elements:
@@ -93,7 +91,6 @@ def test_element_output_contract() -> None:
         assert isinstance(element["enabled"], bool)
         assert isinstance(element["parent_id"], str)
         assert isinstance(element["search_text"], str) and element["search_text"]
-        assert isinstance(element["content"], str) and element["content"]
         assert isinstance(element["payload"], dict) and set(element["payload"]) == {"definition", "derived"}
         assert isinstance(element["content_hash"], str) and len(element["content_hash"]) == 64
         ids.append(element["id"])
@@ -267,14 +264,11 @@ def test_missing_ref_code_raises_value_error() -> None:
     assert "函数" in str(exc_info.value) and "refCode" in str(exc_info.value)
 
 
-def test_long_search_text_and_content_truncated() -> None:
-    """search_text / content 超限被截断：截断后不超限，content 带截断标记。"""
-    rule = make_rule("RULE_BIG", "大规则", description="描" * 30000)  # 描述 9 万字节，两类文本均超限
+def test_long_search_text_truncated() -> None:
+    """search_text 超限被截断到 UTF-8 字节上限以内。"""
+    rule = make_rule("RULE_BIG", "大规则", description="描" * 30000)  # 描述 9 万字节，检索文本超限
     target = _build(make_model(entities=[], relations=[], rules=[rule]))[0]
     assert utf8_size(target["search_text"]) <= SEARCH_TEXT_MAX_LENGTH
-    assert utf8_size(target["content"]) <= CONTENT_MAX_LENGTH
-    assert target["content"].startswith("# 规则：大规则")
-    assert target["content"].endswith(CONTENT_TRUNCATION_MARK)
     # 未超限的元素不受影响
     normal = _build(make_model(entities=[], relations=[], rules=[make_rule("RULE_OK", "正常规则")]))[0]
-    assert CONTENT_TRUNCATION_MARK not in normal["content"]
+    assert utf8_size(normal["search_text"]) <= SEARCH_TEXT_MAX_LENGTH

@@ -197,7 +197,7 @@ def test_contract_violation_marks_failed_and_raises(tmp_path) -> None:
 # ===========三、元素契约校验==========
 # ELEMENT_CONTRACT_CASES：元素契约违规用例（消息关键词 -> 违规元素列表）。
 ELEMENT_CONTRACT_CASES = [
-    ("缺少必需键", [_without_key(_element("a"), "content")]),
+    ("缺少必需键", [_without_key(_element("a"), "name")]),
     ("id 必须为非空字符串", [_element("a", id="   ")]),
     (
         "id 重复",

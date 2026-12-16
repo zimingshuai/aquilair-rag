@@ -84,7 +84,6 @@ ELEMENT_OUTPUT_FIELDS = (
     "enabled",
     "parent_id",
     "search_text",
-    "content",
     "payload",
     "content_hash",
     "timestamp",

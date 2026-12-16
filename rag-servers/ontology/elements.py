@@ -4,8 +4,8 @@
 与入库元素类型集合 ``indexed_types``。
 主要 Output：``build_elements`` 产出的元素 dict 列表——每个单元含 id /
 model_id / element_type / ref_code / name / enabled / parent_id /
-search_text / content / payload / content_hash 十一个固定键，供同步
-编排写入 Milvus 本体元数据集合。
+search_text / payload / content_hash 十个固定键，供同步编排写入
+Milvus 本体元数据集合。
 
 单元契约要点：
 - 只构建 ``indexed_types`` 内的类型（从模型对应段取，段名见
@@ -14,7 +14,7 @@ search_text / content / payload / content_hash 十一个固定键，供同步
 - ``payload``：由 ``ontology.element_payload`` 构建（definition 剔除全部
   ``position`` 键 + derived 反向关联），``content_hash`` 为其内容摘要；
 - 标识字段（id / ref_code / name）超长直接抛 ValueError（不截断），
-  ``search_text`` / ``content`` 超长按 UTF-8 字节截断并记录中文警告日志。
+  ``search_text`` 超长按 UTF-8 字节截断并记录中文警告日志。
 """
 
 from base.create_logger import logger
@@ -22,24 +22,20 @@ from ontology.element_payload import build_payload, payload_hash
 from ontology.flatten import (
     TYPE_LABELS,
     name_text,
-    render_content,
     render_search_text,
 )
 from ontology.model import INDEXABLE_ELEMENT_TYPES, REF_KEY, SECTION_BY_TYPE, ModelIndex
 from ontology.schema import (
-    CONTENT_MAX_LENGTH,
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
     REF_CODE_MAX_LENGTH,
     SEARCH_TEXT_MAX_LENGTH,
 )
 
-# CONTENT_TRUNCATION_MARK：content 截断后追加在末尾的说明行。
-CONTENT_TRUNCATION_MARK = "…[可读全文超长已截断，完整定义见 payload]"
-# ELEMENT_FIELD_KEYS：元素 dict 的 11 个固定键（下游同步编排的消费契约）。
+# ELEMENT_FIELD_KEYS：元素 dict 的 10 个固定键（下游同步编排的消费契约）。
 ELEMENT_FIELD_KEYS = (
     "id", "model_id", "element_type", "ref_code", "name", "enabled",
-    "parent_id", "search_text", "content", "payload", "content_hash",
+    "parent_id", "search_text", "payload", "content_hash",
 )
 
 
@@ -120,24 +116,6 @@ def _clip_search_text(search_text: str, label: str) -> str:
     return clip_utf8(search_text, SEARCH_TEXT_MAX_LENGTH)
 
 
-def _clip_content(content: str, label: str) -> str:
-    """可读全文超限时截断并追加截断标记行，保证追加后仍不超过上限。
-
-    Args:
-        content: 原始可读全文。
-        label: 元素定位文本（日志定位用）。
-    Returns:
-        截断（必要时追加截断标记）后的可读全文。
-    """
-    size = utf8_size(content)
-    if size <= CONTENT_MAX_LENGTH:
-        return content
-    mark_size = utf8_size(CONTENT_TRUNCATION_MARK) + 1  # +1 为标记前的换行符
-    logger.warning("====可读全文超长已截断==: %s，实际 %d 字节，上限 %d 字节", label, size, CONTENT_MAX_LENGTH)
-    clipped = clip_utf8(content, CONTENT_MAX_LENGTH - mark_size)
-    return f"{clipped}\n{CONTENT_TRUNCATION_MARK}"
-
-
 def _enabled_value(definition: dict) -> bool:
     """启用口径：仅严格 False 视为停用（缺失、非布尔值均视为启用）。
 
@@ -151,7 +129,7 @@ def _enabled_value(definition: dict) -> bool:
 
 # ===========三、单元组装==========
 def _build_element(model: ModelIndex, element_type: str, definition: dict) -> dict:
-    """组装单个检索单元 dict（11 个固定键，含长度校验与截断处理）。
+    """组装单个检索单元 dict（10 个固定键，含长度校验与截断处理）。
 
     Args:
         model: 工作区模型索引。
@@ -173,15 +151,14 @@ def _build_element(model: ModelIndex, element_type: str, definition: dict) -> di
     _ensure_identity_length(label, "id", id_value, ID_MAX_LENGTH)
     _ensure_identity_length(label, "ref_code", ref, REF_CODE_MAX_LENGTH)
     _ensure_identity_length(label, "name", name, NAME_MAX_LENGTH)
-    #   2. 渲染全文与检索文本（超限走截断 + 警告日志）
+    #   2. 渲染编码文本（超限走截断 + 警告日志）
     search_text = _clip_search_text(render_search_text(definition, element_type, model), label)
-    content = _clip_content(render_content(definition, element_type, model), label)
     #   3. 载荷与哈希（definition 剔除全部 position 键，见 ontology.element_payload）
     payload = build_payload(element_type, definition, model)
     return {
         "id": id_value, "model_id": model.model_id, "element_type": element_type, "ref_code": ref,
         "name": name, "enabled": _enabled_value(definition), "parent_id": id_value,
-        "search_text": search_text, "content": content, "payload": payload,
+        "search_text": search_text, "payload": payload,
         "content_hash": payload_hash(payload),
     }
 
@@ -198,7 +175,7 @@ def build_elements(model: ModelIndex, indexed_types: tuple[str, ...]) -> list[di
         model: 已建好索引的工作区模型（ontology.model.ModelIndex）。
         indexed_types: 入库元素类型集合（须属于 ``INDEXABLE_ELEMENT_TYPES``）。
     Returns:
-        元素 dict 列表（键固定为 ELEMENT_FIELD_KEYS 的 11 键）。
+        元素 dict 列表（键固定为 ELEMENT_FIELD_KEYS 的 10 键）。
     Raises:
         ValueError: indexed_types 含不可入库类型，或某元素缺少有效
             refCode、id / ref_code / name 超长。
@@ -306,5 +283,3 @@ if __name__ == "__main__":
         print(f"[{element['element_type']}] {element['id']}（启用：{element['enabled']}，哈希前 8 位：{hash_head}）")
         print("--- search_text ---")
         print(element["search_text"])
-        print("--- content ---")
-        print(element["content"])

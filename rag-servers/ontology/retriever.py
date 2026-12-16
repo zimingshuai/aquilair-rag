@@ -111,7 +111,7 @@ class OntologyRetriever:
         Returns:
             records 列表，每项含 ``element_id``/``element_type``/``ref_code``/
             ``model_id``（来源项目 = 目标项目）/``name``/``enabled``/
-            ``parent_id``/``score``/``score_source``/``content``/``payload``，
+            ``parent_id``/``score``/``score_source``/``payload``，
             按分数降序。
         Raises:
             ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
@@ -377,7 +377,6 @@ class OntologyRetriever:
                     "parent_id": entity.get("parent_id", ""),
                     "score": round(score, 4),
                     "score_source": SCORE_SOURCE_FUSION,
-                    "content": entity.get("content", ""),
                     "payload": entity.get("payload") or {},
                 }
             )

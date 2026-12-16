@@ -41,9 +41,6 @@ ELEMENT_TYPE_MAX_LENGTH = 16
 MODEL_ID_MAX_LENGTH = 64
 # SEARCH_TEXT_MAX_LENGTH：送编码检索文本 search_text 的长度上限（UTF-8 字节）。
 SEARCH_TEXT_MAX_LENGTH = 32768
-# CONTENT_MAX_LENGTH：返回与重排用可读全文 content 的长度上限
-# （UTF-8 字节；65535 为 Milvus VARCHAR 的上限）。
-CONTENT_MAX_LENGTH = 65535
 # HASH_MAX_LENGTH：载荷哈希 content_hash 的长度上限（十六进制摘要文本）。
 HASH_MAX_LENGTH = 64
 
@@ -96,7 +93,6 @@ ONTOLOGY_OUTPUT_FIELDS = [
     "enabled",
     "model_id",
     "parent_id",
-    "content",
     "payload",
     "content_hash",
 ]
@@ -112,7 +108,6 @@ DEFINITION_FIELDS = (
     "model_id",
     "parent_id",
     "search_text",
-    "content",
     "payload",
     "content_hash",
 )
@@ -127,7 +122,7 @@ def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
     ``schema.add_field(...)`` 逐个构造，字段名/类型/长度保持契约不变。
 
     Returns:
-        字段描述列表（14 个，顺序即建表顺序）。各字段含义：
+        字段描述列表（13 个，顺序即建表顺序）。各字段含义：
         - ``id``：元素主键 ``<项目ID>:<元素类型>:<引用码>``；
         - ``dense_vector``：检索文本的稠密向量（维度 ``DENSE_DIM``）；
         - ``sparse_vector``：检索文本的稀疏向量；
@@ -138,7 +133,6 @@ def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
         - ``model_id``：所属本体项目 ID；
         - ``parent_id``：父元素主键（属性 → 所属实体；其余等于自身 id）；
         - ``search_text``：送编码的检索文本；
-        - ``content``：返回与重排用的可读全文；
         - ``payload``：结构化载荷（元素定义 + 派生关联信息，JSON）；
         - ``content_hash``：载荷哈希（变更检测）；
         - ``timestamp``：写入时间戳（Unix 秒）。
@@ -154,7 +148,6 @@ def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
         ("model_id", DataType.VARCHAR, {"max_length": MODEL_ID_MAX_LENGTH}),
         ("parent_id", DataType.VARCHAR, {"max_length": ID_MAX_LENGTH}),
         ("search_text", DataType.VARCHAR, {"max_length": SEARCH_TEXT_MAX_LENGTH}),
-        ("content", DataType.VARCHAR, {"max_length": CONTENT_MAX_LENGTH}),
         ("payload", DataType.JSON, {}),
         ("content_hash", DataType.VARCHAR, {"max_length": HASH_MAX_LENGTH}),
         ("timestamp", DataType.INT64, {}),

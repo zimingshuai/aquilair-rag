@@ -326,7 +326,6 @@ def _element(element_id, element_type="action", model_id=MOCK_PROJECT_ID, **over
         "enabled": True,
         "parent_id": f"{model_id}:{element_type}:{element_id}",
         "search_text": f"检索文本_{element_id}",
-        "content": f"内容_{element_id}",
         "payload": {"ref": element_id},
         "content_hash": f"hash_{element_id}",
     }

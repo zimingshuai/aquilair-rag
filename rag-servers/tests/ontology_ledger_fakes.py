@@ -424,7 +424,7 @@ def build_element_row(element_id: str, **overrides) -> dict:
         element_id: 元素 ID（主键，同时派生默认值）。
         **overrides: 字段覆盖值。
     Returns:
-        元素行字典（含检索文本、全文、载荷与时间戳）。
+        元素行字典（含检索文本、载荷与时间戳）。
     """
     row = {
         "id": element_id,
@@ -435,7 +435,6 @@ def build_element_row(element_id: str, **overrides) -> dict:
         "enabled": True,
         "parent_id": element_id,
         "search_text": f"检索文本_{element_id}",
-        "content": f"可读全文_{element_id}",
         "payload": {"ref": element_id},
         "content_hash": f"hash_{element_id}",
         "timestamp": 1700000000,

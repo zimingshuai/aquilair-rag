@@ -193,7 +193,7 @@ def _model_row(**overrides) -> dict:
 
 
 def _element_row(ref_code: str, **overrides) -> dict:
-    """构造一份元素账本行（含列表端点不返回的全文与载荷字段）。
+    """构造一份元素账本行（含列表端点不返回的载荷字段）。
 
     Args:
         ref_code: 平台引用标识。
@@ -210,7 +210,6 @@ def _element_row(ref_code: str, **overrides) -> dict:
         "enabled": True,
         "parent_id": f"model:{ref_code}",
         "search_text": "检索文本",
-        "content": "可读全文",
         "payload": {"refCode": ref_code},
         "content_hash": "hash-element",
     } | overrides

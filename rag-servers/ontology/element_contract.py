@@ -24,12 +24,11 @@ REQUIRED_ELEMENT_KEYS = (
     "enabled",
     "parent_id",
     "search_text",
-    "content",
     "payload",
     "content_hash",
 )
 # STRING_ELEMENT_KEYS：契约上必须为字符串的元素字段（id 单独要求非空）。
-STRING_ELEMENT_KEYS = ("name", "parent_id", "search_text", "content", "content_hash")
+STRING_ELEMENT_KEYS = ("name", "parent_id", "search_text", "content_hash")
 
 
 # ===========二、契约校验==========
