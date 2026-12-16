@@ -19,7 +19,7 @@ import pytest
 from ontology.elements import build_elements
 from ontology.indexer import compute_snapshot_hash
 from ontology.ledger import ONTOLOGY_STATUS_INGESTED
-from ontology.model import ModelIndex
+from ontology.model import INDEXABLE_ELEMENT_TYPES, ModelIndex
 from ontology.validate import validate_model
 from ontology_fixtures import make_entity, make_model, make_relation, sample_model
 from ontology_indexer_fakes import (
@@ -55,9 +55,10 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
     result = indexer.sync()
     #   1. 调用序列：fetch → get_model → builder → ensure → 编码两批 → 删旧 → 写入 → 记账。
     assert call_log == EXPECTED_INGEST_SEQUENCE
-    #   2. 单元化入参：模型索引携带拉取的原始数据与项目 ID。
+    #   2. 单元化入参：模型索引携带拉取的原始数据与项目 ID，类型集合为配置值。
     assert stack.received_model.data is data
     assert stack.received_model.model_id == MOCK_PROJECT_ID
+    assert stack.received_indexed_types == INDEXABLE_ELEMENT_TYPES
     #   3. 分批编码：批大小 2，第二批 1 条。
     assert stack.batches == [
         [elements[0]["search_text"], elements[1]["search_text"]],
@@ -138,34 +139,34 @@ def test_sync_returns_validation_warnings(tmp_path) -> None:
     assert len(stack.replaced) == 1
 
 
-# ===========二、按入库类型过滤==========
+# ===========二、入库类型驱动单元化==========
 def test_sync_keeps_only_indexed_types(tmp_path) -> None:
-    """验证七类元素模型只入库 rule/action/function：写入行、账本计数与编码一致。
+    """验证同步只单元化并入库 rule/action/function：写入行、账本计数与编码一致。
 
-    单元化产物含实体、属性、关系、算法（未入库类型），同步链路应排除
-    它们：Milvus 行、编码批次与统计字典都只反映选中类型。
+    单元化器按传入的入库类型只构建三类元素：Milvus 行、编码批次与统计
+    字典都只反映选中类型（实体 / 属性 / 关系 / 算法不生成单元）。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；未入库类型混进写入行或统计口径不符即失败。
+        None；未入库类型混进写入行、编码或统计口径不符即失败。
     """
     data = sample_model()  # 七类元素齐备的正向样例
-    # all_elements：真实单元化产物（2 实体 + 6 属性 + 1 关系 + 2 规则 +
-    # 2 动作 + 1 函数 + 1 算法 = 15 个单元）。
-    all_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID))
-    assert len(all_elements) == 15  # 前置：夹具确实覆盖七类
+    # all_elements：按入库类型构建的真实单元化产物（2 规则 + 2 动作 + 1 函数 = 5 个单元）。
+    all_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID), INDEXABLE_ELEMENT_TYPES)
+    assert len(all_elements) == 5  # 前置：只含入库三类
     stack, indexer = _make(tmp_path, FakeStack(data=data, elements=all_elements))
     result = indexer.sync()
+    assert stack.received_indexed_types == INDEXABLE_ELEMENT_TYPES
     #   1. Milvus 行：只含入库类型（id 形如 <项目>:<类型>:<引用码>）。
     inserted_types = {row["element_type"] for row in stack.inserted_rows}
     assert inserted_types == {"rule", "action", "function"}
     assert len(stack.inserted_rows) == 5
-    #   2. 编码批次：只送选中元素的检索文本（5 条、批大小 2 → 2+2+1）。
+    #   2. 编码批次：全部元素的检索文本（5 条、批大小 2 → 2+2+1）。
     encoded = [text for batch in stack.batches for text in batch]
-    expected = [e["search_text"] for e in all_elements if e["element_type"] in ("rule", "action", "function")]
+    expected = [e["search_text"] for e in all_elements]
     assert encoded == expected
-    #   3. 账本行：element_count 只计入库元素。
+    #   3. 账本行：element_count 计入库元素。
     assert stack.replaced[0]["element_count"] == 5
     #   4. 统计字典：分类型计数与实际入库集合一致。
     per_project = result["projects"][MOCK_PROJECT_ID]
@@ -174,28 +175,29 @@ def test_sync_keeps_only_indexed_types(tmp_path) -> None:
 
 
 def test_sync_injected_indexed_types_override_config(tmp_path) -> None:
-    """验证注入的 indexed_element_types 覆盖配置值（定向同步用）。
+    """验证注入的 indexed_element_types 覆盖配置值并传入单元化器（定向同步用）。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；覆盖未生效或统计不符即失败。
+        None；覆盖未生效、未传入单元化器或统计不符即失败。
     """
     data = sample_model()
-    all_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID))
+    rule_elements = build_elements(ModelIndex(data, MOCK_PROJECT_ID), ("rule",))
     stack, indexer = _make(
         tmp_path,
-        FakeStack(data=data, elements=all_elements),
+        FakeStack(data=data, elements=rule_elements),
         indexed_element_types=("rule",),
     )
     result = indexer.sync()
+    assert stack.received_indexed_types == ("rule",)
     assert {row["element_type"] for row in stack.inserted_rows} == {"rule"}
     assert stack.replaced[0]["element_count"] == 2
     assert result["projects"][MOCK_PROJECT_ID]["counts_by_type"] == {"rule": 2}
 
 
 def test_sync_unknown_element_type_rejected(tmp_path) -> None:
-    """验证七类全集之外的异常类型在过滤即拒绝：mark_failed 后原样抛出。
+    """验证元素契约校验拒绝七类全集之外的异常类型：mark_failed 后原样抛出。
 
     单元化产物出现未知类型属单元化缺陷，不允许静默吞掉。
 

@@ -1,14 +1,16 @@
-"""本体检索单元构建：把工作区模型的七类元素转为可检索的单元 dict。
+"""本体检索单元构建：把指定入库类型的工作区元素转为可检索的单元 dict。
 
-主要 Input：:class:`ontology.model.ModelIndex`（已建好引用索引的工作区模型）。
+主要 Input：:class:`ontology.model.ModelIndex`（已建好引用索引的工作区模型）
+与入库元素类型集合 ``indexed_types``。
 主要 Output：``build_elements`` 产出的元素 dict 列表——每个单元含 id /
 model_id / element_type / ref_code / name / enabled / parent_id /
 search_text / content / payload / content_hash 十一个固定键，供同步
 编排写入 Milvus 本体元数据集合。
 
 单元契约要点：
-- 顺序：实体（每个实体后紧跟它的属性）、关系、规则、动作、算法、函数；
-- ``enabled``：仅严格 False 视为停用；属性随所属实体；关系恒为 True；
+- 只构建 ``indexed_types`` 内的类型（从模型对应段取，段名见
+  ``ontology.model.SECTION_BY_TYPE``）；规则 / 动作 / 函数的 ``parent_id`` 为自身；
+- ``enabled``：仅严格 False 视为停用；
 - ``payload``：由 ``ontology.element_payload`` 构建（definition 剔除全部
   ``position`` 键 + derived 反向关联），``content_hash`` 为其内容摘要；
 - 标识字段（id / ref_code / name）超长直接抛 ValueError（不截断），
@@ -17,13 +19,13 @@ search_text / content / payload / content_hash 十一个固定键，供同步
 
 from base.create_logger import logger
 from ontology.element_payload import build_payload, payload_hash
-from ontology.element_text import (
+from ontology.flatten import (
     TYPE_LABELS,
     name_text,
-    render_element_search_text,
-    render_element_text,
+    render_content,
+    render_search_text,
 )
-from ontology.model import REF_KEY, ModelIndex
+from ontology.model import INDEXABLE_ELEMENT_TYPES, REF_KEY, SECTION_BY_TYPE, ModelIndex
 from ontology.schema import (
     CONTENT_MAX_LENGTH,
     ID_MAX_LENGTH,
@@ -70,7 +72,15 @@ def clip_utf8(text: str, max_bytes: int) -> str:
 
 
 def element_id(model_id: str, element_type: str, ref_code: str) -> str:
-    """拼装元素主键 id：``<model_id>:<element_type>:<ref_code>``。"""
+    """拼装元素主键 id：``<model_id>:<element_type>:<ref_code>``。
+
+    Args:
+        model_id: 所属本体项目 ID。
+        element_type: 元素类型。
+        ref_code: 元素稳定引用标识。
+    Returns:
+        元素主键 id 字符串。
+    """
     return f"{model_id}:{element_type}:{ref_code}"
 
 
@@ -95,7 +105,14 @@ def _ensure_identity_length(label: str, field: str, value: str, limit: int) -> N
 
 # ===========二、长度截断与启用口径==========
 def _clip_search_text(search_text: str, label: str) -> str:
-    """检索文本超限时按字节截断，并记录中文警告日志（事件名定界）。"""
+    """检索文本超限时按字节截断，并记录中文警告日志（事件名定界）。
+
+    Args:
+        search_text: 原始检索文本。
+        label: 元素定位文本（日志定位用）。
+    Returns:
+        截断后的检索文本。
+    """
     size = utf8_size(search_text)
     if size <= SEARCH_TEXT_MAX_LENGTH:
         return search_text
@@ -104,7 +121,14 @@ def _clip_search_text(search_text: str, label: str) -> str:
 
 
 def _clip_content(content: str, label: str) -> str:
-    """可读全文超限时截断并追加截断标记行，保证追加后仍不超过上限。"""
+    """可读全文超限时截断并追加截断标记行，保证追加后仍不超过上限。
+
+    Args:
+        content: 原始可读全文。
+        label: 元素定位文本（日志定位用）。
+    Returns:
+        截断（必要时追加截断标记）后的可读全文。
+    """
     size = utf8_size(content)
     if size <= CONTENT_MAX_LENGTH:
         return content
@@ -114,26 +138,25 @@ def _clip_content(content: str, label: str) -> str:
     return f"{clipped}\n{CONTENT_TRUNCATION_MARK}"
 
 
-def _enabled_value(element_type: str, definition: dict, parent: dict | None) -> bool:
-    """启用口径：仅严格 False 视为停用；属性随所属实体；关系恒为 True。"""
-    if element_type == "relation":
-        return True
-    source = parent if element_type == "property" else definition
-    return (source if isinstance(source, dict) else {}).get("enabled") is not False
+def _enabled_value(definition: dict) -> bool:
+    """启用口径：仅严格 False 视为停用（缺失、非布尔值均视为启用）。
+
+    Args:
+        definition: 元素定义 dict。
+    Returns:
+        是否启用。
+    """
+    return definition.get("enabled") is not False
 
 
 # ===========三、单元组装==========
-def _build_element(
-    model: ModelIndex, element_type: str, definition: dict, parent: dict | None = None, parent_id: str | None = None
-) -> dict:
+def _build_element(model: ModelIndex, element_type: str, definition: dict) -> dict:
     """组装单个检索单元 dict（11 个固定键，含长度校验与截断处理）。
 
     Args:
         model: 工作区模型索引。
         element_type: 元素类型。
         definition: 元素定义 dict（须含有效 refCode）。
-        parent: 属性的所属实体 dict；其余类型为 None。
-        parent_id: 属性的父单元 id；None 时 parent_id 取自身 id。
     Returns:
         元素 dict。
     Raises:
@@ -151,53 +174,42 @@ def _build_element(
     _ensure_identity_length(label, "ref_code", ref, REF_CODE_MAX_LENGTH)
     _ensure_identity_length(label, "name", name, NAME_MAX_LENGTH)
     #   2. 渲染全文与检索文本（超限走截断 + 警告日志）
-    search_text = _clip_search_text(render_element_search_text(element_type, definition, model, parent), label)
-    content = _clip_content(render_element_text(element_type, definition, model, parent), label)
+    search_text = _clip_search_text(render_search_text(definition, element_type, model), label)
+    content = _clip_content(render_content(definition, element_type, model), label)
     #   3. 载荷与哈希（definition 剔除全部 position 键，见 ontology.element_payload）
-    payload = build_payload(element_type, definition, model, parent)
+    payload = build_payload(element_type, definition, model)
     return {
         "id": id_value, "model_id": model.model_id, "element_type": element_type, "ref_code": ref,
-        "name": name, "enabled": _enabled_value(element_type, definition, parent),
-        "parent_id": parent_id if parent_id is not None else id_value, "search_text": search_text,
-        "content": content, "payload": payload, "content_hash": payload_hash(payload),
+        "name": name, "enabled": _enabled_value(definition), "parent_id": id_value,
+        "search_text": search_text, "content": content, "payload": payload,
+        "content_hash": payload_hash(payload),
     }
 
 
 # ===========四、构建入口==========
-def build_elements(model: ModelIndex) -> list[dict]:
-    """把工作区模型全部元素构建为检索单元列表。
+def build_elements(model: ModelIndex, indexed_types: tuple[str, ...]) -> list[dict]:
+    """把指定入库类型的工作区元素构建为检索单元列表。
 
-    顺序：实体（每个实体后紧跟它的属性）、关系、规则、动作、算法、函数。
-    非 dict 的段内元素由校验层（ontology.validate）拦截，此处跳过。
+    只构建 ``indexed_types`` 内的类型，按 ``indexed_types`` 的顺序从模型
+    对应段取元素；非 dict 的段内元素由校验层（ontology.validate）拦截，
+    此处跳过。
 
     Args:
         model: 已建好索引的工作区模型（ontology.model.ModelIndex）。
+        indexed_types: 入库元素类型集合（须属于 ``INDEXABLE_ELEMENT_TYPES``）。
     Returns:
         元素 dict 列表（键固定为 ELEMENT_FIELD_KEYS 的 11 键）。
     Raises:
-        ValueError: 某元素缺少有效 refCode，或 id / ref_code / name 超长。
+        ValueError: indexed_types 含不可入库类型，或某元素缺少有效
+            refCode、id / ref_code / name 超长。
     """
     elements: list[dict] = []
-    for entity in model.entities:
-        if not isinstance(entity, dict):
-            continue
-        entity_element = _build_element(model, "entity", entity)
-        elements.append(entity_element)
-        attrs = entity.get("attrs")
-        for prop in attrs if isinstance(attrs, list) else []:
-            if not isinstance(prop, dict):
-                continue
-            # 属性单元：parent 指向所属实体 dict，parent_id 指向实体单元 id
-            elements.append(
-                _build_element(model, "property", prop, parent=entity, parent_id=entity_element["id"])
+    for element_type in indexed_types:
+        section = SECTION_BY_TYPE.get(element_type)
+        if section is None:
+            raise ValueError(
+                f"不可入库的元素类型：{element_type}，可选：{list(INDEXABLE_ELEMENT_TYPES)}"
             )
-    for section, element_type in (
-        ("relations", "relation"),
-        ("rules", "rule"),
-        ("actions", "action"),
-        ("algorithms", "algorithm"),
-        ("functions", "function"),
-    ):
         for definition in getattr(model, section):
             if isinstance(definition, dict):
                 elements.append(_build_element(model, element_type, definition))
@@ -208,33 +220,16 @@ def build_elements(model: ModelIndex) -> list[dict]:
 if __name__ == "__main__":
     from ontology.model import ModelIndex
 
-    # demo_model：内联最小模型（覆盖七类元素，中文示例数据，可观察渲染与契约）。
+    # demo_model：最小模型（覆盖规则 / 动作 / 函数三类入库元素，中文示例数据）。
     demo_model = {
         "entities": [
             {
                 "refCode": "OBJ_ORDER",  # 订单实体引用标识
-                "code": "order",
                 "name": "订单",
-                "enabled": True,
-                "description": "销售订单主档",
-                "position": {"x": 10, "y": 20},  # 界面坐标（载荷中剔除）
-                "attrs": [
-                    {"refCode": "PROP_ORDER_NO", "code": "order_no", "name": "订单号", "type": "string", "isKey": True},
-                    {"refCode": "PROP_AMOUNT", "code": "amount", "name": "订单金额", "type": "double", "isDerived": True},
-                ],
-            },
-            {"refCode": "OBJ_CUSTOMER", "code": "customer", "name": "客户", "enabled": True, "attrs": []},
-        ],
-        "relations": [
-            {
-                "refCode": "REL_ORDER_CUST",  # 订单归属客户关系引用
-                "code": "order_cust",
-                "name": "归属",
-                "source": "OBJ_ORDER",
-                "target": "OBJ_CUSTOMER",
-                "cardinality": "n:1",
+                "attrs": [{"refCode": "PROP_AMOUNT", "name": "订单金额", "type": "double"}],
             }
         ],
+        "relations": [],
         "rules": [
             {  # 大额订单触发规则（条件 + 绑定动作带参数映射）
                 "refCode": "RULE_BIG_AMOUNT",
@@ -242,7 +237,9 @@ if __name__ == "__main__":
                 "name": "大额订单提醒",
                 "ruleType": "trigger",
                 "enabled": True,
+                "position": {"x": 10, "y": 20},  # 界面坐标（载荷中剔除）
                 "ruleConfig": {
+                    "tags": ["大额", "提醒"],
                     "conditions": {"items": [{"operator": ">", "rightExpression": "10000"}]},
                     "then": {
                         "actions": [
@@ -258,7 +255,7 @@ if __name__ == "__main__":
             }
         ],
         "actions": [
-            {  # 通知动作（通知 + 数据两步骤）
+            {  # 通知动作（数据 + 通知两步骤）
                 "refCode": "ACT_NOTIFY",
                 "code": "notify",
                 "name": "发送大额提醒",
@@ -267,57 +264,41 @@ if __name__ == "__main__":
                 "steps": [
                     {
                         "orderIndex": 1,
-                        "stepType": "notification",
-                        "name": "发送邮件",
-                        "notification": {"channel": "email", "content": {"type": "parameter", "name": "$amount"}},
-                    },
-                    {
-                        "orderIndex": 2,
                         "stepType": "data",
                         "name": "标记已提醒",
                         "data": {
                             "targetEntityRefCode": "OBJ_ORDER",
                             "operation": "update",
                             "fieldAssignments": [
-                                {"propertyRefCode": "PROP_ORDER_NO", "assignValue": {"value": "done"}}
+                                {"propertyRefCode": "PROP_AMOUNT", "assignValue": {"value": "done"}}
                             ],
                         },
+                    },
+                    {
+                        "orderIndex": 2,
+                        "stepType": "notification",
+                        "name": "发送邮件",
+                        "notification": {"channel": "email", "content": {"type": "parameter", "name": "$amount"}},
                     },
                 ],
             }
         ],
-        "algorithms": [
-            {
-                "refCode": "ALGO_FORECAST",
-                "code": "forecast",
-                "name": "销量预测算法",
-                "enabled": True,
-                "inputs": [{"name": "history", "type": "list", "required": True}],
-                "outputs": [{"name": "forecast", "dataType": "double"}],
-            }
-        ],
         "functions": [
-            {  # 订单审计函数（部署包属于定义信息，非密钥，照常输出）
+            {  # 订单审计函数
                 "refCode": "FUNC_AUDIT",
                 "code": "audit",
                 "name": "订单审计",
                 "status": "published",
                 "enabled": True,
                 "inputs": [{"name": "orderNo", "valueType": "string", "required": True, "kind": "basic"}],
-                "packageRef": {
-                    "ossBucket": "fn-pkg",
-                    "ossObjectKey": "audit/handler.py",
-                    "entryModule": "handler",
-                    "entryFunc": "audit",
-                },
             }
         ],
         "workspaceRevision": 2,
     }
     # index：示例模型索引。
     index = ModelIndex(demo_model, "demo-model")
-    # elements：构建出的检索单元列表。
-    elements = build_elements(index)
+    # elements：按可入库类型构建出的检索单元列表。
+    elements = build_elements(index, INDEXABLE_ELEMENT_TYPES)
     print(f"共构建 {len(elements)} 个检索单元（示例模型，position 已从载荷剔除）")
     for element in elements:
         print("=" * 60)

@@ -14,6 +14,10 @@ REF_KEY = "refCode"
 NAME_KEY = "name"
 # ELEMENT_TYPES：工作区模型的七类元素类型（属性挂属于实体，经 property_by_ref 单独索引）。
 ELEMENT_TYPES = ("entity", "property", "relation", "rule", "action", "algorithm", "function")
+# INDEXABLE_ELEMENT_TYPES：可入库并参与检索的元素类型（规则、动作、函数）。
+INDEXABLE_ELEMENT_TYPES = ("rule", "action", "function")
+# SECTION_BY_TYPE：可入库元素类型 -> 工作区模型段名（键集与 INDEXABLE_ELEMENT_TYPES 一致）。
+SECTION_BY_TYPE = {"rule": "rules", "action": "actions", "function": "functions"}
 # STEP_TYPE_NOTIFICATION / STEP_TYPE_DATA / STEP_TYPE_FUNCTION / STEP_TYPE_ALGORITHM：
 # 动作步骤四种类型的协议取值（ActionStep.stepType）。
 STEP_TYPE_NOTIFICATION = "notification"

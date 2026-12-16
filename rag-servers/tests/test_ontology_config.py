@@ -487,7 +487,7 @@ def test_indexed_types_missing_reports_not_configured(tmp_path) -> None:
 
 
 def test_indexed_types_unknown_value_reports_enum(tmp_path) -> None:
-    """验证含七类全集之外取值时报错并点名非法值、列出可选类型。
+    """验证含可入库类型之外取值时报错并点名非法值、列出可选三类。
 
     Args:
         tmp_path: pytest 提供的临时目录。
@@ -498,24 +498,26 @@ def test_indexed_types_unknown_value_reports_enum(tmp_path) -> None:
         OntologyConfig(_write_ini(tmp_path, "", indexed_types="rule,widget"))
     message = str(excinfo.value)
     assert "widget" in message
-    # 七类全集逐项出现在可选值提示中。
-    for element_type in ("entity", "property", "relation", "action", "algorithm", "function"):
+    # 可选值只列出可入库三类，逐项出现在提示中。
+    for element_type in ("rule", "action", "function"):
         assert element_type in message
+    assert "entity" not in message and "algorithm" not in message
 
 
-def test_indexed_types_accepts_all_element_types(tmp_path) -> None:
-    """验证七类全集内任意组合都可通过校验（algorithm 等当前未入库但合法）。
+def test_indexed_types_accepts_all_indexable_types(tmp_path) -> None:
+    """验证可入库三类任意组合可通过校验，不可入库类型被拒绝。
 
     Args:
         tmp_path: pytest 提供的临时目录。
     Returns:
-        None；合法组合被拒绝即失败。
+        None；合法组合被拒绝或不可入库类型被放行即失败。
     """
-    lines = "entity,property,relation,rule,action,algorithm,function"
-    config = OntologyConfig(_write_ini(tmp_path, "", indexed_types=lines))
-    assert config.INDEXED_ELEMENT_TYPES == (
-        "entity", "property", "relation", "rule", "action", "algorithm", "function",
-    )
+    config = OntologyConfig(_write_ini(tmp_path, "", indexed_types="rule,action,function"))
+    assert config.INDEXED_ELEMENT_TYPES == ("rule", "action", "function")
+    for illegal in ("entity", "property", "relation", "algorithm"):
+        with pytest.raises(ValueError) as excinfo:
+            OntologyConfig(_write_ini(tmp_path, "", indexed_types=f"rule,{illegal}"))
+        assert illegal in str(excinfo.value)
 
 
 def test_parse_indexed_element_types_raw() -> None:

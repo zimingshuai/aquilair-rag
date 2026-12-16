@@ -24,9 +24,10 @@ import re
 # DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
 # 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
 from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
-# ELEMENT_TYPES：七类元素类型全集（平台协议常量），indexed_element_types
-# 的合法取值以其为界——只引用不另写一份（ontology/model.py 是定义处）。
-from ontology.model import ELEMENT_TYPES
+# INDEXABLE_ELEMENT_TYPES：可入库元素类型（规则 / 动作 / 函数），
+# indexed_element_types 的合法取值以其为界——只引用不另写一份
+# （ontology/model.py 是定义处）。
+from ontology.model import INDEXABLE_ELEMENT_TYPES
 
 
 # ===========一、模块常量==========
@@ -210,12 +211,12 @@ class OntologyConfig:
         if not self.INDEXED_ELEMENT_TYPES:
             violations.append("[ontology] indexed_element_types 未配置")
         else:
-            # 每项须在七类元素全集内：越界值点名报错并列出全部可选类型。
-            unknown = [t for t in self.INDEXED_ELEMENT_TYPES if t not in ELEMENT_TYPES]
+            # 每项须在可入库元素类型内：越界值点名报错并列出全部可选类型。
+            unknown = [t for t in self.INDEXED_ELEMENT_TYPES if t not in INDEXABLE_ELEMENT_TYPES]
             if unknown:
                 violations.append(
                     f"[ontology] indexed_element_types 含非法取值 {unknown}，"
-                    f"可选：{list(ELEMENT_TYPES)}"
+                    f"可选：{list(INDEXABLE_ELEMENT_TYPES)}"
                 )
         #   2. 必填名项：Milvus database 名不可为空；集合前缀须为合法集合名。
         if not self.DATABASE_NAME:

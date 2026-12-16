@@ -121,6 +121,8 @@ class FakeStack:
         # 断言状态：单元化入参、账本查询参数、写入与失败标记记录。
         self.received_model = None  # builder 最近收到的 ModelIndex
         self.received_models = []  # builder 收到的全部 ModelIndex（多项目按序）
+        self.received_indexed_types = None  # builder 最近收到的入库类型元组
+        self.received_indexed_types_list = []  # builder 收到的全部入库类型元组
         self.get_model_args = None  # (model_id,) 最近一次账本查询参数
         self.get_model_ids = []  # get_model 收到的项目 ID（按序，多项目断言）
         self.fetched_project_ids = []  # fetch 收到的 project_id（按序）
@@ -213,15 +215,20 @@ class FakeStack:
         sparse = [{5: 0.5} for _ in range(count)]
         return dense, sparse
 
-    def __call__(self, model):
-        """builder 角色：记录收到的模型索引并返回预设元素列表（副本）。
+    def __call__(self, model, indexed_types=None):
+        """builder 角色：记录模型索引与入库类型并返回预设元素列表（副本）。
 
-        元素预设优先取 ``elements_by_project`` 按当前项目命中项，未命中
-        回退全局 ``elements``。
+        Args:
+            model: 编排器传入的 ModelIndex。
+            indexed_types: 编排器传入的入库元素类型元组。
+        Returns:
+            预设元素列表的浅拷贝副本（多项目按元素归属项目的预设优先）。
         """
         self.call_log.append("builder")
         self.received_model = model
         self.received_models.append(model)
+        self.received_indexed_types = indexed_types
+        self.received_indexed_types_list.append(indexed_types)
         if self.elements_by_project is not None and model.model_id in self.elements_by_project:
             elements = self.elements_by_project[model.model_id]
         else:

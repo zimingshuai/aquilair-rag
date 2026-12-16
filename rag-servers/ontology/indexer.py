@@ -11,10 +11,9 @@
 
 链路（每项目独立执行）：拉取 → 快照哈希变更检测（内容未变跳过，画布
 坐标 ``position`` 不参与哈希）→ 模型校验（对完整工作区模型做，引用
-完整性需要看全量）→ 单元化 → 按入库类型过滤（只保留
-``indexed_element_types`` 内的单元）→ 契约校验（仅对过滤后单元）→
-该项目集合就绪（元素集合按项目独立）→ 分批编码 → 写 Milvus（在项目
-集合内先删旧再插新，旧的全类型行被删掉、只写入选中类型）→ 写账本
+完整性需要看全量）→ 单元化（只构建 ``indexed_element_types`` 内的
+类型）→ 契约校验 → 该项目集合就绪（元素集合按项目独立）→ 分批编码
+→ 写 Milvus（在项目集合内先删旧再插新，全量替换）→ 写账本
 （整行替换模型行，账本共享、每项目一行）。任何环节失败都先按当前项目
 ``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败后继续写本项目；
 ``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。项目移除后的集合
@@ -36,7 +35,7 @@ from ontology.element_contract import validate_elements
 from ontology.elements import build_elements
 from ontology.ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from ontology.metadata_client import MetadataClient
-from ontology.model import ELEMENT_TYPES, ModelIndex
+from ontology.model import ModelIndex
 from ontology.store import OntologyStore
 from ontology.validate import validate_model
 
@@ -138,7 +137,7 @@ class OntologyIndexer:
         store: OntologyStore | None = None,
         ledger: OntologyLedger | None = None,
         embedder: EmbeddingClient | None = None,
-        builder: Callable[[ModelIndex], list[dict]] | None = None,
+        builder: Callable[[ModelIndex, tuple[str, ...]], list[dict]] | None = None,
         indexed_element_types: tuple[str, ...] | None = None,
     ) -> None:
         """装配配置与协作组件（缺省取既有单例与统一构造入口）。
@@ -152,7 +151,8 @@ class OntologyIndexer:
                 构造（与检索编排共用统一构造入口）。
             ledger: Milvus 账本；缺省构造 ``OntologyLedger()``。
             embedder: 双向量编码客户端；缺省取项目包级单例。
-            builder: 单元化函数（``ModelIndex -> list[dict]``）；缺省取
+            builder: 单元化函数（``(ModelIndex, tuple[str, ...]) -> list[dict]``，
+                第二参数为入库元素类型集合）；缺省取
                 ``ontology.elements.build_elements``。
             indexed_element_types: 覆盖用的入库元素类型集合；None 时取
                 ``config.INDEXED_ELEMENT_TYPES``（注入用于测试与定向同步）。
@@ -167,7 +167,7 @@ class OntologyIndexer:
         self.project_id = self.project_ids[0]
         self.platform_url = config.PLATFORM_BASE_URL
         # indexed_element_types：入库并参与检索的元素类型（构造时固化；
-        # 单元化产物中该集合之外的七类元素不入向量库）。
+        # 单元化只构建该集合内的元素）。
         self.indexed_element_types = (
             tuple(indexed_element_types)
             if indexed_element_types is not None
@@ -291,10 +291,9 @@ class OntologyIndexer:
             raise
         if not result.ok:
             raise self._validation_failure(project_id, result)
-        #   6. 单元化 → 按入库类型过滤 → 契约校验：单元化缺陷不能写坏库；
-        #      七类全集之外的异常类型在过滤即拒绝（不静默吞掉）。
+        #   6. 单元化（只构建入库类型）→ 契约校验：单元化缺陷不能写坏库。
         try:
-            elements = self._filter_indexed(self.builder(model), project_id)
+            elements = self.builder(model, self.indexed_element_types)
             validate_elements(elements, project_id)
         except Exception as exc:
             self._mark_failed(project_id, f"本体元素单元化失败：{exc}")
@@ -350,42 +349,6 @@ class OntologyIndexer:
         }
 
     # ===========三 2、内部辅助==========
-    def _filter_indexed(self, elements: list[dict], project_id: str) -> list[dict]:
-        """按入库元素类型过滤单元化产物（只保留 ``indexed_element_types`` 内的单元）。
-
-        七类全集之外的异常类型属单元化缺陷，直接抛 ``ValueError`` 拒绝
-        入库（不静默吞掉）；七类之内但未配置入库的类型（如实体、属性、
-        关系）按业务范围静默排除并记日志。
-
-        Args:
-            elements: ``builder`` 产出的元素列表（可为空）。
-            project_id: 本体项目 ID（日志与失败标记归属项目）。
-        Returns:
-            过滤后的元素列表（保序；只含 ``indexed_element_types`` 内的类型）。
-        Raises:
-            ValueError: 某元素 ``element_type`` 不在七类全集 ``ELEMENT_TYPES``
-                内时抛出（消息点名类型与项目）。
-        """
-        kept: list[dict] = []  # 过滤后保留的元素（保序）
-        for element in elements:
-            element_type = element.get("element_type")
-            if element_type not in ELEMENT_TYPES:
-                raise ValueError(
-                    f"元素 element_type={element_type!r} 不在七类元素全集内，"
-                    f"项目 {project_id}，拒绝入库"
-                )
-            if element_type in self.indexed_element_types:
-                kept.append(element)
-        excluded = len(elements) - len(kept)
-        if excluded:
-            self.logger.info(
-                "====本体同步按类型过滤==: 项目 %s，排除未入库类型元素 %s 个（入库类型 %s）",
-                project_id,
-                excluded,
-                self.indexed_element_types,
-            )
-        return kept
-
     def _fetch_ledger_model(self, project_id: str) -> dict | None:
         """查询账本中的模型行；查询失败先标记失败再原样抛出。
 
