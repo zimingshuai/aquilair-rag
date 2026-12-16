@@ -20,7 +20,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from vector_store.embedding_client import EmbeddingClient, embedding_client
-from pipeline.llm_client import LLMClient, llm_client
+from base.llm_client import LLMClient, llm_client
 
 
 # ===========一、LLM 适配==========

@@ -16,14 +16,22 @@ import os
 
 from dotenv import load_dotenv
 
+from base.config_constants import (
+    DEFAULT_CONFIG_PATH,
+    DOTENV_PATH,
+    PROJECT_ROOT,
+    VALID_METRIC_TYPES,
+)
+from base.ontology_config import (
+    METADATA_API_TOKEN_ENV,
+    OntologyConfig,
+    parse_indexed_element_types,
+    parse_project_ids,
+)
+
 
 # ===========一、配置路径==========
-# PROJECT_ROOT：项目根目录（rag-servers）。
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-# DEFAULT_CONFIG_PATH：默认配置文件路径。
-DEFAULT_CONFIG_PATH = os.path.join(PROJECT_ROOT, "config.ini")
-# DOTENV_PATH：敏感凭据文件路径（.env，不提交版本库）。
-DOTENV_PATH = os.path.join(PROJECT_ROOT, ".env")
+# 路径与度量枚举常量来自 base.config_constants（供 Config 与 OntologyConfig 共用）。
 # 敏感配置环境变量名：避免在配置文件和代码中保存凭据。
 MINIO_ACCESS_KEY_ENV = "RAG_MINIO_ACCESS_KEY"
 MINIO_SECRET_KEY_ENV = "RAG_MINIO_SECRET_KEY"
@@ -39,8 +47,6 @@ ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 VALID_FUSION_STRATEGIES = ("weighted", "rrf")
 # VALID_SPLIT_STRATEGIES：[retrieval] parent_split_strategy 合法取值。
 VALID_SPLIT_STRATEGIES = ("semantic", "recursive")
-# VALID_METRIC_TYPES：[retrieval] metric_type 合法取值（稠密向量度量）。
-VALID_METRIC_TYPES = ("IP", "COSINE", "L2")
 # VALID_MCP_TRANSPORTS：[mcp] transport 合法取值（mcp_server.py 启动方式）。
 VALID_MCP_TRANSPORTS = ("stdio", "sse", "streamable-http")
 

@@ -12,7 +12,7 @@ config.ini，不出现在代码与测试中）。
 
 import pytest
 
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 
 
 # ===========一、测试常量==========
@@ -448,7 +448,7 @@ def test_project_id_property_empty_when_ids_missing(tmp_path, monkeypatch) -> No
     Returns:
         None；空串语义丢失即失败（校验在 _validate 统一兜底）。
     """
-    from sources.ontology.config import parse_project_ids
+    from base.config import parse_project_ids
 
     monkeypatch.delenv(TOKEN_ENV_NAME, raising=False)
     assert parse_project_ids("") == ()
@@ -528,7 +528,7 @@ def test_parse_indexed_element_types_raw() -> None:
     Returns:
         None；空输入被误解析为有效类型即失败。
     """
-    from sources.ontology.config import parse_indexed_element_types
+    from base.config import parse_indexed_element_types
 
     assert parse_indexed_element_types("") == ()
     assert parse_indexed_element_types(" , ") == ()

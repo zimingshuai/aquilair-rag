@@ -20,7 +20,7 @@ from base.create_logger import logger
 from retrieval.hybrid_search import normalize_scores
 from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from vector_store.collections import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list

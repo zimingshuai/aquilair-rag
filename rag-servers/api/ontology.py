@@ -31,7 +31,7 @@ from pydantic import BaseModel
 
 from api.envelope import error, ok
 from base.create_logger import logger
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.collections import OntologyStore

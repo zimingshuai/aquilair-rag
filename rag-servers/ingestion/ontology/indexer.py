@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 
 from base.create_logger import logger
 from vector_store.embedding_client import EmbeddingClient, embedding_client
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from ingestion.ontology.element_contract import validate_elements
 from ingestion.ontology.elements import build_elements
 from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger

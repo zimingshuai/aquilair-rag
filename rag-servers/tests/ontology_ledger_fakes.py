@@ -14,7 +14,7 @@ import copy
 
 from pymilvus import CollectionSchema
 
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.schemas import project_collection_name
 from milvus_filter_parser import parse_filter

@@ -23,7 +23,7 @@ from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from vector_store.filters import escape_expr
 from vector_store.ledger import (
     PLACEHOLDER_INDEX_TYPE,

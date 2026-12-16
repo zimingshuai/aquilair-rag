@@ -21,7 +21,7 @@ from pymilvus import DataType, MilvusClient
 from api.envelope import error, ok
 from base.config import Config
 from base.create_logger import logger
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from vector_store.document_ledger import document_ledger
 
 

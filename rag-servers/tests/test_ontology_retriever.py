@@ -14,7 +14,7 @@ top_k 裁剪、集合初始化幂等、list_elements 过滤与 get_element 透�
 
 import pytest
 
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from retrieval.ontology import OntologyRetriever
 from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
 

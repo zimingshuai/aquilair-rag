@@ -91,7 +91,7 @@ def _run_ragas(dataset_rows: dict[str, list], metric_names: list[str]) -> list[d
     from ragas.run_config import RunConfig
 
     from rag_evaluate.langchain_bridge import RagasChatModel, RagasEmbeddings
-    from pipeline.llm_client import LLMClient
+    from base.llm_client import LLMClient
 
     conf = Config()
     # judge_llm：评估裁判专用客户端（[eval] llm_* 段，缺省回退 [llm]），

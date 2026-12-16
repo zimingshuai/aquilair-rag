@@ -13,7 +13,7 @@ import pytest
 import requests
 
 import ingestion.ontology.metadata_client as metadata_client
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from ingestion.ontology.metadata_client import (
     MetadataApiError,
     MetadataAuthError,

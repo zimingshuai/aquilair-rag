@@ -14,7 +14,7 @@ import requests
 
 # base.create_logger：包级日志记录器；导入时完成 .env 加载与日志器装配。
 from base.create_logger import logger
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 
 
 # ===========一、协议常量与异常==========

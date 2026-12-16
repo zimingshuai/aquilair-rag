@@ -7,27 +7,26 @@ Milvus database 名（``DATABASE_NAME``，本体知识库独立于文档库的 d
 与元素集合前缀（``COLLECTION_PREFIX``，按项目派生独立集合名）、检索调参项的
 ``OntologyConfig`` 实例。
 
-与 ``base/config.py`` 同构（初始化即校验，fail-fast）：非法值直接抛
-``ValueError``，不做静默回退。``base/config.py`` 纯代码行余量已尽，
-本段配置独立放在本模块，仅复用其路径常量、度量枚举与 ``.env`` 加载
-副作用。索引固定：稠密 ``AUTOINDEX``（度量 ``metric_type``）、稀疏
-``SPARSE_INVERTED_INDEX`` + IP，无索引家族调参项。
-令牌只进内存属性 ``API_TOKEN``，绝不写入日志、异常消息或调试输出；
-令牌为空不属配置期错误（服务其他功能不依赖它），由客户端在使用时检查。
+与 ``base/config.py`` 的 ``Config`` 同构（初始化即校验，fail-fast）：
+非法值直接抛 ``ValueError``，不做静默回退。为遵守单文件纯代码 300 行
+上限，本体配置实现独立在本模块，由 ``base.config`` 统一再导出
+（全仓统一 ``from base.config import OntologyConfig``）。共享路径与
+度量枚举来自 ``base.config_constants``（避免循环导入）；可入库元素
+类型集合在 ``_validate`` 内延迟导入 ``ingestion.ontology.model``
+（base 不在顶层依赖 ingestion 包）。索引固定：稠密 ``AUTOINDEX``
+（度量 ``metric_type``）、稀疏 ``SPARSE_INVERTED_INDEX`` + IP，无索引
+家族调参项。令牌只进内存属性 ``API_TOKEN``，绝不写入日志、异常消息
+或调试输出；令牌为空不属配置期错误（服务其他功能不依赖它），由客户端
+在使用时检查。
 """
 
 import configparser
 import os
 import re
 
-# base.config：导入即触发 .env 加载（load_dotenv），必须先于令牌读取执行；
 # DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
 # 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
-from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
-# INDEXABLE_ELEMENT_TYPES：可入库元素类型（规则 / 动作 / 函数），
-# indexed_element_types 的合法取值以其为界——只引用不另写一份
-# （ingestion/ontology/model.py 是定义处）。
-from ingestion.ontology.model import INDEXABLE_ELEMENT_TYPES
+from base.config_constants import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
 
 
 # ===========一、模块常量==========
@@ -211,6 +210,9 @@ class OntologyConfig:
         if not self.INDEXED_ELEMENT_TYPES:
             violations.append("[ontology] indexed_element_types 未配置")
         else:
+            # 延迟导入：base 不在模块顶层依赖 ingestion 包（避免循环导入）。
+            from ingestion.ontology.model import INDEXABLE_ELEMENT_TYPES
+
             # 每项须在可入库元素类型内：越界值点名报错并列出全部可选类型。
             unknown = [t for t in self.INDEXED_ELEMENT_TYPES if t not in INDEXABLE_ELEMENT_TYPES]
             if unknown:

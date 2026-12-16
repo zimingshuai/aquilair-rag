@@ -15,7 +15,7 @@ from pymilvus import MilvusClient
 
 from base.config import VALID_METRIC_TYPES, Config
 from base.create_logger import logger
-from sources.ontology.config import OntologyConfig
+from base.config import OntologyConfig
 from vector_store.collection import (
     DENSE_INDEX_TYPE,
     SCALAR_INDEX_TYPE,
