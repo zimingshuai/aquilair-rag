@@ -389,6 +389,8 @@ Dify 提供"外部知识库 API（External Knowledge API）"：Dify 只做检索
 | 直接上传到 Dify 内置库 | 最省事 | 不采用（放弃自建控制力，与本目标相悖） |
 | MCP Server | 把 RAG 能力暴露为 MCP 工具 | 增强备选（面向更开放的 Agent 生态） |
 
+> **现状（2026-12-16）**：对外统一走 FastAPI HTTP 端点（`POST /api/search/knowledge`、`POST /api/search/ontology` 等）；Dify 外部知识库协议与 MCP 门面均已撤除，上表为 2026-08 调研时的选型记录。
+
 #### 3.8.3 协议要点（详见设计文档）
 
 - 请求：`POST {endpoint}/retrieval`，`Authorization: Bearer {API_KEY}`；
