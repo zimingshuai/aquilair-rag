@@ -1,0 +1,323 @@
+"""通用 Milvus 集合底座：Schema/索引构造、漂移校验与集合就绪编排。
+
+主要 Input：集合规格 ``CollectionSpec``（字段定义、集合说明、稠密度量、
+标量索引字段与可选一致性级别）与 ``MilvusClient`` 兼容客户端。
+主要 Output：可交给 ``create_collection`` 的 Schema 与索引参数、字段/索引
+漂移异常，以及幂等完成集合创建、校验、补建与加载的 ``ensure_collection``。
+
+本模块不包含任何具体数据源知识（字段来源、集合命名、度量取值均由调用方
+以 ``CollectionSpec`` 注入）；稠密索引固定 ``AUTOINDEX``、稀疏索引固定
+``SPARSE_INVERTED_INDEX`` + ``IP``、标量索引固定 ``INVERTED``。
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+from pymilvus import CollectionSchema, DataType
+from pymilvus.milvus_client.index import IndexParams
+
+
+# ===========一、模块常量==========
+# DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：向量索引固定类型（无调参机制）。
+DENSE_INDEX_TYPE = "AUTOINDEX"
+SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
+# SPARSE_METRIC_TYPE：稀疏向量度量固定 IP（Milvus 稀疏仅支持内积）。
+SPARSE_METRIC_TYPE = "IP"
+# SCALAR_INDEX_TYPE：标量过滤字段的倒排索引类型。
+SCALAR_INDEX_TYPE = "INVERTED"
+
+
+# ===========二、规格与异常==========
+class CollectionSchemaMismatchError(RuntimeError):
+    """现存集合字段与定义不一致时抛出，调用方需删除集合重建。"""
+
+
+class CollectionIndexMismatchError(RuntimeError):
+    """现存集合向量索引与规格不一致时抛出，调用方需删除集合重建。"""
+
+
+@dataclass(frozen=True)
+class CollectionSpec:
+    """Milvus 集合规格（Schema/索引/一致性的单一输入）。
+
+    Input:
+        fields: 字段三元组序列（字段名、DataType、add_field 附加参数）。
+        description: 集合说明文本（建集合时写入）。
+        metric_type: 稠密向量索引的度量方式（IP / COSINE / L2）。
+        scalar_index_fields: 需要建倒排索引的标量字段名元组。
+        consistency_level: 可选集合级一致性级别；None 表示不传、用 Milvus 默认。
+    Return:
+        作为 ``build_schema`` / ``build_index_params`` / 校验与
+        ``ensure_collection`` 的只读规格对象。
+    """
+
+    fields: tuple[tuple[str, DataType, dict], ...]
+    description: str
+    metric_type: str
+    scalar_index_fields: tuple[str, ...]
+    consistency_level: str | None = None
+
+
+# ===========三、Schema 与索引参数构造==========
+def build_schema(client: Any, spec: CollectionSpec) -> CollectionSchema:
+    """按集合规格构造 Milvus CollectionSchema。
+
+    Args:
+        client: Milvus 客户端（提供 ``create_schema`` 工厂）或测试替身。
+        spec: 集合规格（字段三元组与说明文本来源）。
+    Returns:
+        已填齐全部字段的 ``CollectionSchema``。
+    Raises:
+        Exception: 字段定义非法时透传客户端 Schema 构造异常。
+    """
+    # schema：固定主键非自增、关闭动态字段（字段白名单契约）。
+    schema = client.create_schema(
+        auto_id=False,
+        enable_dynamic_field=False,
+        description=spec.description,
+    )
+    # 逐字段构造：字段名/类型/附加参数全部来自调用方规格。
+    for field_name, dtype, field_kwargs in spec.fields:
+        schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+    return schema
+
+
+def build_index_params(spec: CollectionSpec) -> IndexParams:
+    """按集合规格构造全部索引参数（稠密 + 稀疏 + 标量，固定类型）。
+
+    Args:
+        spec: 集合规格（稠密度量与标量索引字段来源）。
+    Returns:
+        可交给 ``create_collection`` / ``create_index`` 的 ``IndexParams``。
+    """
+    # index_params：稠密 AUTOINDEX + 稀疏倒排 + 规格声明的标量 INVERTED。
+    index_params = IndexParams()
+    index_params.add_index(
+        field_name="dense_vector",
+        index_type=DENSE_INDEX_TYPE,
+        metric_type=spec.metric_type,
+    )
+    index_params.add_index(
+        field_name="sparse_vector",
+        index_type=SPARSE_INDEX_TYPE,
+        metric_type=SPARSE_METRIC_TYPE,
+    )
+    for field_name in spec.scalar_index_fields:
+        index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
+    return index_params
+
+
+# ===========四、字段与索引一致性校验==========
+def _dtype_name(dtype: Any) -> str:
+    """把 DataType 枚举或整数值转换为可读类型名（用于错误消息）。"""
+    name = getattr(dtype, "name", None)
+    if name is not None:
+        return str(name)
+    try:
+        return DataType(dtype).name
+    except ValueError:
+        return str(dtype)
+
+
+def check_schema(
+    spec: CollectionSpec, collection_name: str, existing_fields: list[dict]
+) -> None:
+    """校验现存集合字段与规格完全一致（缺、多、类型与稠密维度漂移均拒绝）。
+
+    Args:
+        spec: 集合规格（期望字段定义基准）。
+        collection_name: 目标集合名（错误消息定位用）。
+        existing_fields: ``describe_collection`` 返回的字段描述列表
+            （每项含 ``name`` / ``type`` / ``params``）。
+    Returns:
+        None。
+    Raises:
+        CollectionSchemaMismatchError: 缺少字段、多出字段、字段类型漂移或
+            ``dense_vector`` 维度漂移时抛出。
+    """
+    # existing_by_name：现存字段名 → 字段描述 dict。
+    existing_by_name = {field["name"]: field for field in existing_fields}
+    # expected_fields：期望字段名 → (类型, 附加参数) 映射（按定义顺序）。
+    expected_fields = {name: (dtype, kwargs) for name, dtype, kwargs in spec.fields}
+    missing = sorted(expected_fields.keys() - existing_by_name.keys())
+    extra = sorted(existing_by_name.keys() - expected_fields.keys())
+    if missing or extra:
+        raise CollectionSchemaMismatchError(
+            f"Milvus 集合 {collection_name} 字段与定义不一致："
+            f"缺少的字段={missing}，多出的字段={extra}；请删除集合重建"
+        )
+    for field_name, (dtype, field_kwargs) in expected_fields.items():
+        existing_field = existing_by_name[field_name]
+        existing_type = existing_field["type"]
+        if existing_type != dtype:
+            raise CollectionSchemaMismatchError(
+                f"Milvus 集合 {collection_name} 字段 {field_name} 类型与定义不一致："
+                f"现存 {_dtype_name(existing_type)}，定义 {dtype.name}；请删除集合重建"
+            )
+        if field_name != "dense_vector":
+            continue
+        # 稠密向量额外校验 dim 必须等于规格声明值；VARCHAR 长度不比较。
+        expected_dim = field_kwargs.get("dim")
+        existing_dim = (existing_field.get("params") or {}).get("dim")
+        if existing_dim != expected_dim:
+            raise CollectionSchemaMismatchError(
+                f"Milvus 集合 {collection_name} 字段 dense_vector 维度与定义不一致："
+                f"现存 dim={existing_dim}，定义 dim={expected_dim}；请删除集合重建"
+            )
+
+
+def _describe_field_index(
+    client: Any, collection_name: str, field_name: str
+) -> dict | None:
+    """取指定集合中指定字段的索引详情（该字段无索引时返回 None）。"""
+    # index_names：该字段的索引名列表（同一字段至多一个索引）。
+    index_names = client.list_indexes(collection_name, field_name=field_name)
+    if not index_names:
+        return None
+    return client.describe_index(collection_name, index_names[0])
+
+
+def check_indexes(
+    spec: CollectionSpec,
+    client: Any,
+    collection_name: str,
+    logger: Any | None = None,
+) -> None:
+    """校验现存索引与规格一致：向量索引 fail-fast，缺失标量索引幂等补建。
+
+    Args:
+        spec: 集合规格（稠密度量与标量索引字段来源）。
+        client: Milvus 客户端或测试替身。
+        collection_name: 目标集合名。
+        logger: 可选日志记录器（记录补建事件）。
+    Returns:
+        None。
+    Raises:
+        CollectionIndexMismatchError: 稠密索引缺失、类型/度量不符或稀疏
+            索引缺失时抛出。
+    """
+    #   1. 全无索引（建索引中断的半建状态）：补建全部索引自愈。
+    if not client.list_indexes(collection_name):
+        client.create_index(collection_name, build_index_params(spec))
+        if logger is not None:
+            logger.info(
+                "====Milvus 集合索引补建完成==: %s（%s/%s）",
+                collection_name,
+                DENSE_INDEX_TYPE,
+                spec.metric_type,
+            )
+        return
+    #   2. 稠密索引：必须存在且类型/度量与规格一致，否则拒绝服务。
+    dense_info = _describe_field_index(client, collection_name, "dense_vector")
+    if dense_info is None:
+        raise CollectionIndexMismatchError(
+            f"Milvus 集合 {collection_name} 缺少 dense_vector 索引；请删除集合重建"
+        )
+    if (
+        dense_info.get("index_type") != DENSE_INDEX_TYPE
+        or dense_info.get("metric_type") != spec.metric_type
+    ):
+        raise CollectionIndexMismatchError(
+            f"Milvus 集合 {collection_name} 稠密索引与配置不一致："
+            f"现存 {dense_info.get('index_type')}/{dense_info.get('metric_type')}，"
+            f"配置 {DENSE_INDEX_TYPE}/{spec.metric_type}；请删除集合重建"
+        )
+    #   3. 稀疏索引：必须存在（稀疏度量固定 IP）。
+    if _describe_field_index(client, collection_name, "sparse_vector") is None:
+        raise CollectionIndexMismatchError(
+            f"Milvus 集合 {collection_name} 缺少 sparse_vector 索引；请删除集合重建"
+        )
+    #   4. 标量索引：缺失时逐个幂等补建（只影响过滤性能，不拒绝服务）。
+    for field_name in spec.scalar_index_fields:
+        if _describe_field_index(client, collection_name, field_name) is not None:
+            continue
+        # field_params：单字段标量倒排索引参数（每次补建一个字段）。
+        field_params = IndexParams()
+        field_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
+        client.create_index(collection_name, field_params)
+        if logger is not None:
+            logger.info(
+                "====Milvus 集合标量索引补建完成==: %s（%s）",
+                collection_name,
+                field_name,
+            )
+
+
+# ===========五、集合就绪编排==========
+def ensure_collection(
+    client: Any,
+    collection_name: str,
+    spec: CollectionSpec,
+    logger: Any | None = None,
+) -> None:
+    """确保集合存在、结构一致且已加载（幂等）。
+
+    集合不存在时按规格建表并建全部索引；已存在时先做字段一致性校验，
+    再做索引一致性校验与标量补建；最后加载集合（load 幂等）。
+
+    Args:
+        client: Milvus 客户端或测试替身。
+        collection_name: 目标集合名。
+        spec: 集合规格。
+        logger: 可选日志记录器（记录建集合/补索引/准备完成事件）。
+    Returns:
+        None。
+    Raises:
+        CollectionSchemaMismatchError: 现存集合字段与规格不一致。
+        CollectionIndexMismatchError: 现存向量索引与规格不一致。
+        Exception: Milvus 建集合、建索引或加载失败时透传客户端异常。
+    """
+    if not client.has_collection(collection_name):
+        #   1. 集合不存在：按规格建表（索引随建集合一并创建）。
+        create_kwargs: dict[str, Any] = {
+            "collection_name": collection_name,
+            "schema": build_schema(client, spec),
+            "index_params": build_index_params(spec),
+        }
+        if spec.consistency_level is not None:
+            create_kwargs["consistency_level"] = spec.consistency_level
+        client.create_collection(**create_kwargs)
+        if logger is not None:
+            logger.info(
+                "====Milvus 集合创建完成==: %s（稠密 %s/%s，稀疏 %s/%s）",
+                collection_name,
+                DENSE_INDEX_TYPE,
+                spec.metric_type,
+                SPARSE_INDEX_TYPE,
+                SPARSE_METRIC_TYPE,
+            )
+    else:
+        #   2. 集合已存在：字段一致性校验 → 索引一致性校验与标量补建。
+        info = client.describe_collection(collection_name)
+        check_schema(spec, collection_name, info.get("fields", []))
+        check_indexes(spec, client, collection_name, logger=logger)
+    #   3. 加载集合（幂等：已加载时服务端直接返回）。
+    client.load_collection(collection_name)
+    if logger is not None:
+        logger.info("====Milvus 集合准备完成==: %s", collection_name)
+
+
+# ===========六、模块调试入口==========
+if __name__ == "__main__":
+    # spec：用于人工观察底座产物形态的最小集合规格（主键 + 双向量 + 标量字段）。
+    spec = CollectionSpec(
+        fields=(
+            ("id", DataType.VARCHAR, {"is_primary": True, "max_length": 64}),
+            ("dense_vector", DataType.FLOAT_VECTOR, {"dim": 4}),
+            ("sparse_vector", DataType.SPARSE_FLOAT_VECTOR, {}),
+            ("tenant", DataType.VARCHAR, {"max_length": 64}),
+        ),
+        description="pipeline store self-check",
+        metric_type="IP",
+        scalar_index_fields=("tenant",),
+    )
+    # index_entries：底座构造的索引参数序列化结果（稠密/稀疏/标量三类）。
+    index_entries = [param.to_dict() for param in build_index_params(spec)]
+    print(index_entries)
+    # describe_fields：模拟 describe_collection 返回的一致字段描述。
+    describe_fields = [
+        {"name": name, "type": dtype, "params": dict(kwargs)}
+        for name, dtype, kwargs in spec.fields
+    ]
+    check_schema(spec, "pipeline_self_check", describe_fields)
+    print("check_schema ok")
