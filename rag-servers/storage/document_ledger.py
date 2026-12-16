@@ -3,9 +3,11 @@
 主要 Input：知识库登记信息与文档账本操作（登记、状态更新、指纹回填、删除标记）。
 主要 Output：账本行查询结果与写入结果（返回字段名与原 PostgreSQL 账本契约一致）。
 
-设计约束（Milvus 事实限制）：Milvus 集合必须至少有一个向量字段——账本集合的
-``placeholder_vector`` 仅用于满足该约束，永不用于检索，写入时固定 ``[0.0, 0.0]``
-并建 FLAT + IP 索引（稠密向量维度服务端要求 2~32768，1 维被拒，故取 2）。
+集合生命周期（惰性客户端、建集合、字段一致性校验、加载）继承
+``pipeline.ledger.MilvusLedgerBase``；设计约束（Milvus 事实限制）：Milvus 集合
+必须至少有一个向量字段——账本集合的 ``placeholder_vector`` 仅用于满足该约束，
+永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引（稠密向量维度
+服务端要求 2~32768，1 维被拒，故取 2）。
 
 一致性约束：所有读操作使用强一致性（``consistency_level="Strong"``）——状态
 更新是「读出旧行判存在、merge 写回变更字段」，弱一致读可能读不到刚写的行。
@@ -21,12 +23,20 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
-from pymilvus.milvus_client.index import IndexParams
+from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
 from core.filters import escape_expr
+from pipeline.ledger import (
+    PLACEHOLDER_INDEX_TYPE,
+    PLACEHOLDER_METRIC_TYPE,
+    PLACEHOLDER_VECTOR_DIM,
+    PLACEHOLDER_VECTOR_FIELD,
+    MilvusLedgerBase,
+    build_placeholder_field,
+)
+from pipeline.store import SCALAR_INDEX_TYPE
 
 
 # ===========一、模块常量==========
@@ -56,16 +66,11 @@ LEDGER_VARCHAR_LIMITS = {
     "created_at": 64,     # 创建时间（ISO 8601 UTC 字符串）
     "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
 }
-# PLACEHOLDER_*：占位向量字段——仅用于满足 Milvus「集合必须至少有一个向量字段」
-# 的约束，永不用于检索，写入固定 [0.0, 0.0]，建 FLAT + IP 索引保证集合可加载。
-PLACEHOLDER_VECTOR_FIELD = "placeholder_vector"
-PLACEHOLDER_VECTOR_DIM = 2
+# PLACEHOLDER_*：占位向量字段常量复用 pipeline.ledger（在此保留别名兼容既有
+# import 路径）；写入固定 [0.0, 0.0]，建 FLAT + IP 索引保证集合可加载。
 PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
-PLACEHOLDER_INDEX_TYPE = "FLAT"
-PLACEHOLDER_METRIC_TYPE = "IP"
 # SCALAR_INDEX_FIELDS / SCALAR_INDEX_TYPE：按知识库列举与行类型过滤的标量索引。
 SCALAR_INDEX_FIELDS = ("knowledge_id", "kind")
-SCALAR_INDEX_TYPE = "INVERTED"
 # LEDGER_CONSISTENCY_LEVEL：读操作与集合默认的一致性级别（强一致）。
 LEDGER_CONSISTENCY_LEVEL = "Strong"
 # QUERY_ITERATOR_BATCH_SIZE：按知识库全量列举的查询迭代器单批条数。
@@ -79,8 +84,6 @@ DOCUMENT_OUTPUT_FIELDS = (
 # ALL_ROW_FIELDS：账本行读回字段全集（DOCUMENT_OUTPUT_FIELDS 加行类型与说明），
 # 「读旧行、改字段、写回」按此读出整行，写回时不丢字段。
 ALL_ROW_FIELDS = DOCUMENT_OUTPUT_FIELDS + ("kind", "description")
-# LEDGER_COLLECTION_DESCRIPTION：账本集合的说明文本（建集合时写入）。
-LEDGER_COLLECTION_DESCRIPTION = "document ledger (placeholder vector only)"
 
 
 # ===========二、账本字段定义==========
@@ -124,16 +127,12 @@ def build_ledger_fields() -> list[FieldSchema]:
         varchar("created_at"),
         varchar("updated_at"),
         # 占位向量：仅满足「集合必须至少有一个向量字段」约束，永不参与检索。
-        FieldSchema(
-            name=PLACEHOLDER_VECTOR_FIELD,
-            dtype=DataType.FLOAT_VECTOR,
-            dim=PLACEHOLDER_VECTOR_DIM,
-        ),
+        build_placeholder_field(),
     ]
 
 
 # ===========三、Milvus 文档账本==========
-class DocumentLedger:
+class DocumentLedger(MilvusLedgerBase):
     """维护 Milvus 文档账本集合（知识库行与文档行同集合，kind 区分）。
 
     Input:
@@ -153,102 +152,26 @@ class DocumentLedger:
             None。
         """
         self.config = config or Config()
-        # collection_name：账本集合名（取自 [milvus] document_ledger_collection_name）。
-        self.collection_name = self.config.DOCUMENT_LEDGER_COLLECTION_NAME
-        # _client：Milvus 客户端；注入替身时直接复用，缺省惰性构造真实客户端。
-        self._client: Any | None = client
-        self.logger = logger
+        super().__init__(
+            collection_name=self.config.DOCUMENT_LEDGER_COLLECTION_NAME,
+            database=self.config.MILVUS_DATABASE_NAME,
+            host=self.config.MILVUS_HOST,
+            port=int(self.config.MILVUS_PORT),
+            client=client,
+            logger=logger,
+        )
 
-    def _get_client(self) -> Any:
-        """获取 Milvus 客户端（缺省惰性创建真实客户端）。
+    def _fields_definition(self) -> list[FieldSchema]:
+        """返回文档账本集合完整字段定义（16 字段，含占位向量字段）。"""
+        return build_ledger_fields()
 
-        Returns:
-            注入的客户端替身或真实 ``MilvusClient`` 实例。
-        Raises:
-            Exception: 客户端创建或连接失败时透传客户端异常。
-        """
-        if self._client is None:
-            # conf：全局连接配置（Milvus 地址 / 端口 / 数据库名取自 [milvus] 段）。
-            conf = self.config
-            self._client = MilvusClient(
-                uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
-                db_name=conf.MILVUS_DATABASE_NAME,
-            )
-        return self._client
+    def _ledger_scalar_index_fields(self) -> tuple[str, ...]:
+        """返回文档账本需要倒排索引的标量字段（knowledge_id / kind）。"""
+        return SCALAR_INDEX_FIELDS
 
-    def ensure_collection(self) -> None:
-        """确保账本集合存在且字段与定义一致，并加载集合（幂等）。
-
-        创建集合时把默认一致性设为强一致（``consistency_level="Strong"``）：
-        ``query_iterator`` 的服务端按集合默认一致性执行，逐查询传参不生效。
-
-        Returns:
-            None。
-        Raises:
-            RuntimeError: 现存集合字段名集合或字段 dtype 与定义不一致时抛出
-                （提示删除集合重建）。
-            Exception: Milvus 查询、建集合、建索引或加载失败时透传。
-        """
-        client = self._get_client()
-        if not client.has_collection(self.collection_name):
-            # index_params：占位向量索引（FLAT + IP）与 knowledge_id/kind 标量
-            # 索引（INVERTED），与 schema 一并交给 create_collection 创建。
-            index_params = IndexParams()
-            index_params.add_index(
-                field_name=PLACEHOLDER_VECTOR_FIELD,
-                index_type=PLACEHOLDER_INDEX_TYPE,
-                metric_type=PLACEHOLDER_METRIC_TYPE,
-            )
-            for field_name in SCALAR_INDEX_FIELDS:
-                index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
-            schema = CollectionSchema(
-                build_ledger_fields(), description=LEDGER_COLLECTION_DESCRIPTION
-            )
-            client.create_collection(
-                collection_name=self.collection_name,
-                schema=schema,
-                index_params=index_params,
-                consistency_level=LEDGER_CONSISTENCY_LEVEL,
-            )
-            self.logger.info("====文档账本集合创建完成==: %s", self.collection_name)
-        else:
-            # info：describe_collection 返回的现存集合描述（fields 为字段描述列表）。
-            info = client.describe_collection(self.collection_name)
-            self._check_schema_fields(self.collection_name, info.get("fields", []))
-        client.load_collection(self.collection_name)
-
-    @staticmethod
-    def _check_schema_fields(collection_name: str, existing_fields: list[dict]) -> None:
-        """校验现存账本集合字段名集合与各字段 dtype 与定义一致。
-
-        Args:
-            collection_name: 账本集合名（用于错误消息定位）。
-            existing_fields: ``describe_collection`` 返回的字段描述列表。
-        Returns:
-            None。
-        Raises:
-            RuntimeError: 缺少字段、多出字段或字段 dtype 漂移时抛出。
-        """
-        # existing_types：现存字段名 → dtype 映射。
-        existing_types = {field["name"]: field["type"] for field in existing_fields}
-        # expected_fields：账本集合定义字段列表（校验基准）。
-        expected_fields = build_ledger_fields()
-        expected_names = [field.name for field in expected_fields]
-        missing = sorted(set(expected_names) - set(existing_types))
-        extra = sorted(set(existing_types) - set(expected_names))
-        if missing or extra:
-            raise RuntimeError(
-                f"文档账本集合 {collection_name} 字段与定义不一致："
-                f"缺少的字段={missing}，多出的字段={extra}；请删除集合重建"
-            )
-        for definition in expected_fields:
-            existing_type = existing_types[definition.name]
-            if existing_type != definition.dtype:
-                raise RuntimeError(
-                    f"文档账本集合 {collection_name} 字段 {definition.name} "
-                    f"类型不一致（现存 {getattr(existing_type, 'name', existing_type)}，"
-                    f"定义 {definition.dtype.name}）；请删除集合重建"
-                )
+    def _ledger_consistency_level(self) -> str | None:
+        """返回文档账本的集合级一致性级别（强一致，query_iterator 依赖）。"""
+        return LEDGER_CONSISTENCY_LEVEL
 
     def _get_raw_row(self, row_id: str) -> dict | None:
         """按主键读出账本整行（含 kind 与说明；强一致读）。
@@ -314,7 +237,7 @@ class DocumentLedger:
         Returns:
             仅含 ``DOCUMENT_OUTPUT_FIELDS`` 的新字典。
         """
-        return {field: row.get(field) for field in DOCUMENT_OUTPUT_FIELDS}
+        return MilvusLedgerBase._project_row(row, DOCUMENT_OUTPUT_FIELDS)
 
     def _now(self) -> str:
         """返回当前 UTC 时间的 ISO 8601 字符串（账本时间戳统一口径）。"""

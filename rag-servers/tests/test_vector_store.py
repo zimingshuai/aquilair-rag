@@ -10,11 +10,14 @@ knowledge_id/doc_id 标量 INVERTED）；doc_id 删除表达式完成安全转�
 """
 
 import json
+from dataclasses import replace
 
 from pymilvus import DataType
 
 import core.vector_store as vs_mod
+import pipeline.store as pipeline_store_mod
 from core.vector_store import VectorStore
+from core.vector_schema import build_chunk_fields
 
 
 # ===========一、测试替身==========
@@ -77,6 +80,54 @@ class _FakeClient:
         self.queried: dict | None = None
         # count_rows：query 的 count(*) 返回值。
         self.count_rows = 7
+        # metric_type：现存索引的稠密度量（缺失校验用例默认 IP）。
+        self.metric_type = "IP"
+
+    def describe_collection(self, collection_name: str) -> dict:
+        """按定义返回集合字段描述（每项含 name/type/params，供字段校验）。"""
+        return {
+            "fields": [
+                {
+                    "name": name,
+                    "type": dtype,
+                    "params": {
+                        key: value
+                        for key, value in kwargs.items()
+                        if key != "is_primary"
+                    },
+                }
+                for name, dtype, kwargs in build_chunk_fields()
+            ]
+        }
+
+    def _index_details(self) -> dict[str, dict]:
+        """构造与固定索引口径一致的索引详情（稠密/稀疏/两个标量）。"""
+        return {
+            "dense_vector": {
+                "field_name": "dense_vector",
+                "index_type": "AUTOINDEX",
+                "metric_type": self.metric_type,
+            },
+            "sparse_vector": {
+                "field_name": "sparse_vector",
+                "index_type": "SPARSE_INVERTED_INDEX",
+                "metric_type": "IP",
+            },
+            "knowledge_id": {
+                "field_name": "knowledge_id",
+                "index_type": "INVERTED",
+            },
+            "doc_id": {"field_name": "doc_id", "index_type": "INVERTED"},
+        }
+
+    def list_indexes(self, collection_name: str, field_name: str = "") -> list[str]:
+        """返回现存索引名列表（可按字段过滤；索引名与字段名一致）。"""
+        names = list(self._index_details())
+        return [name for name in names if not field_name or name == field_name]
+
+    def describe_index(self, collection_name: str, index_name: str) -> dict:
+        """按索引名返回索引详情。"""
+        return self._index_details()[index_name]
 
     def has_collection(self, collection_name: str) -> bool:
         """返回集合存在性。
@@ -206,8 +257,10 @@ def _store(monkeypatch, client: _FakeClient, metric_type: str = "IP") -> VectorS
     """
     store = VectorStore()
     store.metric_type = metric_type
+    store.spec = replace(store.spec, metric_type=metric_type)
+    client.metric_type = metric_type
     store._client = client
-    monkeypatch.setattr(vs_mod, "IndexParams", _FakeIndexParams)
+    monkeypatch.setattr(pipeline_store_mod, "IndexParams", _FakeIndexParams)
     return store
 
 

@@ -6,7 +6,8 @@
 职责边界（重要）：本模块只负责「存」——集合生命周期（连接/建表/加载/
 索引）、分块写入与删除；检索侧（混合检索与命中解析）已移交
 ``core/searcher.py`` 与 ``core/hybrid_search.py``。集合结构单一事实源是
-``core/vector_schema.py``；索引固定为：稠密 ``AUTOINDEX``（度量由
+``core/vector_schema.py``；建表、字段/索引一致性校验与集合就绪由共享底座
+``pipeline/store.py`` 执行；索引固定为：稠密 ``AUTOINDEX``（度量由
 config.ini ``[retrieval] metric_type`` 指定）+ 稀疏
 ``SPARSE_INVERTED_INDEX`` + IP + ``knowledge_id``/``doc_id`` 标量 INVERTED。
 本客户端连接文档知识库独立的 Milvus database（``[milvus] database_name``）；
@@ -15,27 +16,26 @@ config.ini ``[retrieval] metric_type`` 指定）+ 稀疏
 """
 
 from pymilvus import MilvusClient
-from pymilvus.milvus_client.index import IndexParams
 
 from base.config import Config
 from base.create_logger import logger
 from core.filters import escape_expr
-from core.vector_schema import (
-    DENSE_DIM,
-    SPARSE_METRIC_TYPE,
-    build_chunk_fields,
-    json_list,
+from core.vector_schema import build_chunk_fields, json_list
+from pipeline.store import (
+    DENSE_INDEX_TYPE,
+    SCALAR_INDEX_TYPE,
+    SPARSE_INDEX_TYPE,
+    CollectionSpec,
+    ensure_collection,
 )
 
 
 # ===========一、模块常量==========
-# DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：固定索引类型（无调参机制）。
-DENSE_INDEX_TYPE = "AUTOINDEX"
-SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
-# SCALAR_INDEX_FIELDS / SCALAR_INDEX_TYPE：标量字段的倒排索引——
-# knowledge_id 隔离过滤与 doc_id 文档删除是高频过滤路径。
+# DENSE_INDEX_TYPE / SCALAR_INDEX_TYPE / SPARSE_INDEX_TYPE：索引类型常量由
+# pipeline.store 统一提供并在此保留别名（兼容既有 import 路径）。
+# SCALAR_INDEX_FIELDS：标量字段的倒排索引——knowledge_id 隔离过滤与
+# doc_id 文档删除是高频过滤路径。
 SCALAR_INDEX_FIELDS = ("knowledge_id", "doc_id")
-SCALAR_INDEX_TYPE = "INVERTED"
 # COLLECTION_DESCRIPTION：集合说明文本（建集合时写入）。
 COLLECTION_DESCRIPTION = "rag chunks (dense+sparse hybrid)"
 
@@ -66,6 +66,13 @@ class VectorStore:
         self.logger = logger
         # metric_type：稠密向量度量方式（[retrieval] metric_type；AUTOINDEX 直接使用）。
         self.metric_type = config.METRIC_TYPE
+        # spec：共享存储底座的集合规格（字段来自 vector_schema，度量与标量索引取本层配置）。
+        self.spec = CollectionSpec(
+            fields=tuple(build_chunk_fields()),
+            description=COLLECTION_DESCRIPTION,
+            metric_type=self.metric_type,
+            scalar_index_fields=SCALAR_INDEX_FIELDS,
+        )
         # _client：MilvusClient 实例；注入式替身测试可直接覆盖。
         self._client: MilvusClient | None = None
 
@@ -107,76 +114,26 @@ class VectorStore:
 
     # ===========二 A、集合生命周期==========
     def create_collection_if_not_exists(self) -> None:
-        """确保集合存在且索引就绪并加载（幂等）。
+        """确保集合存在、结构与索引一致并加载（幂等，委托共享存储底座）。
 
-        新建集合按固定索引建表：稠密 ``AUTOINDEX``（度量 ``metric_type``）、
-        稀疏 ``SPARSE_INVERTED_INDEX`` + IP、``knowledge_id`` 与 ``doc_id``
-        标量 ``INVERTED``；已存在的集合只确保加载（load 幂等）。
+        集合不存在时按固定索引建表：稠密 ``AUTOINDEX``（度量
+        ``metric_type``）、稀疏 ``SPARSE_INVERTED_INDEX`` + IP、
+        ``knowledge_id`` 与 ``doc_id`` 标量 ``INVERTED``；已存在的集合
+        先做字段与索引一致性校验（漂移抛共享底座异常）再加载。
 
         Returns:
             None。
         Raises:
+            CollectionSchemaMismatchError: 现存集合字段与定义不一致。
+            CollectionIndexMismatchError: 现存向量索引与配置不一致。
             Exception: 集合、索引创建或加载失败时透传客户端异常。
         """
-        client = self.connect()
-        if not client.has_collection(self.collection_name):
-            client.create_collection(
-                collection_name=self.collection_name,
-                schema=self._build_schema(client),
-                index_params=self._build_index_params(),
-            )
-            self.logger.info(
-                "====Milvus 集合创建完成==: %s（稠密 %s/%s，稀疏 %s/%s）",
-                self.collection_name,
-                DENSE_INDEX_TYPE,
-                self.metric_type,
-                SPARSE_INDEX_TYPE,
-                SPARSE_METRIC_TYPE,
-            )
-        # load_collection 幂等：集合已加载时服务端直接返回。
-        client.load_collection(self.collection_name)
-        self.logger.info("====Milvus 集合准备完成==: %s", self.collection_name)
-
-    def _build_schema(self, client: MilvusClient):
-        """按 ``vector_schema`` 的字段描述构造集合 Schema。
-
-        Args:
-            client: Milvus 客户端（提供 ``create_schema`` 工厂）。
-        Returns:
-            已填齐全部字段的 ``CollectionSchema``。
-        """
-        # schema：固定主键非自增、关闭动态字段（字段白名单契约）。
-        schema = client.create_schema(
-            auto_id=False,
-            enable_dynamic_field=False,
-            description=COLLECTION_DESCRIPTION,
+        ensure_collection(
+            self.connect(),
+            self.collection_name,
+            self.spec,
+            logger=self.logger,
         )
-        # 逐字段构造：name/dtype/kwargs 来自 vector_schema.build_chunk_fields。
-        for field_name, dtype, field_kwargs in build_chunk_fields():
-            schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
-        return schema
-
-    def _build_index_params(self) -> IndexParams:
-        """构造集合全部索引参数（稠密 + 稀疏 + 标量，固定类型）。
-
-        Returns:
-            可交给 ``create_collection`` 的 ``IndexParams``。
-        """
-        # index_params：稠密 AUTOINDEX + 稀疏倒排 + 两个标量字段的 INVERTED。
-        index_params = IndexParams()
-        index_params.add_index(
-            field_name="dense_vector",
-            index_type=DENSE_INDEX_TYPE,
-            metric_type=self.metric_type,
-        )
-        index_params.add_index(
-            field_name="sparse_vector",
-            index_type=SPARSE_INDEX_TYPE,
-            metric_type=SPARSE_METRIC_TYPE,
-        )
-        for field_name in SCALAR_INDEX_FIELDS:
-            index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
-        return index_params
 
     # ===========三、分块写入与删除==========
     def insert_chunks(self, rows: list[dict]) -> list:
