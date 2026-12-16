@@ -1,0 +1,178 @@
+"""统一检索服务：查询编码 → 混合检索（稠密+稀疏）→ 过滤 → 融合排序。
+
+主要 Input：查询文本、检索目标 ``RetrievalTarget``（客户端、集合名、
+输出字段、度量与可选服务端分组字段）、召回上限与可选标量过滤表达式。
+主要 Output：融合排序后的命中列表（每项含 ``id``/``score``/``entity``）。
+
+文档库与本体知识库共用同一套检索编排：本模块只负责把查询编码成双向量并
+委托 ``core.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
+父块去重或分数归一化（这些由各自的编排层完成）。
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+from base.config import Config
+from base.create_logger import logger
+from core.embedding_client import embedding_client
+from core.hybrid_search import execute_hybrid_search
+
+
+# ===========一、检索目标==========
+@dataclass(frozen=True)
+class RetrievalTarget:
+    """描述一个待检索的 Milvus 集合及其检索参数。
+
+    Input:
+        client: 已连接的 ``MilvusClient`` 实例（或测试替身）。
+        collection_name: 目标集合名。
+        output_fields: 命中需要随行返回的字段名元组。
+        metric_type: 稠密向量度量方式（IP / COSINE / L2）。
+        group_by_field: 可选服务端分组字段；None 表示不分组。
+    Return:
+        冻结的检索目标对象，供 ``RetrievalService.retrieve`` 使用。
+    """
+
+    client: Any  # MilvusClient（已连接）或测试替身
+    collection_name: str  # 目标 Milvus 集合名
+    output_fields: tuple[str, ...]  # 命中返回字段白名单
+    metric_type: str  # 稠密向量度量方式
+    group_by_field: str | None = None  # 可选服务端分组字段
+
+
+# ===========二、统一检索服务==========
+class RetrievalService:
+    """文档库与本体知识库共用的唯一检索服务。
+
+    Input:
+        embedder: 双向量编码客户端；缺省使用项目包级单例。
+        fusion_strategy: 融合策略名；缺省取 ``[retrieval]`` 配置。
+        dense_weight: 稠密向量融合权重；缺省取 ``[retrieval]`` 配置。
+        sparse_weight: 稀疏向量融合权重；缺省取 ``[retrieval]`` 配置。
+        rrf_k: RRF 平滑常数；缺省取 ``[retrieval]`` 配置。
+    Return:
+        提供 ``retrieve(...)``：编码查询并执行混合检索，返回融合排序命中。
+    """
+
+    def __init__(
+        self,
+        embedder: Any | None = None,
+        fusion_strategy: str | None = None,
+        dense_weight: float | None = None,
+        sparse_weight: float | None = None,
+        rrf_k: int | None = None,
+    ) -> None:
+        """装配编码客户端与融合参数（缺省值取自全局 ``[retrieval]`` 配置）。
+
+        Args:
+            embedder: 双向量编码客户端；None 时使用包级单例。
+            fusion_strategy: 融合策略名；None 时取配置 ``FUSION_STRATEGY``。
+            dense_weight: 稠密向量权重；None 时取配置 ``DENSE_WEIGHT``。
+            sparse_weight: 稀疏向量权重；None 时取配置 ``SPARSE_WEIGHT``。
+            rrf_k: RRF 平滑常数；None 时取配置 ``RRF_K``。
+        Returns:
+            None。
+        """
+        # conf：全局配置实例，提供 [retrieval] 段缺省融合参数。
+        conf = Config()
+        self.logger = logger
+        # embedder：双向量编码客户端（注入替身优先，否则用包级单例）。
+        self.embedder = embedder if embedder is not None else embedding_client
+        # 融合参数：显式入参优先，未传时回退全局 [retrieval] 段配置。
+        self.fusion_strategy = (
+            fusion_strategy if fusion_strategy is not None else conf.FUSION_STRATEGY
+        )
+        self.dense_weight = (
+            dense_weight if dense_weight is not None else conf.DENSE_WEIGHT
+        )
+        self.sparse_weight = (
+            sparse_weight if sparse_weight is not None else conf.SPARSE_WEIGHT
+        )
+        self.rrf_k = rrf_k if rrf_k is not None else conf.RRF_K
+
+    def retrieve(
+        self,
+        query: str,
+        target: RetrievalTarget,
+        limit: int,
+        expr: str | None = None,
+    ) -> list[dict]:
+        """编码查询文本并在目标集合内执行稠密+稀疏混合检索。
+
+        Args:
+            query: 待编码与检索的查询文本。
+            target: 检索目标（客户端、集合名、输出字段、度量与分组字段）。
+            limit: 单路召回数量上限（语义由调用方按 top_k 与放大倍数决定）。
+            expr: 可选的 Milvus 标量过滤表达式。
+        Returns:
+            融合排序后的命中列表，每项含 ``id``/``score``/``entity``。
+        Raises:
+            Exception: 查询向量编码失败时记录中文错误日志后原样抛出；
+                Milvus 检索失败时透传客户端异常（不吞、不降级）。
+        """
+        #   1. 查询编码：一次编码同时取得稠密与稀疏向量。
+        try:
+            dense_vectors, sparse_vectors = self.embedder.encode([query])
+        except Exception as exc:
+            self.logger.error("====查询向量编码失败==: %s", exc)
+            raise
+        #   2. 混合检索：过滤、融合参数与分组字段全部按目标与配置透传。
+        return execute_hybrid_search(
+            client=target.client,
+            collection_name=target.collection_name,
+            dense_vec=dense_vectors[0],
+            sparse_vec=sparse_vectors[0],
+            limit=limit,
+            expr=expr,
+            output_fields=list(target.output_fields),
+            metric_type=target.metric_type,
+            fusion_strategy=self.fusion_strategy,
+            dense_weight=self.dense_weight,
+            sparse_weight=self.sparse_weight,
+            rrf_k=self.rrf_k,
+            group_by_field=target.group_by_field,
+        )
+
+
+# ===========三、模块导出==========
+# retrieval_service：统一检索服务包级单例（默认编码器与全局配置）。
+retrieval_service = RetrievalService()
+
+
+# ===========四、模块调试入口==========
+if __name__ == "__main__":
+
+    class _DemoEmbedder:
+        """调试入口用编码器替身：返回固定双向量（不连真实向量服务）。"""
+
+        def encode(self, texts: list[str]):
+            """返回与输入条数对应的固定稠密与稀疏向量。
+
+            Args:
+                texts: 待编码文本列表。
+            Returns:
+                二元组（稠密向量列表、稀疏向量列表）。
+            """
+            return [[0.1, 0.2]], [{1: 0.5}]
+
+    class _DemoClient:
+        """调试入口用 Milvus 客户端替身：返回一条固定命中（不连真实 Milvus）。"""
+
+        def hybrid_search(self, **kwargs):
+            """忽略真实检索参数并返回固定命中。
+
+            Args:
+                kwargs: 共享检索力学传入的检索参数。
+            Returns:
+                MilvusClient 形状的两层命中列表。
+            """
+            return [[{"id": "demo-1", "distance": 0.9, "entity": {"name": "示例"}}]]
+
+    # demo_target：调试入口使用的检索目标（假集合与假客户端）。
+    demo_target = RetrievalTarget(
+        client=_DemoClient(),
+        collection_name="demo",
+        output_fields=("name",),
+        metric_type="IP",
+    )
+    print(retrieval_service.retrieve("冷链温度要求", demo_target, limit=3))
