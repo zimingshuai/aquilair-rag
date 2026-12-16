@@ -11,8 +11,8 @@
 职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体
 同步的唯一写入链路是 ``ingestion/ontology/indexer.py``（逐项目：拉取→校验→编码
 →写 Milvus→写账本），管理接口只投递同步意图并立即返回；模型与元素
-读取全部委托 ``sources/ontology/ledger`` 账本（Milvus）；项目下线清理委托
-``ontology/store``（drop 该项目元素集合）与账本 ``delete_model``。查询
+读取全部委托 ``vector_store/ontology_ledger`` 账本（Milvus）；项目下线清理委托
+``vector_store/collections``（drop 该项目元素集合）与账本 ``delete_model``。查询
 失败返回明确错误码并记日志，不吞异常返回空数据冒充成功。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。触发式同步

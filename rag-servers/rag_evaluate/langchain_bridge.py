@@ -1,14 +1,14 @@
 """RAGAS 与项目自有模型服务之间的 Langchain 适配桥。
 
-主要 Input：``pipeline/llm_client`` 与 ``pipeline/embedding_client`` 的客户端
+主要 Input：``base/llm_client`` 与 ``vector_store/embedding_client`` 的客户端
 （缺省用包级单例）。
 主要 Output：ragas ``evaluate`` 可直接消费的 Langchain ``BaseChatModel``
 与 ``Embeddings`` 实现。
 
 依赖边界：ragas 声明的 langchain / openai 传递依赖仅其自身使用；本桥
 不引入 ``langchain-openai`` / openai SDK——LLM 调用复用项目统一的
-requests 栈（``pipeline/llm_client``），语义向量复用向量客户端的
-稠密通道（``pipeline/embedding_client``），连接参数与密钥全部沿用既有配置。
+requests 栈（``base/llm_client``），语义向量复用向量客户端的
+稠密通道（``vector_store/embedding_client``），连接参数与密钥全部沿用既有配置。
 """
 
 from typing import Any, List, Optional

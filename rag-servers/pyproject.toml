@@ -83,7 +83,7 @@ dependencies = [
 ]
 
 # OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，
-# sources/documents/edu_document_loaders/edu_vlm_ocr.py），本地不依赖
+# ingestion/edu_document_loaders/edu_vlm_ocr.py），本地不依赖
 # rapidocr / paddle / onnxruntime。
 
 [dependency-groups]
