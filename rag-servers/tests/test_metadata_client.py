@@ -4,7 +4,7 @@
 注入的令牌与替身 ``requests.get``。
 主要 Output：URL / 请求头 / 超时透传与各类异常映射的断言结果。
 
-隔离策略：替身响应对象替换 ``sources.ontology.metadata_client.requests.get``，
+隔离策略：替身响应对象替换 ``ingestion.ontology.metadata_client.requests.get``，
 不连接任何真实平台；测试用的地址、项目 ID 与令牌均为假值常量（非
 真实凭据）。
 """
@@ -12,9 +12,9 @@
 import pytest
 import requests
 
-import sources.ontology.metadata_client as metadata_client
+import ingestion.ontology.metadata_client as metadata_client
 from sources.ontology.config import OntologyConfig
-from sources.ontology.metadata_client import (
+from ingestion.ontology.metadata_client import (
     MetadataApiError,
     MetadataAuthError,
     MetadataClient,

@@ -14,7 +14,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from tqdm import tqdm
 
-from sources.documents.edu_document_loaders.edu_vlm_ocr import recognize_image
+from ingestion.edu_document_loaders.edu_vlm_ocr import recognize_image
 
 
 # ===========一、PPT 加载器==========

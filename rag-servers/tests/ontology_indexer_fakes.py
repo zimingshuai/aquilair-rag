@@ -15,7 +15,7 @@ mark_failed / encode / ``__call__``），共享一份调用日志供序列断言
 import pytest
 
 from sources.ontology.config import OntologyConfig
-from sources.ontology.indexer import OntologyIndexer
+from ingestion.ontology.indexer import OntologyIndexer
 from ontology_fixtures import make_entity, make_model, make_relation, sample_model
 
 

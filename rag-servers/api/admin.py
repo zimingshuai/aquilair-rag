@@ -8,7 +8,7 @@
 
 职责边界：本模块只做鉴权、参数校验、信封组装与编排委托——入库与重建
 的唯一写入链路仍是 ``sources/documents/sync_service``（含 §5.4 入库前幂等清理与单
-文档失败隔离），本体元数据同步的唯一写入链路是 ``sources/ontology/indexer.py``
+文档失败隔离），本体元数据同步的唯一写入链路是 ``ingestion/ontology/indexer.py``
 （拉取→校验→编码→写 Milvus→写账本），文档库账本读写归
 ``sources/documents/document_ledger``（Milvus 文档账本），本体账本归
 ``sources/ontology/ledger``，对象存储归 ``sources/documents/minio_client``，向量清理归
@@ -80,12 +80,12 @@ from api.search import create_search_router
 from api.system import create_system_router
 from base.config import Config
 from base.create_logger import logger
-from sources.documents.sync_service import sync_service
+from ingestion.sync_service import sync_service
 from vector_store.collections import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
-from sources.documents.doc_ids import stable_doc_id
+from ingestion.doc_ids import stable_doc_id
 from vector_store.document_ledger import document_ledger
-from sources.documents.minio_client import minio_client
+from ingestion.minio_client import minio_client
 
 
 # ===========一、模块常量==========

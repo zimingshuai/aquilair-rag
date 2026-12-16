@@ -18,13 +18,13 @@ import time
 from base import hashing
 from base.config import Config
 from base.create_logger import logger
-from sources.documents.document_processor import document_processor
+from ingestion.document_processor import document_processor
 from vector_store.embedding_client import embedding_client
-from sources.documents.sync_helpers import build_vector_rows, extract_name_from_key
+from ingestion.sync_helpers import build_vector_rows, extract_name_from_key
 from vector_store.collections import vector_store
-from sources.documents.doc_ids import stable_doc_id
+from ingestion.doc_ids import stable_doc_id
 from vector_store.document_ledger import document_ledger
-from sources.documents.minio_client import minio_client
+from ingestion.minio_client import minio_client
 
 
 # ===========一、同步服务配置==========

@@ -4,7 +4,7 @@
 ``data`` 字段，WorkspaceData 结构）与模型标识 model_id。
 主要 Output：带六类元素正向索引（refCode -> 元素 dict）、属性归属索引与六个
 反向索引的 :class:`ModelIndex`，以及展示辅助 display / property_display / counts，
-供引用完整性校验（sources.ontology.validate）与单元化（sources.ontology.elements）使用。
+供引用完整性校验（ingestion.ontology.validate）与单元化（ingestion.ontology.elements）使用。
 """
 
 # ===========一、协议常量==========

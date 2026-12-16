@@ -19,7 +19,7 @@ from langchain_core.document_loaders import BaseLoader
 from PIL import Image
 from tqdm import tqdm
 
-from sources.documents.edu_document_loaders.edu_vlm_ocr import recognize_image
+from ingestion.edu_document_loaders.edu_vlm_ocr import recognize_image
 
 
 # ===========一、Word 加载器==========

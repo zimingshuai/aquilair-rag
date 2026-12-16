@@ -11,15 +11,15 @@
 
 import pytest
 
-import sources.ontology.indexer as indexer_module
-from sources.ontology.indexer import (
+import ingestion.ontology.indexer as indexer_module
+from ingestion.ontology.indexer import (
     OntologySyncBusyError,
     OntologyValidationError,
     validate_elements,
 )
-from sources.ontology.metadata_client import MetadataRequestError
-from sources.ontology.model import ModelIndex
-from sources.ontology.validate import validate_model
+from ingestion.ontology.metadata_client import MetadataRequestError
+from ingestion.ontology.model import ModelIndex
+from ingestion.ontology.validate import validate_model
 from ontology_indexer_fakes import (
     EXPECTED_INGEST_SEQUENCE,
     MOCK_PROJECT_ID,
@@ -139,7 +139,7 @@ def test_index_build_failure_marks_failed_and_reraises(tmp_path, monkeypatch) ->
     """验证索引构建与校验步骤意外抛异常：mark_failed 后原样抛出。
 
     现有校验器对任意畸形输入都收集为错误清单而不抛异常，故用
-    monkeypatch 替换 ``sources.ontology.indexer.validate_model`` 注入意外异常。
+    monkeypatch 替换 ``ingestion.ontology.indexer.validate_model`` 注入意外异常。
 
     Args:
         tmp_path: pytest 临时目录。

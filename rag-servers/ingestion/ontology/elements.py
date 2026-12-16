@@ -1,6 +1,6 @@
 """本体检索单元构建：把指定入库类型的工作区元素转为可检索的单元 dict。
 
-主要 Input：:class:`sources.ontology.model.ModelIndex`（已建好引用索引的工作区模型）
+主要 Input：:class:`ingestion.ontology.model.ModelIndex`（已建好引用索引的工作区模型）
 与入库元素类型集合 ``indexed_types``。
 主要 Output：``build_elements`` 产出的元素 dict 列表——每个单元含 id /
 model_id / element_type / ref_code / name / enabled / parent_id /
@@ -9,22 +9,22 @@ Milvus 本体元数据集合。
 
 单元契约要点：
 - 只构建 ``indexed_types`` 内的类型（从模型对应段取，段名见
-  ``sources.ontology.model.SECTION_BY_TYPE``）；规则 / 动作 / 函数的 ``parent_id`` 为自身；
+  ``ingestion.ontology.model.SECTION_BY_TYPE``）；规则 / 动作 / 函数的 ``parent_id`` 为自身；
 - ``enabled``：仅严格 False 视为停用；
-- ``payload``：由 ``sources.ontology.element_payload`` 构建（definition 剔除全部
+- ``payload``：由 ``ingestion.ontology.element_payload`` 构建（definition 剔除全部
   ``position`` 键 + derived 反向关联），``content_hash`` 为其内容摘要；
 - 标识字段（id / ref_code / name）超长直接抛 ValueError（不截断），
   ``search_text`` 超长按 UTF-8 字节截断并记录中文警告日志。
 """
 
 from base.create_logger import logger
-from sources.ontology.element_payload import build_payload, payload_hash
-from sources.ontology.flatten import (
+from ingestion.ontology.element_payload import build_payload, payload_hash
+from ingestion.ontology.flatten import (
     TYPE_LABELS,
     name_text,
     render_search_text,
 )
-from sources.ontology.model import INDEXABLE_ELEMENT_TYPES, REF_KEY, SECTION_BY_TYPE, ModelIndex
+from ingestion.ontology.model import INDEXABLE_ELEMENT_TYPES, REF_KEY, SECTION_BY_TYPE, ModelIndex
 from vector_store.schemas import (
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
@@ -153,7 +153,7 @@ def _build_element(model: ModelIndex, element_type: str, definition: dict) -> di
     _ensure_identity_length(label, "name", name, NAME_MAX_LENGTH)
     #   2. 渲染编码文本（超限走截断 + 警告日志）
     search_text = _clip_search_text(render_search_text(definition, element_type, model), label)
-    #   3. 载荷与哈希（definition 剔除全部 position 键，见 sources.ontology.element_payload）
+    #   3. 载荷与哈希（definition 剔除全部 position 键，见 ingestion.ontology.element_payload）
     payload = build_payload(element_type, definition, model)
     return {
         "id": id_value, "model_id": model.model_id, "element_type": element_type, "ref_code": ref,
@@ -168,11 +168,11 @@ def build_elements(model: ModelIndex, indexed_types: tuple[str, ...]) -> list[di
     """把指定入库类型的工作区元素构建为检索单元列表。
 
     只构建 ``indexed_types`` 内的类型，按 ``indexed_types`` 的顺序从模型
-    对应段取元素；非 dict 的段内元素由校验层（sources.ontology.validate）拦截，
+    对应段取元素；非 dict 的段内元素由校验层（ingestion.ontology.validate）拦截，
     此处跳过。
 
     Args:
-        model: 已建好索引的工作区模型（sources.ontology.model.ModelIndex）。
+        model: 已建好索引的工作区模型（ingestion.ontology.model.ModelIndex）。
         indexed_types: 入库元素类型集合（须属于 ``INDEXABLE_ELEMENT_TYPES``）。
     Returns:
         元素 dict 列表（键固定为 ELEMENT_FIELD_KEYS 的 10 键）。
@@ -195,7 +195,7 @@ def build_elements(model: ModelIndex, indexed_types: tuple[str, ...]) -> list[di
 
 # ===========五、模块调试入口==========
 if __name__ == "__main__":
-    from sources.ontology.model import ModelIndex
+    from ingestion.ontology.model import ModelIndex
 
     # demo_model：最小模型（覆盖规则 / 动作 / 函数三类入库元素，中文示例数据）。
     demo_model = {

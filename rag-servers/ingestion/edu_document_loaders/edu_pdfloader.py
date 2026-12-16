@@ -15,7 +15,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from base.create_logger import logger
-from sources.documents.edu_document_loaders.edu_vlm_ocr import recognize_image
+from ingestion.edu_document_loaders.edu_vlm_ocr import recognize_image
 
 # ===========一、OCR 筛选配置==========
 # PDF OCR 控制：只对宽高超过页面一定比例（图片宽/页面宽，图片高/页面高）的图片进行 OCR。

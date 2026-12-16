@@ -6,8 +6,8 @@
 
 import copy
 
-from sources.ontology.model import ModelIndex
-from sources.ontology.validate import PENDING_MARK_PREFIX, validate_model
+from ingestion.ontology.model import ModelIndex
+from ingestion.ontology.validate import PENDING_MARK_PREFIX, validate_model
 from ontology_fixtures import sample_model
 
 # ===========一、正向样例与错误1（必填段）==========

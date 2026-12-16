@@ -26,8 +26,8 @@ import re
 from base.config import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
 # INDEXABLE_ELEMENT_TYPES：可入库元素类型（规则 / 动作 / 函数），
 # indexed_element_types 的合法取值以其为界——只引用不另写一份
-# （sources/ontology/model.py 是定义处）。
-from sources.ontology.model import INDEXABLE_ELEMENT_TYPES
+# （ingestion/ontology/model.py 是定义处）。
+from ingestion.ontology.model import INDEXABLE_ELEMENT_TYPES
 
 
 # ===========一、模块常量==========

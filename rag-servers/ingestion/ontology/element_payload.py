@@ -1,11 +1,11 @@
 """本体单元载荷构建：definition 深拷贝剔除 position、derived 反向关联与内容哈希。
 
 主要 Input：可入库元素定义 dict（rule / action / function）与
-:class:`sources.ontology.model.ModelIndex`（已建好引用索引的工作区模型）。
+:class:`ingestion.ontology.model.ModelIndex`（已建好引用索引的工作区模型）。
 主要 Output：``build_payload`` 产出的载荷 dict——``definition`` 为原始定义
 剔除全部 ``position`` 键的深拷贝、``derived`` 为反向关联（只存引用码与
 名称）；``payload_hash`` 为载荷规范化 JSON 的 sha256 十六进制摘要。
-供 ``sources.ontology.elements`` 组装检索单元时使用。
+供 ``ingestion.ontology.elements`` 组装检索单元时使用。
 
 反向关联结构（按元素类型）：
 - 规则：全部动作绑定去重；
@@ -16,8 +16,8 @@
 import hashlib
 import json
 
-from sources.ontology.flatten import name_text, ref_or_missing
-from sources.ontology.model import REF_KEY, ModelIndex, iter_rule_bindings
+from ingestion.ontology.flatten import name_text, ref_or_missing
+from ingestion.ontology.model import REF_KEY, ModelIndex, iter_rule_bindings
 
 
 # ===========一、definition 深拷贝剔除 position==========
@@ -180,7 +180,7 @@ def payload_hash(payload: dict) -> str:
 
 # ===========四、模块调试入口==========
 if __name__ == "__main__":
-    from sources.ontology.model import ModelIndex
+    from ingestion.ontology.model import ModelIndex
 
     # demo_model：最小模型（规则绑定动作，动作步骤调用函数）。
     demo_model = {

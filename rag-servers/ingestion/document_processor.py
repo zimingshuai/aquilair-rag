@@ -17,19 +17,19 @@ from langchain_core.document_loaders import BaseLoader
 
 from base.config import Config
 from base.create_logger import logger
-from sources.documents.pdf_flag import is_pdf_extension
-from sources.documents.edu_document_loaders.edu_docloader import OCRDOCLoader
-from sources.documents.edu_document_loaders.edu_htmlloader import HTMLLoader
-from sources.documents.edu_document_loaders.edu_imgloader import OCRIMGLoader
-from sources.documents.edu_document_loaders.edu_mdloader import MarkdownFileLoader
-from sources.documents.edu_document_loaders.edu_pdfloader import OCRPDFLoader
-from sources.documents.edu_document_loaders.edu_pptloader import OCRPPTLoader
-from sources.documents.edu_document_loaders.edu_txtloader import TextFileLoader
-from sources.documents.edu_document_loaders.edu_xlsxloader import XLSXLoader
-from sources.documents.edu_text_spliter.edu_chinese_recursive_text_splitter import (
+from ingestion.pdf_flag import is_pdf_extension
+from ingestion.edu_document_loaders.edu_docloader import OCRDOCLoader
+from ingestion.edu_document_loaders.edu_htmlloader import HTMLLoader
+from ingestion.edu_document_loaders.edu_imgloader import OCRIMGLoader
+from ingestion.edu_document_loaders.edu_mdloader import MarkdownFileLoader
+from ingestion.edu_document_loaders.edu_pdfloader import OCRPDFLoader
+from ingestion.edu_document_loaders.edu_pptloader import OCRPPTLoader
+from ingestion.edu_document_loaders.edu_txtloader import TextFileLoader
+from ingestion.edu_document_loaders.edu_xlsxloader import XLSXLoader
+from ingestion.edu_text_spliter.edu_chinese_recursive_text_splitter import (
     ChineseRecursiveTextSplitter,
 )
-from sources.documents.edu_text_spliter.edu_markdown_structure_splitter import (
+from ingestion.edu_text_spliter.edu_markdown_structure_splitter import (
     MarkdownStructureSplitter,
 )
 
@@ -166,7 +166,7 @@ class DocumentProcessor:
 
         try:
             # 延迟导入：纯递归场景无需安装 modelscope/torch。
-            from sources.documents.edu_text_spliter.edu_model_text_spliter import AliTextSplitter
+            from ingestion.edu_text_spliter.edu_model_text_spliter import AliTextSplitter
         except Exception as exc:
             self.logger.warning("====语义切分器不可用，回退递归切分==: %s", exc)
             return self._split_parent_recursive(text)

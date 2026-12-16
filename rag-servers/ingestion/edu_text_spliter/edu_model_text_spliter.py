@@ -14,11 +14,10 @@ from langchain_text_splitters import CharacterTextSplitter
 
 # ===========一、模型 pipeline 单例==========
 # MODEL_DIR：语义切分模型目录（位于 rag-servers 根下；本文件在
-# sources/documents/edu_text_spliter/ 下，向上三级到达 rag-servers 根）。
+# ingestion/edu_text_spliter/ 下，向上两级到达 rag-servers 根）。
 MODEL_DIR = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),
-        "..",
         "..",
         "..",
         "nlp_bert_document-segmentation_chinese-base",

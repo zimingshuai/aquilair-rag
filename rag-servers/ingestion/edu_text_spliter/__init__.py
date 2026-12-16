@@ -6,7 +6,7 @@
 
 from typing import Any
 
-from sources.documents.edu_text_spliter.edu_chinese_recursive_text_splitter import (
+from ingestion.edu_text_spliter.edu_chinese_recursive_text_splitter import (
     ChineseRecursiveTextSplitter,
 )
 
@@ -26,7 +26,7 @@ def __getattr__(name: str) -> Any:
         ImportError: 使用语义切分器但未安装 ModelScope 时抛出。
     """
     if name == "AliTextSplitter":
-        from sources.documents.edu_text_spliter.edu_model_text_spliter import AliTextSplitter
+        from ingestion.edu_text_spliter.edu_model_text_spliter import AliTextSplitter
 
         return AliTextSplitter
     raise AttributeError(f"edu_text_spliter 包没有属性 {name!r}")

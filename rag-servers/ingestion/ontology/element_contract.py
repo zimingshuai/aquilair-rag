@@ -4,7 +4,7 @@
 主要 Output：契约满足时静默通过；任一元素违规立即抛 ``ValueError``
 （点名元素序号、元素 ID 与违规字段）。
 
-被 ``sources/ontology/indexer.py`` 在写 Milvus 之前调用——单元化模块的缺陷
+被 ``ingestion/ontology/indexer.py`` 在写 Milvus 之前调用——单元化模块的缺陷
 不能写坏库。纯函数：不修改入参、不产生副作用；校验规则与账本
 ``replace_model`` 及元素集合 Schema 所需的业务字段一致。
 """

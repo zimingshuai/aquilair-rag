@@ -31,13 +31,13 @@ from datetime import datetime, timezone
 from base.create_logger import logger
 from vector_store.embedding_client import EmbeddingClient, embedding_client
 from sources.ontology.config import OntologyConfig
-from sources.ontology.element_contract import validate_elements
-from sources.ontology.elements import build_elements
+from ingestion.ontology.element_contract import validate_elements
+from ingestion.ontology.elements import build_elements
 from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
-from sources.ontology.metadata_client import MetadataClient
-from sources.ontology.model import ModelIndex
+from ingestion.ontology.metadata_client import MetadataClient
+from ingestion.ontology.model import ModelIndex
 from vector_store.collections import OntologyStore
-from sources.ontology.validate import validate_model
+from ingestion.ontology.validate import validate_model
 
 
 # ===========一、模块常量与异常==========
@@ -153,7 +153,7 @@ class OntologyIndexer:
             embedder: 双向量编码客户端；缺省取项目包级单例。
             builder: 单元化函数（``(ModelIndex, tuple[str, ...]) -> list[dict]``，
                 第二参数为入库元素类型集合）；缺省取
-                ``sources.ontology.elements.build_elements``。
+                ``ingestion.ontology.elements.build_elements``。
             indexed_element_types: 覆盖用的入库元素类型集合；None 时取
                 ``config.INDEXED_ELEMENT_TYPES``（注入用于测试与定向同步）。
         Returns:

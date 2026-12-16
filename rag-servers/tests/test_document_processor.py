@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from sources.documents.document_processor import DocumentProcessor
+from ingestion.document_processor import DocumentProcessor
 
 
 # ===========一、测试夹具与样例工具==========

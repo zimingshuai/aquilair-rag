@@ -4,7 +4,7 @@
 主要 Output：索引结构与展示行为正确性的通过或失败报告。
 """
 
-from sources.ontology.model import ModelIndex
+from ingestion.ontology.model import ModelIndex
 from ontology_fixtures import (
     make_action,
     make_algorithm,

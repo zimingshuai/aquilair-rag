@@ -1,6 +1,6 @@
 """工作区模型引用完整性校验。
 
-主要 Input：sources.ontology.model.ModelIndex（已建好引用索引的工作区模型）。
+主要 Input：ingestion.ontology.model.ModelIndex（已建好引用索引的工作区模型）。
 主要 Output：ValidationResult——errors 为必须拒绝入库的错误清单，warnings
 为可入库但需知会的警告清单；消息按模型内出现顺序排列，定位前缀统一为
 「元素类型「名称」（refCode）：问题」。
@@ -9,7 +9,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from sources.ontology.model import (
+from ingestion.ontology.model import (
     MISSING_NAME,
     MODEL_SECTIONS,
     NAME_KEY,
@@ -22,7 +22,7 @@ from sources.ontology.model import (
     iter_action_steps,
     iter_rule_bindings,
 )
-from sources.ontology.operands import iter_parameter_operands, iter_step_dependencies
+from ingestion.ontology.operands import iter_parameter_operands, iter_step_dependencies
 
 # ===========一、协议常量与校验结果==========
 # PENDING_MARK_PREFIX：平台"待讨论 / 待处理"名称标记前缀（名称以它开头需知会）。
@@ -404,7 +404,7 @@ def validate_model(model: ModelIndex) -> ValidationResult:
     纯函数：不修改入参，多条消息按模型内出现顺序排列。
 
     Args:
-        model: 已建好索引的工作区模型（sources.ontology.model.ModelIndex）。
+        model: 已建好索引的工作区模型（ingestion.ontology.model.ModelIndex）。
     Returns:
         ValidationResult；errors 任一条存在即不可入库。
     """

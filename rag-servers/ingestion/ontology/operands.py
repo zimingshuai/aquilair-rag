@@ -2,11 +2,11 @@
 
 主要 Input：动作步骤 dict（ActionStep，含 stepType 与对应配置对象）。
 主要 Output：步骤内 ``type=parameter`` 的操作数列表与步骤对外依赖
-（实体 / 函数 / 算法）引用列表，供引用完整性校验（sources.ontology.validate）
+（实体 / 函数 / 算法）引用列表，供引用完整性校验（ingestion.ontology.validate）
 检查「使用了未声明的参数」与「依赖了已停用的元素」。
 """
 
-from sources.ontology.model import (
+from ingestion.ontology.model import (
     STEP_TYPE_ALGORITHM,
     STEP_TYPE_DATA,
     STEP_TYPE_FUNCTION,

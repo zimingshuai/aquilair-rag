@@ -18,7 +18,7 @@ import re
 from pymilvus import DataType
 
 from base.hashing import chunk_text_hash
-from sources.ontology.model import ELEMENT_TYPES
+from ingestion.ontology.model import ELEMENT_TYPES
 from vector_store.collection import DENSE_DIM, SCALAR_INDEX_TYPE
 
 

@@ -8,16 +8,16 @@ ref_or_missing 各项契约断言的通过报告。
 
 import pytest
 
-from sources.ontology.flatten import (
+from ingestion.ontology.flatten import (
     TYPE_LABELS,
     is_skipped_key,
     name_text,
     ref_or_missing,
     render_search_text,
 )
-from sources.ontology.model import MISSING_NAME, ModelIndex
+from ingestion.ontology.model import MISSING_NAME, ModelIndex
 from vector_store.schemas import SEARCH_TEXT_MAX_LENGTH
-from sources.ontology.elements import utf8_size
+from ingestion.ontology.elements import utf8_size
 
 
 def _index() -> ModelIndex:

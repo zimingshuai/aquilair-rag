@@ -1,7 +1,7 @@
 """本体元素通用 JSON 扁平化渲染：把元素定义 dict 的字符串叶子渲染为编码文本。
 
 主要 Input：元素定义 dict（工作区模型中的 rule / action / function 等元素）、
-元素类型字符串与 :class:`sources.ontology.model.ModelIndex`（引用码 -> 展示名索引）。
+元素类型字符串与 :class:`ingestion.ontology.model.ModelIndex`（引用码 -> 展示名索引）。
 主要 Output：``render_search_text`` 产出的编码文本（首行类型/名称/引用码，
 之后收集全部字符串叶子并解析引用名、去重保序、按 UTF-8 字节截断）。
 
@@ -11,7 +11,7 @@
   ``id`` 不收集（嵌套结构里的 ``id`` 是业务标识，照常收集）。
 """
 
-from sources.ontology.model import MISSING_NAME, REF_KEY, ModelIndex
+from ingestion.ontology.model import MISSING_NAME, REF_KEY, ModelIndex
 
 # ===========一、公共常量==========
 # TYPE_LABELS：元素类型 -> 中文类型名（检索文本首行用）。
@@ -128,7 +128,7 @@ def render_search_text(definition: dict, element_type: str, model: ModelIndex) -
     if element_type not in TYPE_LABELS:
         raise ValueError(f"未知的元素类型：{element_type}")
     # 延迟导入：elements 模块在顶层导入本模块，函数内导入避免循环依赖
-    from sources.ontology.elements import clip_utf8
+    from ingestion.ontology.elements import clip_utf8
     from vector_store.schemas import SEARCH_TEXT_MAX_LENGTH
 
     # header：首行「类型：名称（refCode）」

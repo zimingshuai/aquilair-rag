@@ -9,7 +9,7 @@ from typing import Iterator
 from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
 
-from sources.documents.edu_document_loaders.edu_vlm_ocr import recognize_image
+from ingestion.edu_document_loaders.edu_vlm_ocr import recognize_image
 
 
 # ===========一、图片加载器==========

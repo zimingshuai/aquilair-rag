@@ -9,7 +9,7 @@ import copy
 
 import pytest
 
-from sources.ontology.elements import (
+from ingestion.ontology.elements import (
     ELEMENT_FIELD_KEYS,
     build_elements,
     clip_utf8,
@@ -17,7 +17,7 @@ from sources.ontology.elements import (
     payload_hash,
     utf8_size,
 )
-from sources.ontology.model import (
+from ingestion.ontology.model import (
     INDEXABLE_ELEMENT_TYPES,
     MISSING_NAME,
     SECTION_BY_TYPE,

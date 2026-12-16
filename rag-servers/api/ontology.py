@@ -9,7 +9,7 @@
 项目清理回执（集合删除 + 账本行删除）。
 
 职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体
-同步的唯一写入链路是 ``sources/ontology/indexer.py``（逐项目：拉取→校验→编码
+同步的唯一写入链路是 ``ingestion/ontology/indexer.py``（逐项目：拉取→校验→编码
 →写 Milvus→写账本），管理接口只投递同步意图并立即返回；模型与元素
 读取全部委托 ``sources/ontology/ledger`` 账本（Milvus）；项目下线清理委托
 ``ontology/store``（drop 该项目元素集合）与账本 ``delete_model``。查询
@@ -32,7 +32,7 @@ from pydantic import BaseModel
 from api.envelope import error, ok
 from base.create_logger import logger
 from sources.ontology.config import OntologyConfig
-from sources.ontology.indexer import OntologyIndexer
+from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.collections import OntologyStore
 
