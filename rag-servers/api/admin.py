@@ -81,10 +81,10 @@ from api.system import create_system_router
 from base.config import Config
 from base.create_logger import logger
 from sources.documents.sync_service import sync_service
-from sources.documents.vector_store import vector_store
+from vector_store.collections import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
 from sources.documents.doc_ids import stable_doc_id
-from sources.documents.document_ledger import document_ledger
+from vector_store.document_ledger import document_ledger
 from sources.documents.minio_client import minio_client
 
 

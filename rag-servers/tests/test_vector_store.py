@@ -14,10 +14,10 @@ from dataclasses import replace
 
 from pymilvus import DataType
 
-import sources.documents.vector_store as vs_mod
-import pipeline.store as pipeline_store_mod
-from sources.documents.vector_store import VectorStore
-from sources.documents.vector_schema import build_chunk_fields
+import vector_store.collections as vs_mod
+import vector_store.collection as pipeline_store_mod
+from vector_store.collections import VectorStore
+from vector_store.schemas import build_chunk_fields
 
 
 # ===========一、测试替身==========

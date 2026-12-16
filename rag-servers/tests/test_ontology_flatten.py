@@ -16,7 +16,7 @@ from sources.ontology.flatten import (
     render_search_text,
 )
 from sources.ontology.model import MISSING_NAME, ModelIndex
-from sources.ontology.schema import SEARCH_TEXT_MAX_LENGTH
+from vector_store.schemas import SEARCH_TEXT_MAX_LENGTH
 from sources.ontology.elements import utf8_size
 
 

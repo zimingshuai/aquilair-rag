@@ -13,7 +13,7 @@
 from base.config import Config
 from pipeline.retriever import MAX_TOP_K
 from sources.documents.rag_system import rag_system
-from sources.documents.vector_store import vector_store
+from vector_store.collections import vector_store
 
 
 # ===========一、模块常量==========

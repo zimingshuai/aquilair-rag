@@ -16,6 +16,8 @@ from typing import Any
 from pymilvus import CollectionSchema, DataType
 from pymilvus.milvus_client.index import IndexParams
 
+from vector_store.filters import json_list
+
 
 # ===========一、模块常量==========
 # DENSE_DIM：Milvus 稠密向量字段维度；须与 config.ini ``[embedding] dimensions``
@@ -300,7 +302,157 @@ def ensure_collection(
         logger.info("====Milvus 集合准备完成==: %s", collection_name)
 
 
-# ===========六、模块调试入口==========
+# ===========六、通用集合操作类==========
+class VectorCollection:
+    """Milvus 集合的统一行级操作封装（insert/delete/count/drop 唯一实现）。
+
+    Input:
+        client: 已连接的 ``MilvusClient`` 实例或测试替身。
+        collection_name: 目标集合名。
+        spec: 集合规格（字段、索引与一致性级别来源）。
+        logger: 可选日志记录器。
+    Return:
+        提供集合就绪、写入、删除、计数、删除集合与客户端访问能力。
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        collection_name: str,
+        spec: CollectionSpec,
+        logger: Any | None = None,
+    ) -> None:
+        """保存客户端、集合名与规格（不触发 Milvus 调用）。
+
+        Args:
+            client: MilvusClient 实例或测试替身。
+            collection_name: 目标集合名。
+            spec: 集合规格。
+            logger: 可选日志记录器。
+        Returns:
+            None。
+        """
+        self._client = client
+        self.collection_name = collection_name
+        self.spec = spec
+        self.logger = logger
+
+    def ensure(self) -> None:
+        """确保集合存在、结构与索引一致并加载（委托 ensure_collection）。
+
+        Returns:
+            None。
+        Raises:
+            CollectionSchemaMismatchError: 现存集合字段与规格不一致。
+            CollectionIndexMismatchError: 现存向量索引与规格不一致。
+            Exception: Milvus 建集合、建索引或加载失败时透传。
+        """
+        ensure_collection(
+            self._client, self.collection_name, self.spec, logger=self.logger
+        )
+
+    def has_collection(self) -> bool:
+        """判断集合当前是否存在。
+
+        Returns:
+            集合存在返回 True，否则返回 False。
+        """
+        return bool(self._client.has_collection(self.collection_name))
+
+    def get_client(self) -> Any:
+        """返回本集合绑定的 Milvus 客户端。
+
+        Returns:
+            ``MilvusClient`` 实例或测试替身。
+        """
+        return self._client
+
+    def _insert_raw(self, rows: list[dict]) -> list:
+        """执行一次 Milvus 写入并返回主键列表（空输入不调用客户端）。
+
+        Args:
+            rows: 待写入的字典行列表。
+        Returns:
+            主键列表；输入为空时返回空列表。
+        """
+        if not rows:
+            return []
+        result = self._client.insert(collection_name=self.collection_name, data=rows)
+        return list(result.get("ids") or [])
+
+    def insert(self, rows: list[dict]) -> int:
+        """批量写入行并返回写入条数（空输入直接返回 0）。
+
+        Args:
+            rows: 待写入的字典行列表。
+        Returns:
+            写入行数；空列表返回 0。
+        """
+        if not rows:
+            return 0
+        self._insert_raw(rows)
+        return len(rows)
+
+    def insert_with_ids(self, rows: list[dict]) -> list:
+        """批量写行并返回 Milvus 主键列表（文档库写入契约）。
+
+        Args:
+            rows: 待写入的字典行列表。
+        Returns:
+            Milvus 返回的主键列表；输入为空时返回空列表。
+        """
+        return self._insert_raw(rows)
+
+    def delete(self, expression: str) -> None:
+        """按过滤表达式删除行。
+
+        Args:
+            expression: Milvus 标量过滤表达式。
+        Returns:
+            None。
+        """
+        self._client.delete(
+            collection_name=self.collection_name, filter=expression
+        )
+
+    def delete_by_ids(self, ids: list[str]) -> None:
+        """按主键列表删除行（空列表跳过）。
+
+        Args:
+            ids: 待删除的主键列表。
+        Returns:
+            None。
+        """
+        if not ids:
+            return
+        self.delete(f"id in {json_list(ids)}")
+
+    def count(self) -> int:
+        """统计集合实体数量（服务端 count(*)）。
+
+        Returns:
+            集合实体总数。
+        """
+        rows = self._client.query(
+            collection_name=self.collection_name,
+            filter="",
+            output_fields=["count(*)"],
+        )
+        return int(rows[0].get("count(*)") or 0) if rows else 0
+
+    def drop(self) -> bool:
+        """删除集合（不存在时返回 False，幂等）。
+
+        Returns:
+            集合存在并已删除返回 True；不存在返回 False。
+        """
+        if not self.has_collection():
+            return False
+        self._client.drop_collection(self.collection_name)
+        return True
+
+
+# ===========七、模块调试入口==========
 if __name__ == "__main__":
     # spec：用于人工观察底座产物形态的最小集合规格（主键 + 双向量 + 标量字段）。
     spec = CollectionSpec(

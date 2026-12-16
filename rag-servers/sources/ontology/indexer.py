@@ -29,14 +29,14 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 
 from base.create_logger import logger
-from pipeline.embedding_client import EmbeddingClient, embedding_client
+from vector_store.embedding_client import EmbeddingClient, embedding_client
 from sources.ontology.config import OntologyConfig
 from sources.ontology.element_contract import validate_elements
 from sources.ontology.elements import build_elements
-from sources.ontology.ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
+from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from sources.ontology.metadata_client import MetadataClient
 from sources.ontology.model import ModelIndex
-from sources.ontology.store import OntologyStore
+from vector_store.collections import OntologyStore
 from sources.ontology.validate import validate_model
 
 

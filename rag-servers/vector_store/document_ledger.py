@@ -4,7 +4,7 @@
 主要 Output：账本行查询结果与写入结果（返回字段名与原 PostgreSQL 账本契约一致）。
 
 集合生命周期（惰性客户端、建集合、字段一致性校验、加载）继承
-``pipeline.ledger.MilvusLedgerBase``；设计约束（Milvus 事实限制）：Milvus 集合
+``vector_store.ledger.MilvusLedgerBase``；设计约束（Milvus 事实限制）：Milvus 集合
 必须至少有一个向量字段——账本集合的 ``placeholder_vector`` 仅用于满足该约束，
 永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引（稠密向量维度
 服务端要求 2~32768，1 维被拒，故取 2）。
@@ -27,8 +27,9 @@ from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
-from pipeline.filters import escape_expr
-from pipeline.ledger import (
+from vector_store.collection import SCALAR_INDEX_TYPE
+from vector_store.filters import escape_expr
+from vector_store.ledger import (
     PLACEHOLDER_INDEX_TYPE,
     PLACEHOLDER_METRIC_TYPE,
     PLACEHOLDER_VECTOR_DIM,
@@ -36,7 +37,6 @@ from pipeline.ledger import (
     MilvusLedgerBase,
     build_placeholder_field,
 )
-from pipeline.store import SCALAR_INDEX_TYPE
 
 
 # ===========一、模块常量==========
@@ -66,7 +66,7 @@ LEDGER_VARCHAR_LIMITS = {
     "created_at": 64,     # 创建时间（ISO 8601 UTC 字符串）
     "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
 }
-# PLACEHOLDER_*：占位向量字段常量复用 pipeline.ledger（在此保留别名兼容既有
+# PLACEHOLDER_*：占位向量字段常量复用 vector_store.ledger（在此保留别名兼容既有
 # import 路径）；写入固定 [0.0, 0.0]，建 FLAT + IP 索引保证集合可加载。
 PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
 # SCALAR_INDEX_FIELDS / SCALAR_INDEX_TYPE：按知识库列举与行类型过滤的标量索引。

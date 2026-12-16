@@ -9,7 +9,7 @@
 ``replace_model`` 及元素集合 Schema 所需的业务字段一致。
 """
 
-from sources.ontology.schema import ELEMENT_TYPES
+from vector_store.schemas import ELEMENT_TYPES
 
 
 # ===========一、契约常量==========

@@ -33,8 +33,8 @@ from api.envelope import error, ok
 from base.create_logger import logger
 from sources.ontology.config import OntologyConfig
 from sources.ontology.indexer import OntologyIndexer
-from sources.ontology.ledger import OntologyLedger
-from sources.ontology.store import OntologyStore
+from vector_store.ontology_ledger import OntologyLedger
+from vector_store.collections import OntologyStore
 
 
 # ===========一、模块常量==========

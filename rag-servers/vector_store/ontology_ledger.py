@@ -7,10 +7,10 @@
 
 集合布局：模型账本集合共享（每项目一行）；元素集合按项目物理隔离，
 集合名 = ``[ontology] collection_prefix`` 前缀 + 项目 ID 规范化（命名
-单一来源 ``sources.ontology.schema.project_collection_name``）——同名/同引用码的
+单一来源 ``vector_store.schemas.project_collection_name``）——同名/同引用码的
 元素绝不超过项目边界互相混入。跨项目精确查询按配置项目逐集合查询后
 合并。模型账本集合生命周期（惰性客户端、建集合、字段一致性校验、加载）
-继承 ``pipeline.ledger.MilvusLedgerBase``。设计约束（两条 Milvus 事实限制）：
+继承 ``vector_store.ledger.MilvusLedgerBase``。设计约束（两条 Milvus 事实限制）：
 1. Milvus 集合必须至少有一个向量字段——账本集合的 ``placeholder_vector``
    仅用于满足该约束，永不用于检索，写入时固定 ``[0.0, 0.0]`` 并建 FLAT + IP 索引；
 2. 工作区模型快照约 370 KB，超过 JSON 字段单行大小上限——账本不保存快照。
@@ -23,10 +23,9 @@ from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
-from pipeline.filters import escape_expr
 from sources.ontology.config import OntologyConfig
-from sources.ontology.schema import project_collection_name
-from pipeline.ledger import (
+from vector_store.filters import escape_expr
+from vector_store.ledger import (
     PLACEHOLDER_INDEX_TYPE,
     PLACEHOLDER_METRIC_TYPE,
     PLACEHOLDER_VECTOR_DIM,
@@ -34,6 +33,7 @@ from pipeline.ledger import (
     MilvusLedgerBase,
     build_placeholder_field,
 )
+from vector_store.schemas import project_collection_name
 
 
 # ===========一、模块常量==========
@@ -55,7 +55,7 @@ LEDGER_VARCHAR_LIMITS = {
     "synced_at": 64,      # 最近一次成功同步时间（ISO 8601 UTC 字符串）
     "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
 }
-# PLACEHOLDER_*：占位向量字段常量复用 pipeline.ledger（在此保留别名兼容既有
+# PLACEHOLDER_*：占位向量字段常量复用 vector_store.ledger（在此保留别名兼容既有
 # import 路径），永不用于检索，写入固定 [0.0, 0.0]。
 PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
 # MODEL_OUTPUT_FIELDS：模型账本行返回字段全集（不含快照与占位向量）。
@@ -286,7 +286,7 @@ class OntologyLedger(MilvusLedgerBase):
         Returns:
             None。
         Raises:
-            RuntimeError: 元素集合不存在时抛出（创建由 ``sources/ontology/store.py`` 负责）。
+            RuntimeError: 元素集合不存在时抛出（创建由 ``vector_store/collections.py`` 负责）。
             Exception: Milvus 查询存在性或加载失败时透传客户端异常。
         """
         if not client.has_collection(collection_name):

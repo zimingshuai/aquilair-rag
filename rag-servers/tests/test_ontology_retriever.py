@@ -16,7 +16,7 @@ import pytest
 
 from sources.ontology.config import OntologyConfig
 from sources.ontology.retriever import OntologyRetriever
-from sources.ontology.schema import ONTOLOGY_OUTPUT_FIELDS
+from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、测试常量==========

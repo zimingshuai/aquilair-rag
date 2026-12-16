@@ -16,7 +16,7 @@
 
 from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
 
-from pipeline.store import SPARSE_METRIC_TYPE
+from vector_store.collection import SPARSE_METRIC_TYPE
 
 
 # ===========一、融合粗排器与分数归一化==========

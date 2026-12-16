@@ -19,7 +19,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from pipeline.embedding_client import EmbeddingClient, embedding_client
+from vector_store.embedding_client import EmbeddingClient, embedding_client
 from pipeline.llm_client import LLMClient, llm_client
 
 

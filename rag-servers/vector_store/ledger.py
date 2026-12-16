@@ -16,7 +16,7 @@ from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 from pymilvus.milvus_client.index import IndexParams
 
 from base.create_logger import logger as default_logger
-from pipeline.store import SCALAR_INDEX_TYPE
+from vector_store.collection import SCALAR_INDEX_TYPE
 
 
 # ===========一、模块常量==========

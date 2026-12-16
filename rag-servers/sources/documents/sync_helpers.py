@@ -6,7 +6,7 @@
 
 import os
 
-from sources.documents.vector_schema import chunk_content_hash
+from vector_store.schemas import chunk_content_hash
 
 
 # ===========一、对象键解析==========

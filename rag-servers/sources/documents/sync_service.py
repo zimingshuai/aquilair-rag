@@ -19,11 +19,11 @@ from base import hashing
 from base.config import Config
 from base.create_logger import logger
 from sources.documents.document_processor import document_processor
-from pipeline.embedding_client import embedding_client
+from vector_store.embedding_client import embedding_client
 from sources.documents.sync_helpers import build_vector_rows, extract_name_from_key
-from sources.documents.vector_store import vector_store
+from vector_store.collections import vector_store
 from sources.documents.doc_ids import stable_doc_id
-from sources.documents.document_ledger import document_ledger
+from vector_store.document_ledger import document_ledger
 from sources.documents.minio_client import minio_client
 
 

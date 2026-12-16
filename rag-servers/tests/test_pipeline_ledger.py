@@ -9,8 +9,8 @@
 import pytest
 from pymilvus import DataType, FieldSchema
 
-import pipeline.ledger as ledger_module
-from pipeline.ledger import (
+import vector_store.ledger as ledger_module
+from vector_store.ledger import (
     PLACEHOLDER_COLLECTION_DESCRIPTION,
     PLACEHOLDER_INDEX_TYPE,
     PLACEHOLDER_METRIC_TYPE,
@@ -19,7 +19,7 @@ from pipeline.ledger import (
     MilvusLedgerBase,
     build_placeholder_field,
 )
-from pipeline.store import SCALAR_INDEX_TYPE
+from vector_store.collection import SCALAR_INDEX_TYPE
 
 
 # ===========一、测试替身与子类==========

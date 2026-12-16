@@ -14,7 +14,7 @@ from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
-from pipeline.embedding_client import embedding_client
+from vector_store.embedding_client import embedding_client
 from pipeline.hybrid_search import execute_hybrid_search
 
 

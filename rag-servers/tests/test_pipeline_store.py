@@ -11,7 +11,7 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 from pymilvus import DataType
 
-from pipeline.store import (
+from vector_store.collection import (
     DENSE_INDEX_TYPE,
     SCALAR_INDEX_TYPE,
     SPARSE_INDEX_TYPE,

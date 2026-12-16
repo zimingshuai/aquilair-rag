@@ -18,7 +18,7 @@ from sources.documents.rag_system import (
     GROUP_BY_PARENT_FIELD,
     rag_system,
 )
-from sources.documents.vector_schema import HYBRID_OUTPUT_FIELDS
+from vector_store.schemas import HYBRID_OUTPUT_FIELDS
 
 
 # ===========一、测试辅助==========

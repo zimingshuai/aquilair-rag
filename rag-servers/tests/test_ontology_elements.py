@@ -23,7 +23,7 @@ from sources.ontology.model import (
     SECTION_BY_TYPE,
     ModelIndex,
 )
-from sources.ontology.schema import (
+from vector_store.schemas import (
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
     REF_CODE_MAX_LENGTH,

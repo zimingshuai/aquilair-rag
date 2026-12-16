@@ -10,8 +10,8 @@ import pytest
 from pymilvus import DataType
 from types import SimpleNamespace
 
-from sources.ontology.schema import SCALAR_INDEX_TYPE, build_ontology_fields
-from sources.ontology.store import (
+from vector_store.schemas import SCALAR_INDEX_TYPE, build_ontology_fields
+from vector_store.collections import (
     DENSE_INDEX_TYPE,
     OntologyIndexMismatchError,
     OntologySchemaMismatchError,

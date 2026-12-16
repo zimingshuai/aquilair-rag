@@ -18,7 +18,7 @@ from arkruntime import Ark
 
 from base.config import Config
 from base.create_logger import logger
-from pipeline.store import DENSE_DIM
+from vector_store.collection import DENSE_DIM
 
 
 # ===========一、向量模型客户端==========

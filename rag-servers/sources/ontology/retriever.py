@@ -7,8 +7,8 @@
 
 职责边界：本模块是编排层，只回答「怎么过滤、怎么打分」；双向量编码与
 混合检索委托统一检索服务 ``pipeline/retriever.py``（一套方法通用），
-元素行的集合定位与客户端委托 ``sources/ontology/store.py``（Milvus，按项目独立
-集合），元素精确查询委托 ``sources/ontology/ledger.py``（按项目集合的标量查询）。
+元素行的集合定位与客户端委托 ``vector_store/collections.py``（Milvus，按项目独立
+集合），元素精确查询委托 ``vector_store/ontology_ledger.py``（按项目集合的标量查询）。
 项目范围：语义检索
 面向**单个项目**——缺省查默认项目（``config.DEFAULT_PROJECT_ID``），
 可传 ``project_id`` 指定其他项目（须在配置列表内），不存在「默认检索
@@ -22,15 +22,15 @@
 """
 
 from base.create_logger import logger
-from pipeline.embedding_client import EmbeddingClient
-from pipeline.filters import escape_expr, json_list
+from vector_store.embedding_client import EmbeddingClient
+from vector_store.filters import escape_expr, json_list
 from pipeline.hybrid_search import normalize_scores
 from pipeline.retriever import SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
 from pipeline.retriever import retrieval_service as retrieval_service_instance
 from sources.ontology.config import OntologyConfig
-from sources.ontology.ledger import OntologyLedger
-from sources.ontology.schema import ONTOLOGY_OUTPUT_FIELDS
-from sources.ontology.store import OntologyStore
+from vector_store.ontology_ledger import OntologyLedger
+from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
+from vector_store.collections import OntologyStore
 
 
 # ===========一、编排常量==========

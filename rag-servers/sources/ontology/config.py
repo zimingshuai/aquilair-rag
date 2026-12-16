@@ -151,7 +151,7 @@ class OntologyConfig:
         # [milvus] database_name，两库隔离互不影响）；必填项，代码不内置默认。
         self.DATABASE_NAME = self.cf.get("ontology", "database_name", fallback="")
         # COLLECTION_PREFIX：本体元素集合名前缀——集合按项目独立，实际集合
-        # 名 = 前缀 + 项目 ID 规范化（命名规则单一来源 sources.ontology.schema）。
+        # 名 = 前缀 + 项目 ID 规范化（命名规则单一来源 vector_store.schemas）。
         self.COLLECTION_PREFIX = self.cf.get(
             "ontology", "collection_prefix", fallback="elements"
         )

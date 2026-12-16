@@ -129,7 +129,7 @@ def render_search_text(definition: dict, element_type: str, model: ModelIndex) -
         raise ValueError(f"未知的元素类型：{element_type}")
     # 延迟导入：elements 模块在顶层导入本模块，函数内导入避免循环依赖
     from sources.ontology.elements import clip_utf8
-    from sources.ontology.schema import SEARCH_TEXT_MAX_LENGTH
+    from vector_store.schemas import SEARCH_TEXT_MAX_LENGTH
 
     # header：首行「类型：名称（refCode）」
     header = (

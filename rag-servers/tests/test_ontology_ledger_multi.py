@@ -13,8 +13,8 @@
 import pytest
 from pymilvus import CollectionSchema, MilvusClient
 
-from sources.ontology.ledger import MODEL_OUTPUT_FIELDS, OntologyLedger, build_ledger_fields
-from sources.ontology.schema import build_ontology_fields
+from vector_store.ontology_ledger import MODEL_OUTPUT_FIELDS, OntologyLedger, build_ledger_fields
+from vector_store.schemas import build_ontology_fields
 from ontology_ledger_fakes import (
     LEDGER_COLLECTION,
     MOCK_PROJECT_ID,
@@ -30,7 +30,7 @@ from ontology_ledger_fakes import (
 
 # ===========一、测试辅助==========
 def _ontology_element_schema():
-    """按 ``sources.ontology.schema`` 字段描述构造元素集合 Schema（MilvusClient 方式）。
+    """按 ``vector_store.schemas`` 字段描述构造元素集合 Schema（MilvusClient 方式）。
 
     Returns:
         已填齐全部定义字段的 ``CollectionSchema``。

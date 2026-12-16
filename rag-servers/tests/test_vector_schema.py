@@ -10,8 +10,8 @@ MilvusClient.create_schema 构造；索引构造与调参校验已随固定索�
 
 from pymilvus import DataType, MilvusClient
 
-from pipeline.store import DENSE_DIM, SPARSE_METRIC_TYPE
-from sources.documents.vector_schema import (
+from vector_store.collection import DENSE_DIM, SPARSE_METRIC_TYPE
+from vector_store.schemas import (
     HYBRID_OUTPUT_FIELDS,
     build_chunk_fields,
 )
@@ -93,7 +93,7 @@ def test_legacy_index_tuning_symbols_removed() -> None:
     Returns:
         None；断言失败说明旧符号残留（调用方可能误用）。
     """
-    import sources.documents.vector_schema as vs_schema_mod
+    import vector_store.schemas as vs_schema_mod
 
     for gone in (
         "validate_dense_params",

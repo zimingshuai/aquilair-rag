@@ -1,6 +1,6 @@
 """验证本体元数据集合的字段定义、集合命名与常量（纯结构断言，不连 Milvus）。
 
-主要 Input：``sources.ontology.schema`` 的字段描述构造函数、集合命名函数与模块常量。
+主要 Input：``vector_store.schemas`` 的字段描述构造函数、集合命名函数与模块常量。
 主要 Output：字段名顺序、类型、长度、主键、输出字段白名单与按项目独立
 集合名派生规则的验证结果。
 """
@@ -8,8 +8,8 @@
 import pytest
 from pymilvus import DataType, MilvusClient
 
-from pipeline.store import DENSE_DIM
-from sources.ontology.schema import (
+from vector_store.collection import DENSE_DIM
+from vector_store.schemas import (
     DEFINITION_FIELDS,
     ELEMENT_TYPE_MAX_LENGTH,
     ELEMENT_TYPES,

@@ -14,7 +14,7 @@ import copy
 from pymilvus import CollectionSchema
 
 from base.config import Config
-from sources.documents.document_ledger import DocumentLedger, build_ledger_fields
+from vector_store.document_ledger import DocumentLedger, build_ledger_fields
 
 
 # ===========一、测试常量==========

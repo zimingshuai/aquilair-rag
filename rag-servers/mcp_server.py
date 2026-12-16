@@ -40,7 +40,7 @@ from base.config import Config
 from base.create_logger import logger
 from sources.documents import query_service as knowledge_query_service
 from sources.ontology import query_service as ontology_query_service
-from sources.documents.document_ledger import document_ledger
+from vector_store.document_ledger import document_ledger
 
 
 # ===========一、模块常量==========

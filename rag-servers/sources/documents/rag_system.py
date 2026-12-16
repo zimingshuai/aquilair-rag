@@ -18,19 +18,19 @@ import time
 
 from base.config import Config
 from base.create_logger import logger
-from pipeline.filters import FILTERABLE_FIELDS as _FILTERABLE_FIELDS
-from pipeline.filters import build_expr as _build_filter_expr
+from vector_store.filters import FILTERABLE_FIELDS as _FILTERABLE_FIELDS
+from vector_store.filters import build_expr as _build_filter_expr
 from pipeline.hybrid_search import normalize_scores
 from sources.documents.searcher import searcher as searcher_instance
-from sources.documents.vector_schema import HYBRID_OUTPUT_FIELDS
-from sources.documents.vector_store import vector_store
+from vector_store.schemas import HYBRID_OUTPUT_FIELDS
+from vector_store.collections import vector_store
 from pipeline.retriever import SCORE_SOURCE_FUSION, RetrievalTarget
 from pipeline.retriever import retrieval_service as retrieval_service_instance
 
 
 # ===========一、编排常量==========
 # FILTERABLE_FIELDS：兼容再导出——过滤白名单与 metadata_condition 翻译
-# 已下沉 ``pipeline/filters.py``（2026-08-27），此处保留名字供既有引用方使用。
+# 已下沉 ``vector_store/filters.py``（2026-08-27），此处保留名字供既有引用方使用。
 FILTERABLE_FIELDS = _FILTERABLE_FIELDS
 # GROUP_BY_PARENT_FIELD：服务端分组字段——检索下放 Milvus 按 parent_id
 # 分组、每组只返回分值最佳的 1 条子块（客户端仍保留父块去重）。
@@ -77,7 +77,7 @@ class RAGSystem:
             top_k: 返回条数；缺省用配置 ``retrieval_k``。
             score_threshold: 分数阈值（0~1，归一化融合分）；低于阈值的片段被丢弃。
             metadata_condition: 可选过滤条件，支持结构化形态与平坦
-                字典形态（翻译规则见 ``pipeline/filters.py``）。
+                字典形态（翻译规则见 ``vector_store/filters.py``）。
         Returns:
             records 列表，每项含 ``content``（父块全文）、``title``、
             ``metadata``（溯源信息）与 ``score``（0~1 相关度）。
@@ -181,7 +181,7 @@ class RAGSystem:
     def _build_expr(self, knowledge_id: str, metadata_condition: dict | None) -> str:
         """构造知识库隔离 + 元数据过滤的完整表达式。
 
-        翻译与校验已下沉 ``pipeline/filters.py``：本方法保留为薄委托，
+        翻译与校验已下沉 ``vector_store/filters.py``：本方法保留为薄委托，
         维持 ``retrieve(...)`` 对内签名不变。
 
         Args:

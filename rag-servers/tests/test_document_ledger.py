@@ -10,7 +10,7 @@ from datetime import datetime
 
 import pytest
 from pymilvus import DataType, FieldSchema
-from sources.documents.document_ledger import (
+from vector_store.document_ledger import (
     ALL_ROW_FIELDS,
     DOCUMENT_OUTPUT_FIELDS,
     ERROR_MSG_MAX_LENGTH,

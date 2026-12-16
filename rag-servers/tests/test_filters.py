@@ -11,7 +11,7 @@
 
 import pytest
 
-from pipeline.filters import (
+from vector_store.filters import (
     COMPARISON_OPERATORS,
     FILTERABLE_FIELDS,
     build_expr,

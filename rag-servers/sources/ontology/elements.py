@@ -25,7 +25,7 @@ from sources.ontology.flatten import (
     render_search_text,
 )
 from sources.ontology.model import INDEXABLE_ELEMENT_TYPES, REF_KEY, SECTION_BY_TYPE, ModelIndex
-from sources.ontology.schema import (
+from vector_store.schemas import (
     ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
     REF_CODE_MAX_LENGTH,
