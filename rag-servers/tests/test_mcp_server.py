@@ -4,8 +4,8 @@
 函数，注册只影响协议层）。
 主要 Output：工具返回字典或结构化 error 的断言结果。
 
-隔离策略：``_ensure_milvus`` 置空、``rag_system.retrieve`` 与账本查询
-替换为可断言的桩函数——单元测试不触碰真实 Milvus；协议层
+隔离策略：共享检索服务的 ``_ensure_milvus`` 置空、``rag_system.retrieve``
+与账本查询替换为可断言的桩函数——单元测试不触碰真实 Milvus；协议层
 行为（SSE 握手/工具清单）由真实链路冒烟覆盖。
 """
 
@@ -15,19 +15,20 @@ from datetime import datetime
 import pytest
 
 import mcp_server
+from core import query_service as query_service_mod
 
 
 # ===========一、测试辅助==========
 @pytest.fixture()
 def stub_env(monkeypatch) -> None:
-    """公共隔离：跳过 Milvus 连接。
+    """公共隔离：跳过共享检索服务的 Milvus 连接。
 
     Args:
         monkeypatch: pytest 属性替换工具。
     Returns:
         None。
     """
-    monkeypatch.setattr(mcp_server, "_ensure_milvus", lambda: None)
+    monkeypatch.setattr(query_service_mod, "_ensure_milvus", lambda: None)
 
 
 def _stub_retrieve(monkeypatch, records=None, error=None) -> dict:
@@ -58,7 +59,7 @@ def _stub_retrieve(monkeypatch, records=None, error=None) -> dict:
             raise error
         return records if records is not None else []
 
-    monkeypatch.setattr(mcp_server.rag_system, "retrieve", fake_retrieve)
+    monkeypatch.setattr(query_service_mod.rag_system, "retrieve", fake_retrieve)
     return captured
 
 
@@ -124,7 +125,7 @@ def test_search_clamps_out_of_range_params(stub_env, monkeypatch) -> None:
     """
     captured = _stub_retrieve(monkeypatch, records=[])
     mcp_server.search_knowledge("查询", top_k=99, score_threshold=1.5)
-    assert captured["top_k"] == mcp_server.MAX_TOP_K
+    assert captured["top_k"] == query_service_mod.MAX_TOP_K
     assert captured["score_threshold"] == 1.0
 
     captured.clear()

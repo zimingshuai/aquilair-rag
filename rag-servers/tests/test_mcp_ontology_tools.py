@@ -4,10 +4,10 @@
 返回函数，注册只影响协议层）。
 主要 Output：工具返回字典或结构化 error 的断言结果。
 
-隔离策略：``_get_ontology_retriever`` 替换为注入替身检索器（记录调用
-参数），懒构造路径替换 ``OntologyRetriever`` 为计数桩——单元测试不
-触碰真实 Milvus/PostgreSQL/本体平台；替身数据全部为假值，不含真实
-平台地址、项目 ID 或密钥。
+隔离策略：共享本体检索服务的 ``_get_ontology_retriever`` 替换为注入替身
+检索器（记录调用参数），懒构造路径替换 ``OntologyRetriever`` 为计数桩——
+单元测试不触碰真实 Milvus/PostgreSQL/本体平台；替身数据全部为假值，不含
+真实平台地址、项目 ID 或密钥。
 """
 
 import json
@@ -15,6 +15,7 @@ import json
 import pytest
 
 import mcp_server
+from ontology import query_service as ontology_query_service
 
 
 # ===========一、替身与样例==========
@@ -73,7 +74,7 @@ class _StubRetriever:
 
 @pytest.fixture()
 def stub_retriever(monkeypatch) -> _StubRetriever:
-    """注入替身检索器（替换 ``_get_ontology_retriever``，不连真实服务）。
+    """注入替身检索器（替换共享服务 ``_get_ontology_retriever``，不连真实服务）。
 
     Args:
         monkeypatch: pytest 属性替换工具。
@@ -81,7 +82,9 @@ def stub_retriever(monkeypatch) -> _StubRetriever:
         替身检索器实例（可按用例预设返回值与异常）。
     """
     stub = _StubRetriever()
-    monkeypatch.setattr(mcp_server, "_get_ontology_retriever", lambda: stub)
+    monkeypatch.setattr(
+        ontology_query_service, "_get_ontology_retriever", lambda: stub
+    )
     return stub
 
 
@@ -161,7 +164,7 @@ def test_search_ontology_clamps_top_k_and_threshold(stub_retriever) -> None:
     """
     mcp_server.search_ontology("查询", top_k=99, score_threshold=1.5)
     captured = stub_retriever.search_calls[0]
-    assert captured["top_k"] == mcp_server.MAX_TOP_K
+    assert captured["top_k"] == ontology_query_service.MAX_TOP_K
     assert captured["score_threshold"] == 1.0
 
     mcp_server.search_ontology("查询", top_k=0, score_threshold=-0.5)
@@ -246,14 +249,16 @@ def test_tool_calls_build_retriever_once(monkeypatch) -> None:
             return []
 
     #   1. 重置缓存保证隔离，并拦截真实构造（不装配 Milvus/PG 依赖）。
-    monkeypatch.setattr(mcp_server, "_ontology_retriever", None)
-    monkeypatch.setattr(mcp_server, "OntologyRetriever", _CountingRetriever)
+    monkeypatch.setattr(ontology_query_service, "_ontology_retriever", None)
+    monkeypatch.setattr(
+        ontology_query_service, "OntologyRetriever", _CountingRetriever
+    )
     #   2. 首次调用走真实 _get_ontology_retriever 缓存路径。
-    first = mcp_server._get_ontology_retriever()
-    second = mcp_server._get_ontology_retriever()
+    first = ontology_query_service._get_ontology_retriever()
+    second = ontology_query_service._get_ontology_retriever()
     mcp_server.search_ontology("任意查询")
     assert len(built) == 1
-    assert built[0] is mcp_server.ontology_config
+    assert built[0] is ontology_query_service.ontology_config
     assert first is second
 
 
@@ -263,9 +268,11 @@ def test_import_does_not_construct_retriever() -> None:
     Returns:
         None；导入期缓存已被填充即失败。
     """
-    # _ontology_retriever 是模块级懒缓存，唯一写入方是 _get_ontology_retriever；
-    # 导入完成后仍为 None 即证明导入期未构造、未连接任何服务。
-    assert mcp_server._ontology_retriever is None
+    # _ontology_retriever 是共享服务模块级懒缓存，唯一写入方是
+    # _get_ontology_retriever；MCP 模块不再持有缓存/构造器即证明委托共享服务，
+    # 导入完成后缓存仍为 None 证明导入期未构造、未连接任何服务。
+    assert not hasattr(mcp_server, "_ontology_retriever")
+    assert ontology_query_service._ontology_retriever is None
 
 
 def test_health_and_instructions_cover_search_ontology() -> None:

@@ -38,24 +38,20 @@ from mcp.server.mcpserver import MCPServer
 
 from base.config import Config
 from base.create_logger import logger
-from core.rag_system import rag_system
-from core.vector_store import vector_store
-from ontology.config import OntologyConfig
-from ontology.retriever import OntologyRetriever
+from core import query_service as knowledge_query_service
+from ontology import query_service as ontology_query_service
 from storage.document_ledger import document_ledger
 
 
 # ===========一、模块常量==========
 # config：应用配置单例（导入期 fail-fast 校验 config.ini）。
 config = Config()
-# ontology_config：本体元数据检索配置单例（导入期即校验 config.ini
-# ``[ontology]`` 段，fail-fast 写法对齐 config = Config()；仅读配置，
-# 导入期不连接任何服务）。
-ontology_config = OntologyConfig()
-# DEFAULT_KNOWLEDGE_ID：当前单库部署的默认知识库（工具不暴露该参数，
-# 多库化后再扩展）；MAX_TOP_K：单次返回条数防御上限。
-DEFAULT_KNOWLEDGE_ID = config.DEFAULT_KNOWLEDGE_ID
-MAX_TOP_K = 20
+# ontology_config：本体配置单例（复用共享检索服务模块的实例；导入期即校验
+# config.ini ``[ontology]`` 段，仅读配置，不连接任何服务）。
+ontology_config = ontology_query_service.ontology_config
+# DEFAULT_KNOWLEDGE_ID：当前单库部署的默认知识库（复用共享检索服务模块的
+# 配置值；工具不暴露该参数，多库化后再扩展）。
+DEFAULT_KNOWLEDGE_ID = knowledge_query_service.DEFAULT_KNOWLEDGE_ID
 # LIST_DOC_FIELDS：list_documents 输出字段白名单——对 LLM 有用的最小集，
 # etag/content_hash/object_key 等内部字段不进工具结果。
 LIST_DOC_FIELDS = (
@@ -92,30 +88,7 @@ mcp = MCPServer(
     ),
 )
 
-# _milvus_ready：懒连接标记（首用连接，幂等；进程内共享）。
-_milvus_ready = False
-# _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、
-# 不连接任何服务，首次经 _get_ontology_retriever 构建后进程内复用。
-_ontology_retriever = None
-
-
 # ===========二、公共辅助==========
-def _ensure_milvus() -> None:
-    """确保 Milvus 已连接且集合就绪（幂等，失败透传异常）。
-
-    Returns:
-        None。
-    Raises:
-        Exception: Milvus 连接或集合准备失败时透传客户端异常。
-    """
-    global _milvus_ready
-    if _milvus_ready:
-        return
-    vector_store.connect()
-    vector_store.create_collection_if_not_exists()
-    _milvus_ready = True
-
-
 def _jsonable(value):
     """把 dict/list 深拷贝为纯 JSON 可序列化结构（datetime → ISO 文本）。
 
@@ -156,90 +129,30 @@ def _safe_call(tool_name: str, impl, **kwargs) -> dict:
     return _jsonable(result)
 
 
-def _get_ontology_retriever():
-    """取本体元数据检索器单例（首次调用构造并缓存，懒就绪）。
-
-    与 ``_milvus_ready`` 同思路：import 期不构造检索器，避免导入本
-    模块就触发依赖装配；测试通过替换本函数注入替身。
-
-    Returns:
-        ``OntologyRetriever`` 单例（以模块级 ``ontology_config`` 构造）。
-    """
-    global _ontology_retriever
-    if _ontology_retriever is None:
-        _ontology_retriever = OntologyRetriever(ontology_config)
-    return _ontology_retriever
-
-
-def _element_type_error(element_type: str | None) -> str | None:
-    """校验单个本体元素类型参数，未入库时返回错误消息文本。
-
-    Args:
-        element_type: 工具入参的元素类型；None 表示不做类型过滤。
-    Returns:
-        未入库（含拼错）时的错误消息（列出已入库可选类型）；合法或
-        未传返回 None。
-    """
-    if element_type is None:
-        return None
-    if element_type not in ontology_config.INDEXED_ELEMENT_TYPES:
-        return (
-            f"element_type={element_type!r} 未入库，可选："
-            f"{list(ontology_config.INDEXED_ELEMENT_TYPES)}"
-        )
-    return None
-
-
-def _project_id_error(project_id: str | None) -> str | None:
-    """校验本体工具的项目过滤参数，非法时返回错误消息文本。
-
-    Args:
-        project_id: 工具入参的项目 ID；None 表示不指定项目（检索默认项目）。
-    Returns:
-        非法时的错误消息（列出已配置项目）；合法或未传返回 None。
-    """
-    if project_id is None or project_id in ontology_config.PROJECT_IDS:
-        return None
-    return (
-        f"project_id={project_id!r} 不在本体配置项目内，"
-        f"可选：{ontology_config.PROJECT_IDS}"
-    )
-
-
 # ===========三、工具实现（独立于注册，便于单测）==========
 def _search_impl(
     query: str, top_k: int = 3, score_threshold: float = 0.0, doc_id: str | None = None
 ) -> dict:
-    """检索实现：钳制参数 → 组装过滤 → 委托检索编排层。
+    """文档库检索实现：委托共享检索服务并把参数非法转为结构化 error。
 
     Args:
         query: 检索查询文本。
-        top_k: 返回条数（钳制 1~MAX_TOP_K）。
-        score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
+        top_k: 返回条数（共享服务内钳制 1~MAX_TOP_K）。
+        score_threshold: 相关度阈值（共享服务内钳制 0~1）。
         doc_id: 可选文档过滤，命中后仅返回该文档的片段。
     Returns:
-        ``{knowledge_id, query, count, records}``；records 含
-        content/score/title/metadata 四元组。
+        ``{knowledge_id, query, count, records}``；参数非法时为
+        ``{"error": ...}``。
     """
-    if not query or not query.strip():
-        return {"error": "query 不能为空"}
-    top_k = min(max(int(top_k), 1), MAX_TOP_K)
-    threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
-    condition = {"doc_id": doc_id} if doc_id else None
-    _ensure_milvus()
-    records = rag_system.retrieve(
-        query,
-        knowledge_id=DEFAULT_KNOWLEDGE_ID,
-        top_k=top_k,
-        score_threshold=threshold if threshold > 0 else None,
-        metadata_condition=condition,
-    )
-    return {
-        "knowledge_id": DEFAULT_KNOWLEDGE_ID,
-        "query": query,
-        "count": len(records),
-        "records": records,
-    }
+    try:
+        return knowledge_query_service.search_knowledge(
+            query,
+            top_k=top_k,
+            score_threshold=score_threshold,
+            doc_id=doc_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
 
 
 def _list_documents_impl() -> dict:
@@ -282,43 +195,30 @@ def _search_ontology_impl(
     include_disabled: bool = False,
     project_id: str | None = None,
 ) -> dict:
-    """本体检索实现：校验与钳制参数 → 委托本体检索编排层。
+    """本体检索实现：委托共享检索服务并把参数非法转为结构化 error。
 
     Args:
         query: 检索查询文本（去空白后送检索器）。
-        top_k: 返回条数（钳制 1~MAX_TOP_K）。
-        element_type: 可选元素类型过滤（单值，须为已入库类型，转单元素
-            列表透传）。
-        score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
+        top_k: 返回条数（共享服务内钳制 1~MAX_TOP_K）。
+        element_type: 可选元素类型过滤（单值，须为已入库类型）。
+        score_threshold: 相关度阈值（共享服务内钳制 0~1）。
         include_disabled: 是否包含已停用元素。
         project_id: 可选目标项目（须在配置项目内）；None 检索默认项目。
     Returns:
-        ``{model_id, query, count, elements}``；model_id 为指定的项目或
-        默认项目（未指定时），elements 为本体元素 records（含 score/
-        score_source/model_id/payload）。
+        ``{model_id, query, count, elements}``；参数非法时为
+        ``{"error": ...}``。
     """
-    if not query or not query.strip():
-        return {"error": "query 不能为空"}
-    # error：元素类型与项目过滤两项校验（非法时返回首个错误消息）。
-    error = _element_type_error(element_type) or _project_id_error(project_id)
-    if error:
-        return {"error": error}
-    top_k = min(max(int(top_k), 1), MAX_TOP_K)
-    threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
-    records = _get_ontology_retriever().search(
-        query.strip(),
-        top_k=top_k,
-        element_types=[element_type] if element_type else None,
-        include_disabled=include_disabled,
-        score_threshold=threshold if threshold > 0 else None,
-        project_id=project_id,
-    )
-    return {
-        "model_id": project_id or ontology_config.DEFAULT_PROJECT_ID,
-        "query": query,
-        "count": len(records),
-        "elements": records,
-    }
+    try:
+        return ontology_query_service.search_ontology(
+            query,
+            top_k=top_k,
+            element_type=element_type,
+            score_threshold=score_threshold,
+            include_disabled=include_disabled,
+            project_id=project_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
 
 
 def _health_impl() -> dict:
