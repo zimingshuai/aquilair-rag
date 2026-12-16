@@ -18,6 +18,9 @@ from pymilvus.milvus_client.index import IndexParams
 
 
 # ===========一、模块常量==========
+# DENSE_DIM：Milvus 稠密向量字段维度；须与 config.ini ``[embedding] dimensions``
+# 一致（向量客户端构造时校验），文档库与本体集合共用同一维度。
+DENSE_DIM = 1024
 # DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：向量索引固定类型（无调参机制）。
 DENSE_INDEX_TYPE = "AUTOINDEX"
 SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"

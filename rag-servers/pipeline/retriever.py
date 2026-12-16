@@ -5,7 +5,7 @@
 主要 Output：融合排序后的命中列表（每项含 ``id``/``score``/``entity``）。
 
 文档库与本体知识库共用同一套检索编排：本模块只负责把查询编码成双向量并
-委托 ``core.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
+委托 ``pipeline.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
 父块去重或分数归一化（这些由各自的编排层完成）。
 """
 
@@ -14,11 +14,19 @@ from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
-from core.embedding_client import embedding_client
-from core.hybrid_search import execute_hybrid_search
+from pipeline.embedding_client import embedding_client
+from pipeline.hybrid_search import execute_hybrid_search
 
 
-# ===========一、检索目标==========
+# ===========一、共享编排常量==========
+# MAX_TOP_K：单次返回条数防御上限（文档库与本体检索服务共用一份常量）。
+MAX_TOP_K = 20
+# SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
+# Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
+SCORE_SOURCE_FUSION = "fusion_normalized"
+
+
+# ===========二、检索目标==========
 @dataclass(frozen=True)
 class RetrievalTarget:
     """描述一个待检索的 Milvus 集合及其检索参数。
@@ -40,7 +48,7 @@ class RetrievalTarget:
     group_by_field: str | None = None  # 可选服务端分组字段
 
 
-# ===========二、统一检索服务==========
+# ===========三、统一检索服务==========
 class RetrievalService:
     """文档库与本体知识库共用的唯一检索服务。
 
@@ -134,12 +142,12 @@ class RetrievalService:
         )
 
 
-# ===========三、模块导出==========
+# ===========四、模块导出==========
 # retrieval_service：统一检索服务包级单例（默认编码器与全局配置）。
 retrieval_service = RetrievalService()
 
 
-# ===========四、模块调试入口==========
+# ===========五、模块调试入口==========
 if __name__ == "__main__":
 
     class _DemoEmbedder:
