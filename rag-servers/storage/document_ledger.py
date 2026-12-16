@@ -84,6 +84,8 @@ DOCUMENT_OUTPUT_FIELDS = (
 # ALL_ROW_FIELDS：账本行读回字段全集（DOCUMENT_OUTPUT_FIELDS 加行类型与说明），
 # 「读旧行、改字段、写回」按此读出整行，写回时不丢字段。
 ALL_ROW_FIELDS = DOCUMENT_OUTPUT_FIELDS + ("kind", "description")
+# KNOWLEDGE_OUTPUT_FIELDS：知识库行列举返回字段（文档行字段不外发）。
+KNOWLEDGE_OUTPUT_FIELDS = ("id", "knowledge_id", "description", "created_at", "updated_at")
 
 
 # ===========二、账本字段定义==========
@@ -307,6 +309,36 @@ class DocumentLedger(MilvusLedgerBase):
             batch_size=QUERY_ITERATOR_BATCH_SIZE,
             filter=expression,
             output_fields=list(DOCUMENT_OUTPUT_FIELDS),
+            consistency_level=LEDGER_CONSISTENCY_LEVEL,
+        )  # 迭代器按批拉取，避免单次查询结果过大
+        try:
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                rows.extend(batch)
+        finally:
+            iterator.close()
+        rows.sort(key=lambda row: row["id"])
+        return rows
+
+    def list_knowledge_bases(self) -> list[dict]:
+        """列举全部知识库行（仅 ``kind == "knowledge"``；强一致读）。
+
+        Returns:
+            知识库字段字典列表（见 ``KNOWLEDGE_OUTPUT_FIELDS``），按 ``id`` 升序。
+        Raises:
+            Exception: 集合准备或 Milvus 查询失败时透传客户端异常。
+        """
+        self.ensure_collection()
+        # expression：只取知识库登记行（文档行不混入）。
+        expression = f'kind == "{KIND_KNOWLEDGE}"'
+        rows: list[dict] = []
+        iterator = self._get_client().query_iterator(
+            collection_name=self.collection_name,
+            batch_size=QUERY_ITERATOR_BATCH_SIZE,
+            filter=expression,
+            output_fields=list(KNOWLEDGE_OUTPUT_FIELDS),
             consistency_level=LEDGER_CONSISTENCY_LEVEL,
         )  # 迭代器按批拉取，避免单次查询结果过大
         try:
