@@ -83,11 +83,11 @@ class RetrievalSearchRequest(BaseModel):
     """统一检索请求（跨文档库/本体库）。"""
 
     query: str = Field(min_length=1, description="查询文本（去空白后为空返回 400）")
-    knowledge_ids: list[str] | None = Field(
-        default=None,
+    knowledge_ids: list[str] = Field(
+        min_length=1,
         description=(
-            "目标知识库规范 ID 列表；缺省时：配置了 knowledge_ids 的 API Key 取其允许集合，"
-            "全量密钥只检索默认本体项目（文档库需显式指定 documents:<知识库ID>）"
+            "目标知识库规范 ID 列表（必填，至少 1 项）：本体库写 ontology:<项目ID>，"
+            "文档库写 documents:<知识库ID>；不指定则整个请求被拒绝，不做任何默认检索"
         ),
     )
     top_k: int = Field(

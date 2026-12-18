@@ -45,6 +45,9 @@ def test_openapi_exposes_v1_operations_and_security(env) -> None:
     assert {"query", "knowledge_ids", "top_k", "filters", "include_content"} <= set(
         schema["properties"]
     )
+    # 目标知识库必填且至少 1 项：契约层就不允许缺省检索。
+    assert "knowledge_ids" in schema["required"]
+    assert schema["properties"]["knowledge_ids"]["minItems"] == 1
 
 
 def test_missing_or_wrong_bearer_returns_401_envelope(env) -> None:

@@ -1,8 +1,8 @@
-"""验证统一检索的默认知识库集合与多库合并排序。
+"""验证统一检索的知识库必传约束与多库合并排序。
 
-主要 Input：经 TestClient 构造的 ``/v1/retrieval/search`` 请求（未限定知识库
-范围的 API Key）。
-主要 Output：实际检索的知识库列表与合并后的结果顺序断言。
+主要 Input：经 TestClient 构造的 ``/v1/retrieval/search`` 请求。
+主要 Output：缺省知识库时的拒绝行为、实际检索的知识库列表与合并后的
+结果顺序断言。
 
 隔离策略：文档库与本体检索、账本、向量存储全部替换为替身（见
 ``tests/v1_test_support.py``），不连接真实服务。
@@ -24,14 +24,14 @@ def env(monkeypatch):
     return build_v1_env(monkeypatch)
 
 
-def test_default_search_only_queries_default_ontology_project(env) -> None:
-    """未限定范围的 Key 不传 knowledge_ids 时只检索默认本体项目，不带文档库。"""
+def test_search_rejects_missing_knowledge_ids(env) -> None:
+    """不传或传空 knowledge_ids 时请求被拒绝，不做任何默认检索。"""
     headers = install_api_key(env.monkeypatch, "full-access-key")
-    response = env.client.post("/v1/retrieval/search", headers=headers, json={"query": "出库截留"})
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["knowledge_ids"] == [f"ontology:{PROJECT_A}"]
-    assert env.state.ont_calls[0]["project_id"] == PROJECT_A
+    for payload in ({"query": "出库截留"}, {"query": "出库截留", "knowledge_ids": []}):
+        response = env.client.post("/v1/retrieval/search", headers=headers, json=payload)
+        assert response.status_code == 422
+        assert response.json()["code"] == 422
+    assert env.state.ont_calls == []
     assert env.state.doc_calls == []
 
 

@@ -295,7 +295,6 @@ def write_config(
     tmp_path,
     project_id: str = MOCK_PROJECT_ID,
     project_ids: str | None = None,
-    default_project_id: str | None = None,
 ) -> OntologyConfig:
     """写出临时 INI 并返回本体配置（集合前缀、平台地址与项目 ID 均为假值）。
 
@@ -305,8 +304,6 @@ def write_config(
             转义）；``project_ids`` 非 None 时不写旧键。
         project_ids: ``project_ids``（新键，逗号分隔）行取值；None 时写
             旧键 ``project_id``。
-        default_project_id: ``default_project_id`` 行取值；None 时不写
-            （配置缺省回退 project_ids 首项）。
     Returns:
         读取临时配置的 ``OntologyConfig`` 实例。
     """
@@ -320,8 +317,6 @@ def write_config(
     text += "indexed_element_types = rule,action,function\n"
     text += f"collection_prefix = {ELEMENT_COLLECTION_PREFIX}\n"
     text += f"ledger_collection_name = {LEDGER_COLLECTION}\n"
-    if default_project_id is not None:
-        text += f"default_project_id = {default_project_id}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return OntologyConfig(str(path))

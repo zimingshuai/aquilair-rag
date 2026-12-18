@@ -39,17 +39,17 @@ def normalize_element_types(
 
 
 def validate_project_id(project_id: str | None, project_ids) -> None:
-    """校验项目过滤参数是否在已配置项目内。
+    """校验检索目标项目是否在已配置项目内（项目必填，没有默认项目）。
 
     Args:
-        project_id: 项目 ID；None 表示不指定项目（检索默认项目）。
+        project_id: 目标项目 ID；必须显式指定且在配置列表内。
         project_ids: 配置的项目 ID 列表。
     Returns:
         None。
     Raises:
-        ValueError: 非法时抛出，消息列出已配置项目。
+        ValueError: 未指定或不在配置列表内时抛出，消息列出已配置项目。
     """
-    if project_id is None or project_id in project_ids:
+    if project_id in project_ids:
         return
     raise ValueError(
         f"project_id={project_id!r} 不在本体配置项目内，可选：{project_ids}"

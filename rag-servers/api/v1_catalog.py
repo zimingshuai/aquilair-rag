@@ -164,18 +164,6 @@ def list_available_knowledge_ids() -> list[str]:
     return sorted(ids)
 
 
-def default_knowledge_ids() -> list[str]:
-    """全量密钥未指定 knowledge_ids 时的默认检索集合：只含默认本体项目。
-
-    Returns:
-        默认本体项目的规范知识库 ID 列表；未配置默认项目时为空列表。
-    """
-    default_project = v1_deps.ontology_config.DEFAULT_PROJECT_ID
-    if not default_project:
-        return []
-    return [ontology_knowledge_id(default_project)]
-
-
 def filter_entries_for_context(entries: list[KnowledgeBaseItem], context) -> list[KnowledgeBaseItem]:
     """按 API Key 的 knowledge_ids allowlist 过滤目录条目（None 表示全部）。"""
     if context.knowledge_ids is None:

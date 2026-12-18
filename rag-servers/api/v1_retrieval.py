@@ -5,6 +5,7 @@
 主要 Output：统一后的 ``RetrievalSearchData`` / ``RetrievalFetchData``；
 参数/权限错误以 ``V1Error`` 上抛，由路由层转为统一信封。
 
+目标知识库由请求的 ``knowledge_ids`` 显式指定（必填，不做默认检索）。
 多知识库检索顺序为：逐库检索（各自 top_k 与阈值在库内生效）→ 合并 → 按各库
 归一化融合分降序排序（同分按请求中的知识库先后）→ 截断到请求 top_k。单库
 失败不阻断其它库，结果的 ``errors`` 列出失败项；全部失败时抛 502。各库分数
@@ -72,36 +73,19 @@ def _require_allowed(context: ApiKeyContext, knowledge_id: str) -> None:
 
 
 def _select_knowledge_ids(
-    requested: list[str] | None, context: ApiKeyContext
+    requested: list[str], context: ApiKeyContext
 ) -> list[str]:
-    """解析并校验本次检索的知识库列表（缺省取 Key allowlist 或默认库）。"""
+    """校验请求显式指定的知识库列表（去重保序；逐项校验权限与是否存在）。"""
     available = set(v1_catalog.list_available_knowledge_ids())
-    if requested:
-        selected: list[str] = []
-        for knowledge_id in requested:
-            if knowledge_id in selected:
-                continue
-            _require_allowed(context, knowledge_id)
-            if knowledge_id not in available:
-                raise V1Error(400, f"未知知识库: {knowledge_id}")
-            selected.append(knowledge_id)
-        return selected
-    if context.knowledge_ids is not None:
-        selected = sorted(
-            knowledge_id
-            for knowledge_id in context.knowledge_ids
-            if knowledge_id in available
-        )
-        if not selected:
-            raise V1Error(403, "当前 API Key 没有可访问的知识库")
-        return selected
-    selected = [
-        knowledge_id
-        for knowledge_id in v1_catalog.default_knowledge_ids()
-        if knowledge_id in available
-    ]
-    if not selected:
-        raise V1Error(400, "没有可检索的知识库")
+    # selected：校验通过的知识库列表（保持调用方声明的先后，供同分排序使用）。
+    selected: list[str] = []
+    for knowledge_id in requested:
+        if knowledge_id in selected:
+            continue
+        _require_allowed(context, knowledge_id)
+        if knowledge_id not in available:
+            raise V1Error(400, f"未知知识库: {knowledge_id}")
+        selected.append(knowledge_id)
     return selected
 
 
@@ -182,7 +166,7 @@ def search_unified(
 
     Args:
         request: 已校验的检索请求。
-        context: API Key 上下文（scope/knowledge_ids）。
+        context: API Key 上下文（名称、可访问的知识库范围与限流）。
     Returns:
         统一检索数据（含请求 ID、各库 trace ID、合并后的结果与部分错误）。
     Raises:
@@ -246,7 +230,7 @@ def search_unified(
     if succeeded == 0:
         raise V1Error(502, "所有知识库检索失败，请查看服务日志")
     # order：知识库在本次检索顺序中的位次——各库分数各自归一化、跨库不可比，
-    # 同分时按调用方声明的先后（缺省检索顺序）排，而不是按知识库 ID 字母序。
+    # 同分时按调用方在 knowledge_ids 中声明的先后排，而不是按知识库 ID 字母序。
     order = {knowledge_id: index for index, knowledge_id in enumerate(selected)}
     results.sort(key=lambda item: (-item.score, order[item.knowledge_id], item.item_id))
     truncated = len(results) > request.top_k

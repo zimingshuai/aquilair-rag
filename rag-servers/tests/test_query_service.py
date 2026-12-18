@@ -198,7 +198,7 @@ def test_ensure_milvus_connects_once(monkeypatch) -> None:
 
 # ===========三、本体共享检索==========
 def test_search_ontology_defaults_and_structure(ontology_stub) -> None:
-    """验证查询去空白、默认条数、返回结构与类型过滤透传。
+    """验证项目必传、查询去空白、默认条数、返回结构与类型过滤透传。
 
     Args:
         ontology_stub: 本体检索替身夹具。
@@ -208,7 +208,7 @@ def test_search_ontology_defaults_and_structure(ontology_stub) -> None:
     config = ontology_query_service.ontology_config
     record = {
         "element_id": "model-x:action:fake-1",
-        "model_id": config.DEFAULT_PROJECT_ID,
+        "model_id": config.PROJECT_ID,
         "element_type": config.INDEXED_ELEMENT_TYPES[0],
         "ref_code": "action.fake",
         "name": "示例动作",
@@ -219,15 +219,17 @@ def test_search_ontology_defaults_and_structure(ontology_stub) -> None:
         "payload": {"params": []},
     }
     ontology_stub._records = [record]
-    result = ontology_query_service.search_ontology("  出库动作做什么  ")
+    result = ontology_query_service.search_ontology(
+        "  出库动作做什么  ", project_id=config.PROJECT_ID
+    )
     captured = ontology_stub.search_calls[0]
     assert captured["query"] == "出库动作做什么"
     assert captured["top_k"] == config.RETRIEVAL_K
     assert captured["element_types"] is None
     assert captured["include_disabled"] is False
     assert captured["score_threshold"] is None
-    assert captured["project_id"] is None
-    assert result["model_id"] == config.DEFAULT_PROJECT_ID
+    assert captured["project_id"] == config.PROJECT_ID
+    assert result["model_id"] == config.PROJECT_ID
     assert result["query"] == "  出库动作做什么  "
     assert result["count"] == 1
     assert result["elements"] == [record]
@@ -260,7 +262,9 @@ def test_search_ontology_clamps_and_passes_filters(ontology_stub) -> None:
     assert captured["project_id"] == project_id
     assert result["model_id"] == project_id
 
-    ontology_query_service.search_ontology("查询", top_k=0, score_threshold=-1.0)
+    ontology_query_service.search_ontology(
+        "查询", top_k=0, score_threshold=-1.0, project_id=project_id
+    )
     captured = ontology_stub.search_calls[1]
     assert captured["top_k"] == 1
     assert captured["score_threshold"] is None
@@ -275,10 +279,16 @@ def test_search_ontology_validation_errors(ontology_stub) -> None:
         None；错误消息缺可选值或穿透检索即失败。
     """
     config = ontology_query_service.ontology_config
+    with pytest.raises(TypeError, match="project_id"):
+        ontology_query_service.search_ontology("查询")
+    with pytest.raises(ValueError, match="project_id"):
+        ontology_query_service.search_ontology("查询", project_id=None)
     with pytest.raises(ValueError, match="query 不能为空"):
-        ontology_query_service.search_ontology("   ")
+        ontology_query_service.search_ontology("   ", project_id=config.PROJECT_ID)
     with pytest.raises(ValueError) as element_exc:
-        ontology_query_service.search_ontology("查询", element_type="not-indexed")
+        ontology_query_service.search_ontology(
+            "查询", element_type="not-indexed", project_id=config.PROJECT_ID
+        )
     for legal_type in config.INDEXED_ELEMENT_TYPES:
         assert legal_type in str(element_exc.value)
     with pytest.raises(ValueError) as project_exc:
@@ -298,4 +308,7 @@ def test_search_ontology_retriever_error_propagates(ontology_stub) -> None:
     """
     ontology_stub._error = RuntimeError("编码服务不可用")
     with pytest.raises(RuntimeError, match="编码服务不可用"):
-        ontology_query_service.search_ontology("任意查询")
+        ontology_query_service.search_ontology(
+            "任意查询",
+            project_id=ontology_query_service.ontology_config.PROJECT_ID,
+        )

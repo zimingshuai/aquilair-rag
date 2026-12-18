@@ -5,7 +5,7 @@
 主要 Output：过滤表达式拼接与转义（语义检索恒为单项目等值子句）、
 参数校验、未入库类型拒绝且不传服务端分组字段、融合分数契约、阈值与
 top_k 裁剪、集合初始化幂等、list_elements 过滤与 get_element 透传的
-断言结果。项目维度（默认项目 / 显式项目 / 非法项目）的用例见
+断言结果。项目维度（必传项目 / 非法项目）的用例见
 ``test_ontology_retriever_project.py``。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
@@ -108,8 +108,7 @@ class FakeLedger:
         return self.element
 
 
-def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None,
-               default_project_id=None) -> str:
+def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None) -> str:
     """写出临时 INI 配置（假值必填项；入库元素类型写当前部署取值）。
 
     Args:
@@ -117,8 +116,6 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None,
         project_id: ``project_id``（旧键，单项目）行取值（可含双引号测转义）。
         project_ids: ``project_ids``（新键，逗号分隔）行取值；非 None 时
             优先写新键并省略旧键。
-        default_project_id: ``default_project_id`` 行取值；None 时不写
-            （配置缺省回退 project_ids 首项）。
     Returns:
         临时配置文件的绝对路径字符串。
     """
@@ -132,8 +129,6 @@ def _write_ini(tmp_path, project_id=MOCK_PROJECT_ID, project_ids=None,
     else:
         text += f"project_id = {project_id}\n"
     text += "indexed_element_types = rule,action,function\n"
-    if default_project_id is not None:
-        text += f"default_project_id = {default_project_id}\n"
     path = tmp_path / "config.ini"
     path.write_text(text, encoding="utf-8")
     return str(path)
@@ -164,8 +159,7 @@ def _hit(element_id, score, element_type="action", enabled=True) -> dict:
 
 
 def _retriever(tmp_path, store=None, embedder=None, ledger=None,
-               project_id=MOCK_PROJECT_ID, project_ids=None,
-               default_project_id=None) -> OntologyRetriever:
+               project_id=MOCK_PROJECT_ID, project_ids=None) -> OntologyRetriever:
     """构造全替身注入的被测编排器。
 
     Args:
@@ -173,14 +167,10 @@ def _retriever(tmp_path, store=None, embedder=None, ledger=None,
         store/embedder/ledger: 各依赖替身；None 时用默认替身。
         project_id: 配置里的项目 ID（假值，可含双引号）。
         project_ids: 配置里的项目 ID 列表（多项目用例）；None 时单项目。
-        default_project_id: 配置里的默认检索项目；None 时不写（回退首项）。
     Returns:
         ``OntologyRetriever`` 实例。
     """
-    config = OntologyConfig(_write_ini(
-        tmp_path, project_id=project_id, project_ids=project_ids,
-        default_project_id=default_project_id,
-    ))
+    config = OntologyConfig(_write_ini(tmp_path, project_id=project_id, project_ids=project_ids))
     resolved_store = store or FakeStore()
     resolved_embedder = embedder or FakeEmbedder()
     retriever = OntologyRetriever(
@@ -205,7 +195,7 @@ def test_expr_full_three_clauses(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询", element_types=("action", "function"))
+    retriever.search("查询", element_types=("action", "function"), project_id=MOCK_PROJECT_ID)
     # 单项目配置缺省检索默认项目（= 配置首项）：项目子句恒为等值。
     assert retriever.retrieval_service.args["expr"] == (
         f'model_id == "{MOCK_PROJECT_ID}"'
@@ -224,7 +214,7 @@ def test_expr_escapes_project_id_quotes(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store, project_id='proj"ject')
-    retriever.search("查询")
+    retriever.search("查询", project_id='proj"ject')
     assert retriever.retrieval_service.args["expr"] == (
         'model_id == "proj\\"ject" and enabled == true'
     )
@@ -240,7 +230,7 @@ def test_expr_no_type_and_no_enabled_clause(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询", include_disabled=True)
+    retriever.search("查询", include_disabled=True, project_id=MOCK_PROJECT_ID)
     assert retriever.retrieval_service.args["expr"] == (
         f'model_id == "{MOCK_PROJECT_ID}"'
     )
@@ -259,7 +249,7 @@ def test_invalid_element_type_raises_named_value(tmp_path) -> None:
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store, embedder=embedder)
     with pytest.raises(ValueError, match="bad_type"):
-        retriever.search("查询", element_types=["action", "bad_type"])
+        retriever.search("查询", element_types=["action", "bad_type"], project_id=MOCK_PROJECT_ID)
     assert embedder.texts is None
     assert retriever.retrieval_service.args is None
 
@@ -275,12 +265,12 @@ def test_unindexed_element_type_raises_listing_options(tmp_path) -> None:
     retriever = _retriever(tmp_path)
     for unindexed in ("entity", "property", "relation", "algorithm"):
         with pytest.raises(ValueError, match=unindexed):
-            retriever.search("查询", element_types=[unindexed])
+            retriever.search("查询", element_types=[unindexed], project_id=MOCK_PROJECT_ID)
         with pytest.raises(ValueError, match=unindexed):
             retriever.list_elements(element_type=unindexed)
     # 错误消息列出已入库可选类型（rule/action/function）。
     with pytest.raises(ValueError) as excinfo:
-        retriever.search("查询", element_types=["entity"])
+        retriever.search("查询", element_types=["entity"], project_id=MOCK_PROJECT_ID)
     for legal_type in ("rule", "action", "function"):
         assert legal_type in str(excinfo.value)
 
@@ -296,7 +286,7 @@ def test_empty_query_raises(tmp_path) -> None:
     retriever = _retriever(tmp_path)
     for blank in ("", "   "):
         with pytest.raises(ValueError, match="查询不可为空"):
-            retriever.search(blank)
+            retriever.search(blank, project_id=MOCK_PROJECT_ID)
 
 
 def test_invalid_top_k_raises(tmp_path) -> None:
@@ -310,7 +300,7 @@ def test_invalid_top_k_raises(tmp_path) -> None:
     retriever = _retriever(tmp_path)
     for bad_k in (0, -2, "3", True):
         with pytest.raises(ValueError, match="top_k"):
-            retriever.search("查询", top_k=bad_k)
+            retriever.search("查询", top_k=bad_k, project_id=MOCK_PROJECT_ID)
 
 
 def test_threshold_out_of_range_raises(tmp_path) -> None:
@@ -324,7 +314,7 @@ def test_threshold_out_of_range_raises(tmp_path) -> None:
     retriever = _retriever(tmp_path)
     for bad_value in (1.5, -0.1):
         with pytest.raises(ValueError, match="score_threshold"):
-            retriever.search("查询", score_threshold=bad_value)
+            retriever.search("查询", score_threshold=bad_value, project_id=MOCK_PROJECT_ID)
 
 
 # ===========五、召回与无分组检索==========
@@ -338,7 +328,7 @@ def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询", top_k=2)
+    retriever.search("查询", top_k=2, project_id=MOCK_PROJECT_ID)
     assert retriever.retrieval_service.args["limit"] == 6
 
 
@@ -352,7 +342,7 @@ def test_search_does_not_pass_group_by_field(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询")
+    retriever.search("查询", project_id=MOCK_PROJECT_ID)
     assert retriever.retrieval_service.args["target"].group_by_field is None
 
 
@@ -366,7 +356,7 @@ def test_search_builds_target_for_project_collection(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询")
+    retriever.search("查询", project_id=MOCK_PROJECT_ID)
     target = retriever.retrieval_service.args["target"]
     assert target.client is store.get_client()
     assert target.collection_name == store.collection_name_for(MOCK_PROJECT_ID)
@@ -391,7 +381,7 @@ def test_hits_are_scored_without_client_side_dedupe(tmp_path) -> None:
         _hit("fn_high", 0.9, element_type="function"),
         _hit("act_c", 0.3),
     ]
-    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3)
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3, project_id=MOCK_PROJECT_ID)
     assert [record["element_id"] for record in records] == ["fn_high", "fn_low", "act_c"]
 
 
@@ -406,7 +396,7 @@ def test_encode_and_search_receive_query_and_vectors(tmp_path) -> None:
     embedder = FakeEmbedder()
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store, embedder=embedder)
-    retriever.search("  库存风险评估  ")
+    retriever.search("  库存风险评估  ", project_id=MOCK_PROJECT_ID)
     assert embedder.texts == ["库存风险评估"]
     assert retriever.retrieval_service.args["query"] == "库存风险评估"
     assert retriever.retrieval_service.args["dense"] == MOCK_DENSE
@@ -423,8 +413,8 @@ def test_ensure_collection_called_once_across_searches(tmp_path) -> None:
     """
     store = FakeStore()
     retriever = _retriever(tmp_path, store=store)
-    retriever.search("第一问")
-    retriever.search("第二问")
+    retriever.search("第一问", project_id=MOCK_PROJECT_ID)
+    retriever.search("第二问", project_id=MOCK_PROJECT_ID)
     assert store.ensure_calls == 1
     assert store.ensure_project_ids == [MOCK_PROJECT_ID]
 
@@ -439,7 +429,7 @@ def test_fusion_scores_normalized_and_ordered(tmp_path) -> None:
         None；分数未归一化、顺序错误或来源标记异常即失败。
     """
     hits = [_hit("act_a", 0.4), _hit("act_b", 1.6), _hit("act_c", 0.8)]
-    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3)
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=3, project_id=MOCK_PROJECT_ID)
     assert [record["element_id"] for record in records] == ["act_b", "act_c", "act_a"]
     assert [record["score"] for record in records] == [1.0, 0.5, 0.25]
     assert all(record["score_source"] == "fusion_normalized" for record in records)
@@ -455,7 +445,7 @@ def test_score_threshold_filters_each_record(tmp_path) -> None:
     """
     hits = [_hit("act_a", 0.4), _hit("act_b", 0.8), _hit("act_c", 0.2)]
     records = _retriever(tmp_path, store=FakeStore(hits)).search(
-        "查询", top_k=3, score_threshold=0.5
+        "查询", top_k=3, score_threshold=0.5, project_id=MOCK_PROJECT_ID
     )
     assert [record["element_id"] for record in records] == ["act_b", "act_a"]
     assert [record["score"] for record in records] == [1.0, 0.5]
@@ -470,7 +460,7 @@ def test_top_k_truncates_records(tmp_path) -> None:
         None；超出 top_k 仍返回即失败。
     """
     hits = [_hit("act_a", 0.3), _hit("act_b", 0.2), _hit("act_c", 0.1)]
-    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=2)
+    records = _retriever(tmp_path, store=FakeStore(hits)).search("查询", top_k=2, project_id=MOCK_PROJECT_ID)
     assert len(records) == 2
     assert [record["element_id"] for record in records] == ["act_a", "act_b"]
 
@@ -485,7 +475,7 @@ def test_record_field_contract(tmp_path) -> None:
     """
     records = _retriever(
         tmp_path, store=FakeStore([_hit("act_a", 0.8)])
-    ).search("查询")
+    ).search("查询", project_id=MOCK_PROJECT_ID)
     assert set(records[0].keys()) == RECORD_FIELDS
     assert records[0]["element_id"] == "act_a"
     assert records[0]["element_type"] == "action"

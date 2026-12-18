@@ -1,8 +1,8 @@
 """读取并校验本体元数据检索配置（config.ini ``[ontology]`` 段）。
 
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
-主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、默认检索
-项目（``DEFAULT_PROJECT_ID``）、入库元素类型集合（``INDEXED_ELEMENT_TYPES``）、
+主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、主项目标识
+（``PROJECT_ID``）、入库元素类型集合（``INDEXED_ELEMENT_TYPES``）、
 Milvus database 名（``DATABASE_NAME``，本体知识库独立于文档库的 database）
 与元素集合前缀（``COLLECTION_PREFIX``，按项目派生独立集合名）、检索调参项的
 ``OntologyConfig`` 实例。
@@ -85,8 +85,7 @@ class OntologyConfig:
         初始化后通过大写实例属性提供平台地址（``PLATFORM_BASE_URL``）、
         项目标识列表（``PROJECT_IDS``，支持多个本体项目）、主项目标识
         （``PROJECT_ID``，即 ``PROJECT_IDS[0]``，兼容单项目语义的只读
-        惯用入口）、默认检索项目（``DEFAULT_PROJECT_ID``，检索编排缺省
-        只查该项目）、令牌（``API_TOKEN``）、入库元素类型集合
+        惯用入口）、令牌（``API_TOKEN``）、入库元素类型集合
         （``INDEXED_ELEMENT_TYPES``，只入这些类型并参与检索）、Milvus
         database 名（``DATABASE_NAME``，本体知识库独立 database）与元素
         集合前缀（``COLLECTION_PREFIX``，集合名 = 前缀 + 项目 ID 规范化，
@@ -158,11 +157,6 @@ class OntologyConfig:
         self.LEDGER_COLLECTION_NAME = self.cf.get(
             "ontology", "ledger_collection_name", fallback="ledger"
         )
-        # DEFAULT_PROJECT_ID：默认检索项目（缺省取 project_ids 首项）；
-        # 读取顺序必须在 PROJECT_IDS 之后（fallback 依赖它）。
-        self.DEFAULT_PROJECT_ID = self.cf.get(
-            "ontology", "default_project_id", fallback=""
-        ).strip() or (self.PROJECT_IDS[0] if self.PROJECT_IDS else "")
         # METRIC_TYPE：稠密向量度量（strip 后统一大写；稠密索引固定 AUTOINDEX）。
         self.METRIC_TYPE = (
             self.cf.get("ontology", "metric_type", fallback="IP").strip().upper()
@@ -230,21 +224,13 @@ class OntologyConfig:
                 f"[ontology] collection_prefix={self.COLLECTION_PREFIX!r} 非法，"
                 "只允许字母/数字/下划线且不以数字开头"
             )
-        #   3. 默认检索项目：必须在配置项目列表内（不在则点名并列出可选）。
-        if not self.DEFAULT_PROJECT_ID:
-            violations.append("[ontology] default_project_id 未配置（project_ids 为空时无默认项目）")
-        elif self.DEFAULT_PROJECT_ID not in self.PROJECT_IDS:
-            violations.append(
-                f"[ontology] default_project_id={self.DEFAULT_PROJECT_ID!r} "
-                f"不在 project_ids 内，可选：{list(self.PROJECT_IDS)}"
-            )
-        #   4. 度量方式枚举：必须在 IP / COSINE / L2 内（与全局 [retrieval] 同一份枚举）。
+        #   3. 度量方式枚举：必须在 IP / COSINE / L2 内（与全局 [retrieval] 同一份枚举）。
         if self.METRIC_TYPE not in VALID_METRIC_TYPES:
             violations.append(
                 f"[ontology] metric_type={self.METRIC_TYPE!r} 非法，"
                 f"可选：{VALID_METRIC_TYPES}"
             )
-        #   5. 数值项：全部必须为正数。
+        #   4. 数值项：全部必须为正数。
         positive_items = (
             ("retrieval_k", self.RETRIEVAL_K),
             ("recall_ratio", self.RECALL_RATIO),
@@ -272,7 +258,6 @@ if __name__ == "__main__":
     print("平台根地址:", config.PLATFORM_BASE_URL)
     print("项目 ID 列表:", ", ".join(config.PROJECT_IDS))
     print("主项目 ID:", config.PROJECT_ID)
-    print("默认检索项目:", config.DEFAULT_PROJECT_ID)
     print("入库元素类型:", ", ".join(config.INDEXED_ELEMENT_TYPES))
     print("Milvus database:", config.DATABASE_NAME)
     print("元素集合前缀:", config.COLLECTION_PREFIX)

@@ -170,7 +170,6 @@ def build_v1_env(monkeypatch) -> SimpleNamespace:
         "ontology_config",
         SimpleNamespace(
             PROJECT_IDS=(PROJECT_A, PROJECT_B),
-            DEFAULT_PROJECT_ID=PROJECT_A,
             INDEXED_ELEMENT_TYPES=("rule", "action", "function"),
         ),
     )
@@ -235,7 +234,7 @@ def build_v1_env(monkeypatch) -> SimpleNamespace:
             raise RuntimeError("stub ontology failure")
         records = [dict(record) for record in state.ont_records]
         return {
-            "model_id": project_id or PROJECT_A,
+            "model_id": project_id,
             "query": query,
             "count": len(records),
             "elements": records,

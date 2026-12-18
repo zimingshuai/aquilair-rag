@@ -179,7 +179,6 @@ rag-servers/
 | --- | --- | --- |
 | **平台接口根地址** | `config.ini` → `[ontology] platform_base_url` | **必填**，网关前缀（不含 `/v1/...`）；缺失或协议非法时初始化即报错，代码无默认值 |
 | **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔，支持多个；旧键 `project_id` 兼容单项目） | **必填**；每个项目一个独立元素集合（物理隔离，不同本体不混检）；同步与账本逐项目各自执行 |
-| **默认检索项目** | `config.ini` → `[ontology] default_project_id` | 必填（须在 `project_ids` 内；缺省取首项）；`search_ontology` 不传 `project_id` 时只查该项目，传 `project_id` 才查其他项目（不再默认跨项目检索） |
 | **入库元素类型** | `config.ini` → `[ontology] indexed_element_types` | **必填**（逗号分隔，取值属于可入库三类 `INDEXABLE_ELEMENT_TYPES`：`rule` / `action` / `function`）；当前 `rule,action,function`。同步时仍校验完整模型，单元化只构建这些类型；增删类型后需重新同步（`force: true`） |
 | 平台接口令牌 | `.env` → `RAG_METADATA_API_TOKEN` | 登录态 JWT（不含 `Bearer` 前缀），过期后需更换；缺失不在启动时报错，同步在拉取一步以鉴权失败结束 |
 | 本体 Milvus database | `config.ini` → `[ontology] database_name` | **必填**；本体知识库独立 database，当前 `aquilair_data_rag`（文档库 database 是 `[milvus] database_name = text_rag`） |
@@ -195,7 +194,7 @@ rag-servers/
 
 > **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。逐项目执行：拉取 → 快照哈希变更检测（画布坐标 `position` 不参与哈希；与账本行 `content_hash` 相同且修订号一致则跳过）→ 引用完整性校验（任一错误即拒绝入库）→ 单元化（只构建 `indexed_element_types` 指定的类型）→ 契约校验 → 分批编码 → 写该项目的独立元素集合（`elements_<项目ID规范化>`；先插入新行覆盖同主键，再删除不在新主键集合内的旧行，只写入库类型；集合不存在时自动创建）→ 写账本集合 `ledger`（该项目一行，`element_count` 记实际入库数；无事务）。单项目失败只在该项目账本标记失败并继续其它项目；单项目部署失败仍原样抛出。**管理查询（运维面）**：`GET /api/ontology/model`（不带 `project_id` 返回 `{projects: [...], count}` 全部项目账本行；带 `project_id` 返回单项目行）；`GET /api/ontology/elements`（类型 / 关键字 / 停用开关 / 条数 / `project_id`；`element_type` 只接受已入库类型；不传 `project_id` 时遍历全部配置项目的集合）与 `GET /api/ontology/elements/{ref_code}`（全量，含结构化载荷；`project_id` 可选，跨项目引用码重复时报 400 要求指定），走元素集合标量查询、不依赖账本。**项目下线清理**：`DELETE /api/ontology/projects/{project_id}`——仅允许清理已从 `project_ids` 移除的项目（仍在配置内 409）；删除该项目的元素集合 + 账本行，幂等。
 >
-> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；只入 `indexed_element_types` 指定的类型（当前 `rule`/`action`/`function`，每元素一个单元、`parent_id` 为自身，检索不再按父去重）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。每个项目一个独立元素集合 `elements_<项目ID规范化>`（13 个字段，无 `content`：`id` / 双向量 / `element_type` / `ref_code` / `name` / `enabled` / `model_id` / `parent_id` / `search_text` / `payload` / `content_hash` / `timestamp`），存编码文本与结构化载荷（检索记录带 `model_id`）；元素集合建表与字段/索引漂移校验由共享底座 `vector_store/collection.py` 提供。账本集合 `ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）；账本集合生命周期由 `vector_store/ledger.py` 基类提供。本体语义检索经统一查询接口 `POST /v1/retrieval/search`（知识库 `ontology:<项目ID>`，内部调用共享查询服务 `retrieval/ontology.py` 的 `search_ontology`）：**缺省只查 `default_project_id`**，可按 `filters.element_types`（只接受已入库类型）与 `knowledge_ids` 中的项目 ID 选择项目；元素列举/详情只在管理端点 `/api/ontology/elements` 提供。
+> **检索单元**：标识形如 `<项目ID>:<元素类型>:<引用码>`；只入 `indexed_element_types` 指定的类型（当前 `rule`/`action`/`function`，每元素一个单元、`parent_id` 为自身，检索不再按父去重）；停用元素照常入库，默认检索过滤，`include_disabled` 可见。每个项目一个独立元素集合 `elements_<项目ID规范化>`（13 个字段，无 `content`：`id` / 双向量 / `element_type` / `ref_code` / `name` / `enabled` / `model_id` / `parent_id` / `search_text` / `payload` / `content_hash` / `timestamp`），存编码文本与结构化载荷（检索记录带 `model_id`）；元素集合建表与字段/索引漂移校验由共享底座 `vector_store/collection.py` 提供。账本集合 `ledger` 存每项目的模型行（修订号、状态、哈希、失败原因）；账本集合生命周期由 `vector_store/ledger.py` 基类提供。本体语义检索经统一查询接口 `POST /v1/retrieval/search`（知识库 `ontology:<项目ID>`，内部调用共享查询服务 `retrieval/ontology.py` 的 `search_ontology`）：**每次检索必须经 `knowledge_ids` 显式指定要查的项目（`ontology:<项目ID>`，不设默认项目）**，可按 `filters.element_types`（只接受已入库类型）过滤；元素列举/详情只在管理端点 `/api/ontology/elements` 提供。
 
 ### 1e) v1 查询接口（`api/v1*.py`，供 MCP 封装方对接）
 
@@ -208,7 +207,7 @@ rag-servers/
 | `POST /v1/retrieval/search` | 统一检索：`query`、`knowledge_ids`、`top_k`（1~20，默认 5）、`score_threshold`、`filters`（`element_types` / `include_disabled` / `doc_id`）、`include_content`、`include_payload`、`snippet_max_chars` |
 | `POST /v1/retrieval/fetch` | 按 `knowledge_id` + `item_id` 取完整内容：本体元素返回完整结构化 `payload`，文档分块返回父块全文 |
 
-- **知识库规范 ID**：文档库 `documents:<知识库ID>`，本体库 `ontology:<项目ID>`。`knowledge_ids` 缺省时，限定了访问范围的 Key 取其允许的全部知识库，未限定范围的 Key 只检索默认本体项目（文档库需显式指定）。
+- **知识库规范 ID**：文档库 `documents:<知识库ID>`，本体库 `ontology:<项目ID>`。`knowledge_ids` 必填（至少 1 项），不指定直接拒绝请求（422），不做任何默认检索；每一项都须在该 Key 的访问范围内。
 - **检索结果**：每条带 `knowledge_id`、`item_id`（可传给 fetch）、`score`、`title`、`snippet`、`citation`（来源与定位）与 `metadata`。本体元素默认带完整 `payload`；文档默认只给 `snippet`，`include_content=true` 才带父块正文。响应体的 `trace_ids` 是各库本次检索的过程 trace 标识，`request_id` 与响应头 `X-Request-ID` 同值。
 - **部分失败**：多个知识库中个别库检索失败不阻断其它库，失败的库列在 `errors` 中；全部失败返回 502。
 - **鉴权与限流**：`Authorization: Bearer <Key>`。Key 在 `.env RAG_API_KEYS` 中按调用方配置（服务端只存 SHA-256 哈希），每把 Key 可限定 `knowledge_ids` 与每分钟请求上限；未配置任何 Key 时只接受管理密钥。Key 缺失或无效返回 401，Key 无权访问所请求的知识库返回 403，超过限流返回 429（带 `Retry-After`）。
@@ -368,10 +367,10 @@ curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:8001/api/on
 # 6. 系统总览（管理密钥）与 v1 查询接口（按调用方的 API Key；未配置 API Key 时用管理密钥；返回统一信封）
 curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:8001/api/system/overview
 curl -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:8001/v1/knowledge-bases
-# 不传 knowledge_ids：只检索默认本体项目
+# 统一检索：knowledge_ids 必填（本体库写 ontology:<项目ID>；不传返回 422，没有默认项目）
 curl -X POST -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/json" \
-  -d '{"query":"出库动作做什么"}' http://127.0.0.1:8001/v1/retrieval/search
-# 检索文档库需显式指定其规范 ID
+  -d '{"query":"出库动作做什么","knowledge_ids":["ontology:<项目ID>"]}' http://127.0.0.1:8001/v1/retrieval/search
+# 文档库同样显式指定其规范 ID
 curl -X POST -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/json" \
   -d '{"query":"冷链温度要求","knowledge_ids":["documents:kb-supplychain-001"]}' http://127.0.0.1:8001/v1/retrieval/search
 ```
