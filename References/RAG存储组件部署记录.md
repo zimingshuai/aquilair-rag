@@ -1,8 +1,8 @@
 # RAG 存储组件部署记录（Milvus / MinIO / PostgreSQL / Attu）
 
-> 项目：Aquilair-dify-RAG（rag-servers）
+> 项目：aquilair-rag（rag-servers）
 > 部署主机：`192.168.1.150`（内网物理机，Ubuntu 22.04.5 LTS，主机名 `xhawk`，8 核 / 62GB 内存；Docker 29.6.1 + Compose v5.3.1）
-> 配套文档：`RAG设计文档.md`（§10.1 服务拓扑）、`Nessie 部署记录.md`
+> 配套文档：`检索链路可溯源性评估.md`（检索过程溯源）；文档库相关的设计文档已随文档库链路归档于标签 `archive/documents-2026-12-18`
 > 说明：本文件记录 rag-servers 三个存储组件（向量库 Milvus、原始文件存储 MinIO、元数据库 PostgreSQL）及 Milvus 可视化界面 Attu 的部署与连接参数。其中 MinIO 与 PostgreSQL 为**复用** 150 上既有实例（与 Nessie 同实例但独立桶/独立库），Milvus 与 Attu 为本项目**新建**。
 >
 > **现状注记（2026-12-15）**：rag-servers 已不再使用 PostgreSQL——文档库与本体账本迁到 Milvus 集合 `text_rag.ledger` 与 `aquilair_data_rag.ledger`，`[postgres]` 配置、`RAG_PG_PASSWORD`、`storage/postgres_*` 已从代码删除；`rag_meta` 库三张空表保留未删（共享实例，由负责人决定）。
@@ -238,7 +238,7 @@ docker compose config --quiet
 | Collection | `elements_<项目ID规范化>` | 本体元素（**每个项目独立集合**，前缀 `[ontology] collection_prefix = elements`，项目 ID 的 `-` → `_`；当前 `elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f`）；字段定义见 `ontology/schema.py`，AUTOINDEX/IP + `model_id`/`element_type` INVERTED；只入 `indexed_element_types`（rule/action/function），2026-12-15 同步后 **96 行**（规则 59 + 动作 22 + 函数 15） |
 | Collection | `ledger`（本体） | 本体模型账本（每项目一行：修订号 / 状态 / 内容哈希 / 错误信息，带 2 维占位向量，读操作强一致），见 `ontology/ledger.py`；当前 1 行 |
 | 数据库 | `text_rag` | 文档知识库专属 database（2026-12-15 新建；原 `rag` 库已删除） |
-| Collection | `chunks` | 文档库分块存储，字段/索引见 `RAG设计文档.md` §4.1；AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
+| Collection | `chunks` | 文档库分块存储，字段/索引以归档标签 `archive/documents-2026-12-18` 下的 `vector_store/schemas.py` 为准；AUTOINDEX/IP + `knowledge_id`/`doc_id` INVERTED 标量索引，当前 0 行 |
 | Collection | `ledger`（文档） | 文档库账本（文档行 `kind=document` + 知识库行 `kind=knowledge`，16 字段，带 2 维占位向量，`knowledge_id`/`kind` 标量索引，默认强一致），见 `storage/document_ledger.py`；当前 0 行 |
 
 两个 database 手工创建（代码只自动建集合、不自动建库；换新实例须先建库再启动服务）；集合由服务启动或首次访问时的存储层自动创建（`vector_store.create_collection_if_not_exists()`、`OntologyStore.ensure_collection(project_id)`、`ontology/ledger.py` 与 `storage/document_ledger.py` 的 `ensure_collection()`）。
@@ -284,7 +284,7 @@ Collection `text_rag.chunks` 关键结构：
 | --- | --- | --- |
 | `rag-docs` | rag-servers 原始文件存储 | 已创建；2026-12-14 清空残留数据后为空桶 |
 
-### 对象键规范（对齐 `RAG设计文档.md` §4.3）
+### 对象键规范
 
 ```
 {knowledge_id}/{doc_id}/{原始文件名}
@@ -325,7 +325,7 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 | --- | --- | --- |
 | `rag_meta` | rag-servers 元数据库账本 | 已创建 |
 
-### 账本表结构（对齐 `RAG设计文档.md` §4.2）
+### 账本表结构
 
 | 表 | 说明 | 关键字段 |
 | --- | --- | --- |
@@ -335,7 +335,7 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 
 默认知识库 ID 为 `kb-supplychain-001`（供应链国标知识库）。上述三张表已于 2026-12-14 清空残留数据，当前均为 0 行；知识库行会在同步服务运行时自动登记。
 
-> 账本作用：用事务保证跨存储（PG / Milvus / MinIO）一致性。删除流程 = 事务内清账本 → 删 Milvus 向量 →（MinIO 对象）。详见 `RAG设计文档.md` §4.4。
+> 账本作用：用事务保证跨存储（PG / Milvus / MinIO）一致性。删除流程 = 事务内清账本 → 删 Milvus 向量 →（MinIO 对象）。
 
 ---
 
