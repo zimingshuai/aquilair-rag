@@ -22,11 +22,11 @@ from base.config_constants import (
     PROJECT_ROOT,
     VALID_METRIC_TYPES,
 )
+from base.api_keys import parse_api_keys
 from base.ontology_config import (
-    METADATA_API_TOKEN_ENV,
-    OntologyConfig,
-    parse_indexed_element_types,
-    parse_project_ids,
+    OntologyConfig as OntologyConfig,
+    parse_indexed_element_types as parse_indexed_element_types,
+    parse_project_ids as parse_project_ids,
 )
 
 
@@ -41,6 +41,10 @@ LLM_API_KEY_ENV = "RAG_LLM_API_KEY"
 EMBEDDING_API_KEY_ENV = "RAG_EMBEDDING_API_KEY"
 # ADMIN_API_KEY_ENV：内部管理接口 Bearer 密钥（api/admin.py 校验）。
 ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
+# SEARCH_API_KEY_ENV：HTTP 检索端点只读 Bearer 密钥（仅从环境变量读取）。
+SEARCH_API_KEY_ENV = "RAG_SEARCH_API_KEY"
+# API_KEYS_ENV：多 API Key 配置（JSON 数组，/v1 知识库引擎鉴权）。
+API_KEYS_ENV = "RAG_API_KEYS"
 
 # ===========一 A、枚举合法取值==========
 # VALID_FUSION_STRATEGIES：[retrieval] fusion_strategy 合法取值。
@@ -201,6 +205,12 @@ class Config:
         self.SPARSE_WEIGHT = self.cf.getfloat(
             "retrieval", "sparse_weight", fallback=0.7
         )
+        # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 追加文件；留空时只写
+        # 应用日志中的 retrieval_trace 行。相对路径按项目根解析。
+        trace_file = self.cf.get("retrieval", "trace_file", fallback="").strip()
+        self.RETRIEVAL_TRACE_FILE = (
+            os.path.join(PROJECT_ROOT, trace_file) if trace_file else ""
+        )
 
         #   8. 通用 LLM 客户端配置（OpenAI 兼容 Chat Completions 接口；
         #      评估裁判缺省回退此段配置）
@@ -247,6 +257,18 @@ class Config:
             ADMIN_API_KEY_ENV,
             self.cf.get("app", "admin_api_key", fallback=""),
         )
+        # SEARCH_API_KEY：检索端点只读 Bearer 密钥；为空时检索端点回退复用
+        # ADMIN_API_KEY（兼容既有调用方）。配置后检索方无需持有管理密钥。
+        self.SEARCH_API_KEY = os.getenv(SEARCH_API_KEY_ENV, "")
+        # MAX_UPLOAD_MB：单文档上传大小上限（MB）；超出返回 413 且不落存储。
+        self.MAX_UPLOAD_MB = self.cf.getint("app", "max_upload_mb", fallback=50)
+        # SEARCH_RATE_LIMIT_PER_MINUTE：单进程滑动窗口限流（每调用方每分钟
+        # 请求数；0=关闭）。多副本部署应在网关或共享存储层限流。
+        self.SEARCH_RATE_LIMIT_PER_MINUTE = self.cf.getint(
+            "app", "search_rate_limit_per_minute", fallback=0
+        )
+        # API_KEYS：/v1 多租户 API Key 配置（环境变量 JSON；配置期 fail-fast）。
+        self.API_KEYS = parse_api_keys(os.getenv(API_KEYS_ENV, ""))
         #   10. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
         # EVAL_REPORT_DIR：评估报告 JSON 输出目录（绝对路径）。
         eval_report_dir = self.cf.get("eval", "report_dir", fallback="logs/eval")
@@ -340,6 +362,7 @@ class Config:
             ("eval max_workers", self.EVAL_MAX_WORKERS),
             ("eval max_retries", self.EVAL_MAX_RETRIES),
             ("eval timeout", self.EVAL_TIMEOUT),
+            ("app max_upload_mb", self.MAX_UPLOAD_MB),
         )
         for field, value in positive_items:
             if value <= 0:
@@ -347,6 +370,12 @@ class Config:
 
         if self.EVAL_MAX_WAIT < 0:
             violations.append(f"eval max_wait={self.EVAL_MAX_WAIT} 不可为负")
+
+        if self.SEARCH_RATE_LIMIT_PER_MINUTE < 0:
+            violations.append(
+                "app search_rate_limit_per_minute="
+                f"{self.SEARCH_RATE_LIMIT_PER_MINUTE} 不可为负"
+            )
 
         # query_cache_size 允许 0（禁用缓存），仅拒绝负数。
         if self.EMBEDDING_QUERY_CACHE_SIZE < 0:
