@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# rag-servers 运行镜像：默认安装 API/检索/存储/文档解析 + semantic + eval 可选依赖。
+# rag-servers 运行镜像：默认只安装 API/检索/存储/文档解析依赖；需要本地语义切分或 RAGAS 评估时
+# 用构建参数加装（--build-arg UV_EXTRAS="--extra semantic --extra eval"）。
 # 语义切分模型目录不随镜像分发：运行时挂载到 /app/nlp_bert_document-segmentation_chinese-base，
 # 未挂载时切分链路按既有约定回退递归切分。
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -12,7 +13,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock .python-version ./
-ARG UV_EXTRAS="--extra semantic --extra eval"
+ARG UV_EXTRAS=""
 RUN uv sync --frozen --no-dev $UV_EXTRAS
 
 COPY . .

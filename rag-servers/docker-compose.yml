@@ -1,11 +1,13 @@
 # rag-servers 本地/单机部署示例：API 与存储服务分离，Milvus/MinIO 按
 # References/RAG存储组件部署记录.md 部署并在 config.ini 中配置地址。
+# 镜像默认只装运行所需依赖；需要本地语义切分或 RAGAS 评估时，把下方 UV_EXTRAS
+# 改为 "--extra semantic --extra eval"（同步服务用到语义切分，API 服务用到 RAGAS 评估）。
 services:
   api:
     build:
       context: .
       args:
-        UV_EXTRAS: "--extra semantic --extra eval"
+        UV_EXTRAS: ""
     env_file:
       - .env
     ports:
@@ -35,7 +37,7 @@ services:
     build:
       context: .
       args:
-        UV_EXTRAS: "--extra semantic --extra eval"
+        UV_EXTRAS: ""
     env_file:
       - .env
     volumes:
