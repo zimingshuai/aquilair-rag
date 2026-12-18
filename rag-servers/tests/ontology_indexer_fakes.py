@@ -6,7 +6,7 @@
 
 FakeStack 以 client/store/ledger/embedder/builder 五个角色注入
 ``OntologyIndexer``：各角色方法互异（fetch_workspace_model /
-ensure_collection / delete_by_model / insert / get_model / replace_model /
+ensure_collection / delete_stale / insert / get_model / replace_model /
 mark_failed / encode / ``__call__``），共享一份调用日志供序列断言。
 全部为进程内替身，不连接真实 Milvus / 向量服务 / 本体平台；
 地址与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -33,8 +33,8 @@ EXPECTED_INGEST_SEQUENCE = [
     "ensure_collection",
     "encode",
     "encode",
-    "delete_by_model",
     "insert",
+    "delete_stale",
     "replace_model",
 ]
 
@@ -76,7 +76,7 @@ class FakeStack:
             call_log: 共享调用日志列表（None 时自建）。
             client_error: fetch 预设异常。
             ensure_error: ensure_collection 预设异常。
-            delete_error: delete_by_model 预设异常。
+            delete_error: delete_stale（清理旧行）预设异常。
             insert_error: insert 预设异常。
             get_error: get_model 预设异常。
             replace_error: replace_model 预设异常。
@@ -127,7 +127,8 @@ class FakeStack:
         self.get_model_ids = []  # get_model 收到的项目 ID（按序，多项目断言）
         self.fetched_project_ids = []  # fetch 收到的 project_id（按序）
         self.ensured_project_ids = []  # ensure_collection 收到的项目 ID（按序）
-        self.deleted_ids = []  # delete_by_model 收到的项目 ID
+        self.deleted_ids = []  # delete_stale 收到的项目 ID
+        self.deleted_keep_ids = []  # delete_stale 最近一次保留的主键列表
         self.inserted_project_ids = []  # insert 收到的项目 ID（按序）
         self.inserted_rows = None  # 最近一次 insert 的行列表
         self.inserted_batches = []  # 每轮 insert 的行列表副本（按序累积）
@@ -159,6 +160,14 @@ class FakeStack:
         """store 角色：按项目删旧并记录项目 ID，删除故障时抛错。"""
         self.call_log.append("delete_by_model")
         self.deleted_ids.append(model_id)
+        if self.delete_error is not None:
+            raise self.delete_error
+
+    def delete_stale(self, project_id, keep_ids):
+        """store 角色：删除不在新主键集合内的旧行并记录参数。"""
+        self.call_log.append("delete_stale")
+        self.deleted_ids.append(project_id)
+        self.deleted_keep_ids = list(keep_ids)
         if self.delete_error is not None:
             raise self.delete_error
 

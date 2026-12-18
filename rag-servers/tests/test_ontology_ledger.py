@@ -13,7 +13,6 @@ from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 
 from vector_store.ontology_ledger import (
     ELEMENT_OUTPUT_FIELDS,
-    MODEL_OUTPUT_FIELDS,
     ERROR_MSG_MAX_LENGTH,
     LEDGER_VARCHAR_LIMITS,
     ONTOLOGY_STATUS_FAILED,

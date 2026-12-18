@@ -27,12 +27,12 @@ from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
-from vector_store.collection import SCALAR_INDEX_TYPE
+from vector_store.collection import SCALAR_INDEX_TYPE as SCALAR_INDEX_TYPE
 from vector_store.filters import escape_expr
 from vector_store.ledger import (
-    PLACEHOLDER_INDEX_TYPE,
-    PLACEHOLDER_METRIC_TYPE,
-    PLACEHOLDER_VECTOR_DIM,
+    PLACEHOLDER_INDEX_TYPE as PLACEHOLDER_INDEX_TYPE,
+    PLACEHOLDER_METRIC_TYPE as PLACEHOLDER_METRIC_TYPE,
+    PLACEHOLDER_VECTOR_DIM as PLACEHOLDER_VECTOR_DIM,
     PLACEHOLDER_VECTOR_FIELD,
     MilvusLedgerBase,
     build_placeholder_field,

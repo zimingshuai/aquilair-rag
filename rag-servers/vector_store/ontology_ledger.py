@@ -26,9 +26,9 @@ from base.create_logger import logger
 from base.config import OntologyConfig
 from vector_store.filters import escape_expr
 from vector_store.ledger import (
-    PLACEHOLDER_INDEX_TYPE,
-    PLACEHOLDER_METRIC_TYPE,
-    PLACEHOLDER_VECTOR_DIM,
+    PLACEHOLDER_INDEX_TYPE as PLACEHOLDER_INDEX_TYPE,
+    PLACEHOLDER_METRIC_TYPE as PLACEHOLDER_METRIC_TYPE,
+    PLACEHOLDER_VECTOR_DIM as PLACEHOLDER_VECTOR_DIM,
     PLACEHOLDER_VECTOR_FIELD,
     MilvusLedgerBase,
     build_placeholder_field,

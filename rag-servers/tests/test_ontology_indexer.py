@@ -53,7 +53,7 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
     stack = FakeStack(call_log=call_log, data=data, elements=elements)
     _, indexer = _make(tmp_path, stack)
     result = indexer.sync()
-    #   1. 调用序列：fetch → get_model → builder → ensure → 编码两批 → 删旧 → 写入 → 记账。
+    #   1. 调用序列：fetch → get_model → builder → ensure → 编码两批 → 写入 → 清旧 → 记账。
     assert call_log == EXPECTED_INGEST_SEQUENCE
     #   2. 单元化入参：模型索引携带拉取的原始数据与项目 ID，类型集合为配置值。
     assert stack.received_model.data is data

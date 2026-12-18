@@ -113,3 +113,89 @@ def test_sync_once_retries_pending_document_with_matching_etag(monkeypatch) -> N
 
     assert retry_calls == [(object_key, "kb-a", pending_document, "etag-1")]
     assert counters == {"added": 0, "changed": 0, "retried": 1, "deleted": 0}
+
+
+# ===========三、重建写入顺序==========
+def _patch_ingest_dependencies(monkeypatch, calls: list) -> None:
+    """替换入库链路的全部 I/O 依赖，记录关键步骤顺序。"""
+    rows = [{"id": "chunk-new", "text": "新文本"}]
+    monkeypatch.setattr(
+        sync_mod.minio_client,
+        "download_to",
+        lambda key, path: calls.append("download"),
+    )
+    monkeypatch.setattr(
+        sync_mod.SyncService, "_hash_file", staticmethod(lambda path: "hash-1")
+    )
+    monkeypatch.setattr(
+        sync_mod.document_ledger,
+        "upsert_document",
+        lambda *args, **kwargs: calls.append("ledger_upsert"),
+    )
+    monkeypatch.setattr(
+        sync_mod.document_processor,
+        "process",
+        lambda *args, **kwargs: [{"text": "新文本"}],
+    )
+    monkeypatch.setattr(
+        sync_mod.embedding_client,
+        "encode",
+        lambda texts: ([[0.1]], [{1: 0.1}]),
+    )
+    monkeypatch.setattr(
+        sync_mod, "build_vector_rows", lambda chunks, dense, sparse: rows
+    )
+    monkeypatch.setattr(
+        sync_mod.vector_store,
+        "insert_chunks",
+        lambda batch: calls.append("insert"),
+    )
+    monkeypatch.setattr(
+        sync_mod.vector_store,
+        "delete_stale_by_doc",
+        lambda doc_id, keep_ids: calls.append(("delete_stale", list(keep_ids))),
+    )
+    monkeypatch.setattr(
+        sync_mod.vector_store,
+        "delete_by_doc_id",
+        lambda doc_id: calls.append("delete_by_doc_id"),
+    )
+    monkeypatch.setattr(
+        sync_mod.document_ledger,
+        "mark_document_status",
+        lambda doc_id, status, *args: calls.append(f"status:{status}"),
+    )
+
+
+def test_ingest_writes_new_chunks_before_cleaning_stale(monkeypatch) -> None:
+    """入库先写新分块、再清理旧分块，全过程不提前删除该文档向量。"""
+    calls: list = []
+    _patch_ingest_dependencies(monkeypatch, calls)
+    sync_mod.sync_service._ingest_object("kb-a/doc-1/标准.pdf", "kb-a", "etag-1")
+    assert calls == [
+        "download",
+        "ledger_upsert",
+        "insert",
+        ("delete_stale", ["chunk-new"]),
+        "status:ingested",
+    ]
+    assert "delete_by_doc_id" not in calls
+
+
+def test_ingest_insert_failure_preserves_old_chunks(monkeypatch) -> None:
+    """新分块写入失败时不清理旧分块、不把账本标为 ingested。"""
+    calls: list = []
+    _patch_ingest_dependencies(monkeypatch, calls)
+
+    def fail_insert(rows):
+        """模拟新分块写入失败。"""
+        raise RuntimeError("写入失败")
+
+    monkeypatch.setattr(sync_mod.vector_store, "insert_chunks", fail_insert)
+    with pytest.raises(RuntimeError, match="写入失败"):
+        sync_mod.sync_service._ingest_object("kb-a/doc-1/标准.pdf", "kb-a", "etag-1")
+    assert not any(
+        isinstance(call, tuple) and call[0] == "delete_stale" for call in calls
+    )
+    assert "status:ingested" not in calls
+    assert "delete_by_doc_id" not in calls

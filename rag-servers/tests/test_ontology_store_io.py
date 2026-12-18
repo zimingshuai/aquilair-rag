@@ -50,6 +50,19 @@ def test_delete_by_model_builds_escaped_expression() -> None:
     assert fake_client.deleted[-1] == 'model_id == "proj\\"quote"'
 
 
+def test_delete_stale_keeps_new_ids_and_escapes_project() -> None:
+    """验证清理旧行表达式保留新主键、无新主键时删除项目全部旧行。"""
+    store, fake_client = _patch_env(
+        exists=True, index_details=_consistent_index_details()
+    )
+    store.delete_stale("proj-1", ["id-a", "id-b"])
+    assert fake_client.deleted[-1] == (
+        'model_id == "proj-1" and id not in ["id-a", "id-b"]'
+    )
+    store.delete_stale('proj"quote', [])
+    assert fake_client.deleted[-1] == 'model_id == "proj\\"quote"'
+
+
 def test_count_uses_server_count() -> None:
     """验证计数走服务端 count(*) 并解析返回行。
 
