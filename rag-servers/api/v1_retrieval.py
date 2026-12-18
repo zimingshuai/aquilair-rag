@@ -5,9 +5,10 @@
 主要 Output：统一后的 ``RetrievalSearchData`` / ``RetrievalFetchData``；
 参数/权限错误以 ``V1Error`` 上抛，由路由层转为统一信封。
 
-多知识库检索顺序为：逐库检索（各自 top_k 与阈值在库内生效）→ 合并 → 按
-知识库内归一化融合分降序排序 → 截断到请求 top_k。单库失败不阻断其它库，
-结果的 ``errors`` 列出失败项；全部失败时抛 502。跨库分数仅作排序参考。
+多知识库检索顺序为：逐库检索（各自 top_k 与阈值在库内生效）→ 合并 → 按各库
+归一化融合分降序排序（同分按请求中的知识库先后）→ 截断到请求 top_k。单库
+失败不阻断其它库，结果的 ``errors`` 列出失败项；全部失败时抛 502。各库分数
+各自归一化，跨库分数不可比，仅作排序参考。
 """
 
 import json
@@ -244,7 +245,10 @@ def search_unified(
             trace_ids.append(trace_id)
     if succeeded == 0:
         raise V1Error(502, "所有知识库检索失败，请查看服务日志")
-    results.sort(key=lambda item: (-item.score, item.knowledge_id, item.item_id))
+    # order：知识库在本次检索顺序中的位次——各库分数各自归一化、跨库不可比，
+    # 同分时按调用方声明的先后（缺省检索顺序）排，而不是按知识库 ID 字母序。
+    order = {knowledge_id: index for index, knowledge_id in enumerate(selected)}
+    results.sort(key=lambda item: (-item.score, order[item.knowledge_id], item.item_id))
     truncated = len(results) > request.top_k
     return RetrievalSearchData(
         request_id=get_request_id(),

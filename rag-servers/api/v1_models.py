@@ -87,7 +87,7 @@ class RetrievalSearchRequest(BaseModel):
         default=None,
         description=(
             "目标知识库规范 ID 列表；缺省时：配置了 knowledge_ids 的 API Key 取其允许集合，"
-            "全量密钥取默认文档库 + 默认本体项目"
+            "全量密钥只检索默认本体项目（文档库需显式指定 documents:<知识库ID>）"
         ),
     )
     top_k: int = Field(
