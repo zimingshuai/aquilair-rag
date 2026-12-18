@@ -1,4 +1,4 @@
-"""管理接口共用信封与鉴权辅助（设计文档 §8.3）。
+"""接口层共用信封与鉴权辅助。
 
 主要 Input：各路由模块的业务数据 / HTTP 状态码，以及请求的 Authorization
 头原文与调用方传入的管理密钥。
@@ -21,7 +21,7 @@ from base.create_logger import logger
 
 # ===========一、信封构造==========
 def ok(data: object = None, message: str = "ok") -> dict:
-    """构造 §8.3 成功信封。
+    """构造成功信封。
 
     Args:
         data: 业务数据（FastAPI 自动完成 datetime 等类型的 JSON 编码）。
@@ -33,7 +33,7 @@ def ok(data: object = None, message: str = "ok") -> dict:
 
 
 def error(status_code: int, message: str) -> JSONResponse:
-    """构造 §8.3 失败信封（code 取 HTTP 状态码，便于脚本统一判断）。
+    """构造失败信封（code 取 HTTP 状态码，便于脚本统一判断）。
 
     Args:
         status_code: HTTP 状态码，同时作为业务错误码。
@@ -79,7 +79,7 @@ def auth_failure(
 
 
 class AdminAuthError(Exception):
-    """管理鉴权失败信号：携带已构造好的 §8.3 信封响应。"""
+    """管理鉴权失败信号：携带已构造好的信封响应。"""
 
     def __init__(self, response: JSONResponse) -> None:
         """记录待返回的信封响应。

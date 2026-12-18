@@ -1,14 +1,14 @@
-"""系统总览端点：Milvus 两个 database 的集合摘要与文档账本知识库统计。
+"""系统总览端点：Milvus 本体库的集合摘要与本体账本项目统计。
 
 主要 Input：管理后台的 ``GET /api/system/overview`` 请求（经统一管理鉴权）。
-主要 Output：§8.3 成功信封 ``{"milvus": {host, port, databases}, "documents":
-{knowledge_bases}}``——逐 database 列出集合（字段 / 索引 / 行数），逐知识库
-汇总文档总数与各状态计数。
+主要 Output：统一信封 ``{"milvus": {host, port, databases}, "ontology":
+{projects}}``——列出本体 database 下各集合（字段 / 索引 / 行数），并逐项目
+汇总同步状态、入库元素数与修订号。
 
 职责边界：本模块只读取与组装总览视图，不修改任何存储；Milvus 摘要经
-``MilvusClient`` 只读查询，文档统计委托 ``vector_store.document_ledger``
-（``list_knowledge_bases`` + ``get_documents_by_kb``）。连接/查询失败记录
-中文定界日志并返回 500 信封，不吞异常返回半截数据。
+``MilvusClient`` 只读查询，项目统计委托 ``vector_store/ontology_ledger``
+（``list_models``）。连接/查询失败记录中文定界日志并返回 500 信封，不吞
+异常返回半截数据。
 """
 
 from collections.abc import Callable
@@ -19,44 +19,45 @@ from fastapi.responses import JSONResponse
 from pymilvus import DataType, MilvusClient
 
 from api.envelope import error, ok
-from base.config import Config
+from base.config import Config, OntologyConfig
 from base.create_logger import logger
-from base.config import OntologyConfig
-from vector_store.document_ledger import document_ledger
+from vector_store.ontology_ledger import OntologyLedger
 
 
-# ===========一、模块常量==========
+# ===========一、模块常量与可替换依赖==========
 # config / ontology_config：全局配置单例（导入期即 fail-fast 校验配置）。
 config = Config()
 ontology_config = OntologyConfig()
-# OVERVIEW_DOCUMENT_STATUSES：总览文档状态计数键全集（缺省计数补 0）。
-OVERVIEW_DOCUMENT_STATUSES = ("pending", "ingested", "failed", "deleted")
+# _ledger：本体账本单例（首次使用时构造；None 表示未构造）。
+_ledger: OntologyLedger | None = None
 
 
-# ===========二、可替换依赖获取==========
 def _get_milvus_client(host: str, port: int, db_name: str) -> Any:
     """按连接参数构造 MilvusClient（测试替换本函数注入替身）。
 
     Args:
         host: Milvus 主机地址（来自 ``Config.MILVUS_HOST``）。
         port: Milvus 端口（来自 ``Config.MILVUS_PORT``）。
-        db_name: 目标 database 名（文档库或本体库配置）。
+        db_name: 目标 database 名（本体库配置）。
     Returns:
         已绑定目标 database 的 ``MilvusClient``（或替身）。
     """
     return MilvusClient(uri=f"http://{host}:{port}", db_name=db_name)
 
 
-def _get_document_ledger():
-    """获取文档账本单例（测试替换本函数注入替身）。
+def _get_ledger() -> OntologyLedger:
+    """获取本体账本单例（测试替换本函数注入替身）。
 
     Returns:
-        ``DocumentLedger`` 单例。
+        ``OntologyLedger`` 单例。
     """
-    return document_ledger
+    global _ledger
+    if _ledger is None:
+        _ledger = OntologyLedger()
+    return _ledger
 
 
-# ===========三、Milvus 集合摘要==========
+# ===========二、Milvus 集合摘要==========
 def _dtype_name(dtype: Any) -> str:
     """把 DataType 枚举或整数编码转换为可读类型名。
 
@@ -148,37 +149,32 @@ def _database_overview(host: str, port: int, db_name: str) -> dict:
     return {"name": db_name, "collections": collections}
 
 
-# ===========四、文档账本总览==========
-def _documents_overview(ledger: Any) -> dict:
-    """汇总全部知识库的文档总数与各状态计数。
+# ===========三、本体账本项目统计==========
+def _projects_overview(ledger: Any) -> dict:
+    """汇总全部本体项目的同步状态、入库元素数与修订号。
 
     Args:
-        ledger: 文档账本实例（或测试替身）。
+        ledger: 本体账本实例（或测试替身）。
     Returns:
-        ``{knowledge_bases: [{knowledge_id, description, document_count,
-        by_status}]}``；by_status 键全集为 ``OVERVIEW_DOCUMENT_STATUSES``。
+        ``{projects: [{project_id, status, element_count, revision, error,
+        synced_at}]}``。
     """
-    knowledge_bases: list[dict] = []
-    for knowledge_base in ledger.list_knowledge_bases():
-        kb_id = knowledge_base.get("knowledge_id") or knowledge_base.get("id")
-        documents = ledger.get_documents_by_kb(kb_id)
-        by_status = {status: 0 for status in OVERVIEW_DOCUMENT_STATUSES}
-        for document in documents:
-            status = document.get("status")
-            if status in by_status:
-                by_status[status] += 1
-        knowledge_bases.append(
+    projects: list[dict] = []
+    for row in ledger.list_models():
+        projects.append(
             {
-                "knowledge_id": kb_id,
-                "description": knowledge_base.get("description", ""),
-                "document_count": len(documents),
-                "by_status": by_status,
+                "project_id": str(row.get("id") or ""),
+                "status": str(row.get("status") or ""),
+                "element_count": int(row.get("element_count") or 0),
+                "revision": int(row.get("revision") or 0),
+                "error": str(row.get("error") or ""),
+                "synced_at": row.get("synced_at"),
             }
         )
-    return {"knowledge_bases": knowledge_bases}
+    return {"projects": projects}
 
 
-# ===========五、路由装配与端点==========
+# ===========四、路由装配与端点==========
 def create_system_router(require_admin: Callable[[], None]) -> APIRouter:
     """构建系统总览路由并统一挂载管理鉴权依赖。
 
@@ -192,32 +188,25 @@ def create_system_router(require_admin: Callable[[], None]) -> APIRouter:
 
     @router.get("/api/system/overview", response_model=None)
     def get_system_overview() -> dict | JSONResponse:
-        """查看 Milvus 两库集合摘要与文档知识库统计。
+        """查看 Milvus 本体库集合摘要与本体项目同步统计。
 
         Returns:
-            成功信封携带 ``{milvus: {host, port, databases}, documents:
-            {knowledge_bases}}``；Milvus 连接或查询失败返回 500 信封。
+            成功信封携带 ``{milvus: {host, port, databases}, ontology:
+            {projects}}``；Milvus 连接或查询失败返回 500 信封。
         """
         try:
             host = config.MILVUS_HOST
             port = int(config.MILVUS_PORT)
-            # database_names：文档库与本体库两个配置的 database 名。
-            database_names = (
-                config.MILVUS_DATABASE_NAME,
-                ontology_config.DATABASE_NAME,
-            )
-            databases = [
-                _database_overview(host, port, db_name)
-                for db_name in database_names
-            ]
-            documents = _documents_overview(_get_document_ledger())
+            # database：本体知识库所在的 Milvus database。
+            database = _database_overview(host, port, ontology_config.DATABASE_NAME)
+            ontology = _projects_overview(_get_ledger())
         except Exception:
             logger.exception("====系统总览查询失败==: Milvus 总览数据获取异常")
             return error(500, "系统总览查询失败，请检查 Milvus 可用性")
         return ok(
             {
-                "milvus": {"host": host, "port": port, "databases": databases},
-                "documents": documents,
+                "milvus": {"host": host, "port": port, "databases": [database]},
+                "ontology": ontology,
             }
         )
 

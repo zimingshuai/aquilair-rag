@@ -16,12 +16,11 @@ from typing import Any
 from pymilvus import CollectionSchema, DataType
 from pymilvus.milvus_client.index import IndexParams
 
-from vector_store.filters import json_list
 
 
 # ===========一、模块常量==========
 # DENSE_DIM：Milvus 稠密向量字段维度；须与 config.ini ``[embedding] dimensions``
-# 一致（向量客户端构造时校验），文档库与本体集合共用同一维度。
+# 一致（向量客户端构造时校验），各向量集合共用同一维度。
 DENSE_DIM = 1024
 # DENSE_INDEX_TYPE / SPARSE_INDEX_TYPE：向量索引固定类型（无调参机制）。
 DENSE_INDEX_TYPE = "AUTOINDEX"
@@ -312,7 +311,7 @@ class VectorCollection:
         spec: 集合规格（字段、索引与一致性级别来源）。
         logger: 可选日志记录器。
     Return:
-        提供集合就绪、写入、删除、计数、删除集合与客户端访问能力。
+        提供集合就绪、写入、删除、计数与删除集合能力。
     """
 
     def __init__(
@@ -359,29 +358,8 @@ class VectorCollection:
         """
         return bool(self._client.has_collection(self.collection_name))
 
-    def get_client(self) -> Any:
-        """返回本集合绑定的 Milvus 客户端。
-
-        Returns:
-            ``MilvusClient`` 实例或测试替身。
-        """
-        return self._client
-
-    def _insert_raw(self, rows: list[dict]) -> list:
-        """执行一次 Milvus 写入并返回主键列表（空输入不调用客户端）。
-
-        Args:
-            rows: 待写入的字典行列表。
-        Returns:
-            主键列表；输入为空时返回空列表。
-        """
-        if not rows:
-            return []
-        result = self._client.insert(collection_name=self.collection_name, data=rows)
-        return list(result.get("ids") or [])
-
     def insert(self, rows: list[dict]) -> int:
-        """批量写入行并返回写入条数（空输入直接返回 0）。
+        """批量写入行并返回写入条数（空输入不调用客户端）。
 
         Args:
             rows: 待写入的字典行列表。
@@ -390,18 +368,8 @@ class VectorCollection:
         """
         if not rows:
             return 0
-        self._insert_raw(rows)
+        self._client.insert(collection_name=self.collection_name, data=rows)
         return len(rows)
-
-    def insert_with_ids(self, rows: list[dict]) -> list:
-        """批量写行并返回 Milvus 主键列表（文档库写入契约）。
-
-        Args:
-            rows: 待写入的字典行列表。
-        Returns:
-            Milvus 返回的主键列表；输入为空时返回空列表。
-        """
-        return self._insert_raw(rows)
 
     def delete(self, expression: str) -> None:
         """按过滤表达式删除行。
@@ -414,18 +382,6 @@ class VectorCollection:
         self._client.delete(
             collection_name=self.collection_name, filter=expression
         )
-
-    def delete_by_ids(self, ids: list[str]) -> None:
-        """按主键列表删除行（空列表跳过）。
-
-        Args:
-            ids: 待删除的主键列表。
-        Returns:
-            None。
-        """
-        if not ids:
-            return
-        self.delete(f"id in {json_list(ids)}")
 
     def count(self) -> int:
         """统计集合实体数量（服务端 count(*)）。

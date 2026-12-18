@@ -1,7 +1,7 @@
-"""验证应用级配置（上传上限、检索限流）的解析与 fail-fast 校验。
+"""验证应用级配置（检索限流）的解析与 fail-fast 校验。
 
 主要 Input：临时写入的 ``[app]`` 段配置与项目默认配置。
-主要 Output：上限/限流取值解析与非法值触发 ``ValueError`` 的验证结果。
+主要 Output：限流取值解析与非法值触发 ``ValueError`` 的验证结果。
 """
 
 import pytest
@@ -17,18 +17,10 @@ def _write_app_config(tmp_path, app_lines: str) -> str:
 
 
 def test_project_config_exposes_app_limits() -> None:
-    """项目默认配置暴露正数上传上限与非负限流值。"""
+    """项目默认配置暴露非负限流值，API Key 配置为元组。"""
     config = Config()
-    assert config.MAX_UPLOAD_MB > 0
     assert config.SEARCH_RATE_LIMIT_PER_MINUTE >= 0
     assert isinstance(config.API_KEYS, tuple)
-
-
-def test_upload_limit_must_be_positive(tmp_path) -> None:
-    """max_upload_mb=0 在初始化时 fail-fast 抛错。"""
-    path = _write_app_config(tmp_path, "max_upload_mb = 0")
-    with pytest.raises(ValueError, match="max_upload_mb"):
-        Config(config_file=path)
 
 
 def test_rate_limit_must_not_be_negative(tmp_path) -> None:

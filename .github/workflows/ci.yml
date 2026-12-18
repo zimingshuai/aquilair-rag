@@ -27,7 +27,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --frozen --dev
       - name: Lint with ruff
         run: uv run ruff check .
       - name: Run tests with coverage gate
@@ -49,7 +49,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --frozen --dev
       - name: Audit dependencies
         run: uv run pip-audit
 

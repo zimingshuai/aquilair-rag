@@ -20,7 +20,7 @@ from vector_store.schemas import (
     build_ontology_fields,
     project_collection_name,
 )
-from vector_store.collections import OntologyStore
+from vector_store.ontology_store import OntologyStore
 
 
 # ===========一、共享常量==========

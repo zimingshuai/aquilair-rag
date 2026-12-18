@@ -2,7 +2,7 @@
 
 > 调研对象：<https://github.com/volcengine/mcp-server/tree/main/server/mcp_server_knowledgebase>
 > 调研日期：2026-02（本会话）
-> 对照项目：Aquilair-dify-RAG / rag-servers（`RAG设计文档.md` v1.2 为基准）
+> 对照项目：本项目 rag-servers（以 2026-08 的设计文档 v1.2 为基准，该文档已随文档库链路归档）
 > 本地克隆：`%TEMP%\volcengine-mcp-server`（浅克隆，含全部源码，可直接查阅）
 >
 > **现状（2026-12-16）**：rag-servers 对外统一走 FastAPI HTTP 端点，不设 MCP 门面；下文 §4 与 §8 行动项 3 关于 MCP 门面的建议未采用。

@@ -8,6 +8,5 @@ htmlcov
 .env
 logs
 tests
-nlp_bert_document-segmentation_chinese-base
 .git
 .gitignore

@@ -4,7 +4,7 @@
 状态查询（支持全部项目聚合或单项目过滤）、元素列举（类型 / 关键字 /
 项目 / 停用开关 / 条数上限）、单元素引用码（可带项目限定）与已移除
 项目的清理删除。
-主要 Output：§8.3 统一信封——同步触发回执、本体模型账本行（聚合列表
+主要 Output：统一信封——同步触发回执、本体模型账本行（聚合列表
 或单项目行）、精简元素列表（带来源项目 model_id）、元素全量账本行与
 项目清理回执（集合删除 + 账本行删除）。
 
@@ -35,7 +35,7 @@ from base.config import OntologyConfig
 from base.metrics import observe_job
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
-from vector_store.collections import OntologyStore
+from vector_store.ontology_store import OntologyStore
 
 
 # ===========一、模块常量==========

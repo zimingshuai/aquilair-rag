@@ -9,9 +9,7 @@
 
 调用走 ``MilvusClient.hybrid_search``：过滤表达式放在每个
 ``AnnSearchRequest`` 上（两路都带），返回 ``List[List[dict]]``，每个 hit
-是 dict（键为主键字段名 ``id``、``distance`` 与 ``entity`` 输出字段字典）；
-``group_by_field`` 经 kwargs 透传到服务端 rank_params，由 Milvus 在服务端
-按父块等标量字段分组取每组最佳。
+是 dict（键为主键字段名 ``id``、``distance`` 与 ``entity`` 输出字段字典）。
 """
 
 from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
@@ -75,7 +73,6 @@ def execute_hybrid_search(
     dense_weight: float,
     sparse_weight: float,
     rrf_k: int,
-    group_by_field: str | None = None,
 ) -> list[dict]:
     """对给定集合执行稠密+稀疏双向量混合检索并解析命中。
 
@@ -95,10 +92,8 @@ def execute_hybrid_search(
         dense_weight: 稠密向量召回分数的融合权重。
         sparse_weight: 稀疏向量召回分数的融合权重。
         rrf_k: RRF 倒数排名融合的平滑常数 ``k``。
-        group_by_field: 可选的服务端分组字段名（如 ``parent_id``）；
-            提供时由 Milvus 按该字段分组、每组取分值最佳的 1 条。
     Returns:
-        命中列表，每项为 ``{"id": 分块主键, "score": 混合检索分数,
+        命中列表，每项为 ``{"id": 元素主键, "score": 混合检索分数,
         "entity": 返回字段字典}``，顺序即融合排序结果。
     Raises:
         Exception: Milvus 检索失败时透传客户端异常；调用前需已完成
@@ -122,15 +117,12 @@ def execute_hybrid_search(
     )
 
     ranker = make_fusion_ranker(fusion_strategy, dense_weight, sparse_weight, rrf_k)
-    # group_kwargs：服务端分组参数；group_by_field 经 kwargs 进 rank_params。
-    group_kwargs = {"group_by_field": group_by_field} if group_by_field else {}
     search_results = client.hybrid_search(
         collection_name=collection_name,
         reqs=[dense_request, sparse_request],
         ranker=ranker,
         limit=limit,
         output_fields=output_fields,
-        **group_kwargs,
     )
     hits = []
     # merged_result：hybrid_search 返回 List[List[dict]]（外层每项一个

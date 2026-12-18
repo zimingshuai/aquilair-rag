@@ -286,7 +286,7 @@ class OntologyLedger(MilvusLedgerBase):
         Returns:
             None。
         Raises:
-            RuntimeError: 元素集合不存在时抛出（创建由 ``vector_store/collections.py`` 负责）。
+            RuntimeError: 元素集合不存在时抛出（创建由 ``vector_store/ontology_store.py`` 负责）。
             Exception: Milvus 查询存在性或加载失败时透传客户端异常。
         """
         if not client.has_collection(collection_name):

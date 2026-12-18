@@ -21,6 +21,3 @@ rag-servers/_e2e_*.txt
 .vscode/
 .spec-workflow/
 .playwright-mcp/
-
-# 语义切分模型目录（权重单文件约 388MB，超出托管平台单文件上限；按 README 安装步骤从 ModelScope 下载）
-rag-servers/nlp_bert_document-segmentation_chinese-base/

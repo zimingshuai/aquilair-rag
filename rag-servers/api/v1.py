@@ -40,7 +40,7 @@ _ERROR_RESPONSES = {
     403: {"model": ErrorEnvelope, "description": "Key 无权访问所请求的知识库"},
     404: {"model": ErrorEnvelope, "description": "知识库或条目不存在"},
     500: {"model": ErrorEnvelope, "description": "服务内部错误"},
-    502: {"model": ErrorEnvelope, "description": "所有知识库检索失败"},
+    502: {"model": ErrorEnvelope, "description": "全部项目检索失败"},
 }
 
 
@@ -104,13 +104,13 @@ def create_v1_router() -> APIRouter:
         operation_id="searchKnowledge",
         response_model=Envelope[RetrievalSearchData],
         responses=_ERROR_RESPONSES,
-        summary="统一检索文档库与本体知识库",
+        summary="按项目检索本体知识库",
     )
     def retrieval_search(
         payload: RetrievalSearchRequest,
         context: ApiKeyContext = Depends(require_api_key),
     ) -> dict | JSONResponse:
-        """跨知识库统一检索：返回统一命中的结果、引用、trace 与部分错误。"""
+        """按项目检索本体知识库：返回命中的元素、引用、trace 与部分错误。"""
         try:
             data = v1_retrieval.search_unified(payload, context)
         except V1Error as exc:
@@ -131,7 +131,7 @@ def create_v1_router() -> APIRouter:
         payload: RetrievalFetchRequest,
         context: ApiKeyContext = Depends(require_api_key),
     ) -> dict | JSONResponse:
-        """读取文档分块详情或本体元素完整结构化定义。"""
+        """读取本体元素的完整结构化定义。"""
         try:
             data = v1_retrieval.fetch_item(payload, context)
         except V1Error as exc:
