@@ -2,81 +2,30 @@
 # rag-servers 项目定义（uv 管理）
 #   安装依赖：uv sync        运行：uv run <cmd>        升级：uv lock --upgrade
 # 依赖约束语义说明：
-#   - 锁定组合（torch / modelscope / transformers / datasets / setuptools）
-#     是 Windows / Python 3.12 的实测结论，升级前先看注释里的踩坑记录
-#   - 其余依赖用范围约束，可复现性由 uv.lock 负责（应用项目，直接依赖
-#     范围 + lock 精确锁定）
+#   - 依赖用范围约束，可复现性由 uv.lock 负责（应用项目，直接依赖范围 +
+#     lock 精确锁定）
 # ============================================================
 
 [project]
 name = "rag-servers"
 version = "0.1.0"
-description = "供应链知识库 RAG 检索服务（FastAPI HTTP 检索与管理端点，供任意智能体接入）"
+description = "本体知识库检索服务（规则 / 动作 / 函数的语义检索，FastAPI HTTP 接口，供任意智能体接入）"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # ---- Web 框架（API 服务默认安装）----
+    # ---- Web 框架 ----
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
-    "python-multipart>=0.0.9",  # api/admin.py 文档上传 multipart/form-data 解析
     "pydantic>=2",              # API 请求/响应模型
-    # ---- HTTP 客户端（方舟多模态向量 / LLM 调用；requests 直连，不引入官方 SDK）----
+    # ---- HTTP 客户端（方舟多模态向量接口；requests 直连，不引入官方 SDK）----
     "requests>=2.31",
-    # ---- 向量库 / 对象存储 ----
+    # ---- 向量库 ----
     "pymilvus>=3.0.4",     # 混合检索（稠密+稀疏）直连；服务端 Milvus v3.0.7 配套 SDK 3.0.4。
     # 2026-12-15 起全部读写检索走 MilvusClient（旧 ORM 接口已不再使用），
     # 不再锁 <3.1 上界；升级 SDK 前确认 MilvusClient 接口兼容
-    "minio>=7.2.0",         # MinIO S3 客户端（原始文件存储）
-    # ---- 复用模块依赖（加载器 / 切分器复用 langchain 生态）----
-    # 仅需 core（Document/BaseLoader）与 text-splitters（Recursive/Character）
-    "langchain-core>=0.2.0",
-    "langchain-text-splitters>=0.2.0",
-    # ---- 配置 ----
+    # ---- 配置与指标 ----
     "python-dotenv>=1.0",   # .env 凭据加载
-    # ---- 文档解析（PDF/Word/PPT/图片/Excel/HTML，入库默认能力）----
-    "pymupdf>=1.24",        # fitz，PDF 解析
-    "python-docx>=1.1",     # Word 解析
-    "python-pptx>=0.6.23",  # PPT 解析
-    "pillow>=10.0",         # 图像
-    "opencv-python>=4.9",   # cv2，图片旋转等
-    "numpy>=1.26",
-    "openpyxl>=3.1",        # Excel（.xlsx）解析
-    "beautifulsoup4>=4.12", # HTML 解析
-    "tqdm>=4.66",           # 加载器进度条（ingestion/edu_document_loaders 直接导入）
     "prometheus-client>=0.20",
 ]
-
-# ---- 按场景可选的重依赖（默认不安装）----
-# uv sync                     默认：服务运行所需（API + 检索 + 存储 + 文档解析）
-# uv sync --extra semantic    启用本地语义切分（父块策略 semantic 的模型推理）
-# uv sync --extra eval        启用 RAGAS 离线评估
-# uv sync --all-extras        全量（开发/完整部署）
-[project.optional-dependencies]
-# 语义切分（达摩院 nlp_bert_document-segmentation_chinese-base，本地 CPU 推理）：
-# 版本组合经实测锁定（Windows / Python 3.12）：
-#   - modelscope 1.39 的 pipeline 会向预处理器多传 trust_remote_code，不兼容
-#   - datasets>=5.0 缺 modelscope 1.23 所需的 get_metadata_patterns
-#   - torch 2.13 在本机报 c10.dll WinError 1114，2.5.1 实测可用；
-#     走下方 pytorch-cpu 显式源取 +cpu 构建（与本机现役版本一致）
-#   - setuptools>=81 移除 pkg_resources（modelscope 1.23 仍依赖）
-semantic = [
-    "modelscope==1.23.0",
-    "transformers==4.45.0",
-    "datasets==3.0.1",
-    "torch==2.5.1",
-    "setuptools<81",
-]
-# 评估（rag_evaluate，RAGAS 离线评估闭环，设计文档 §9）：
-# LLM 裁判 + 语义相似度量化检索/生成质量；其 langchain* / openai 传递依赖
-# 仅为 ragas 自身所需，业务代码不 import（HTTP 栈仍走 requests）。
-# 锁 0.2 线：经典四指标 + LangchainLLMWrapper 的成熟组合；0.3 会牵入
-# langchain 1.x（兼容性未经上游验证）
-eval = [
-    "ragas>=0.2,<0.3",
-]
-
-# OCR 说明（2026-08-26 起）：豆包视觉模型（火山方舟 API，
-# ingestion/edu_document_loaders/edu_vlm_ocr.py），本地不依赖
-# rapidocr / paddle / onnxruntime。
 
 [dependency-groups]
 dev = [
@@ -93,34 +42,20 @@ dev = [
 # 纯应用（不发布包）：uv 只管理依赖与锁文件，不把本项目安装进环境；
 # 模块导入依赖「从项目根目录运行」（pytest.ini 的 pythonpath=. 同理）
 package = false
-# ragas 0.2.15 未对 langchain 家族依赖声明上界，但其源码 import 了
-# langchain-community 0.3.x 才有的模块（chat_models.vertexai）与 langchain
-# 0.3.x 的 legacy 链；langchain 1.x（legacy 已迁往 langchain-classic）下
-# import ragas 即碎（实测 ModuleNotFoundError）。锁 0.3 线组合。
-constraint-dependencies = ["langchain<0.4", "langchain-community<0.4"]
 # 缓存（C:）与项目盘（D:）跨文件系统，硬链接不可用，固定走复制消除告警
 link-mode = "copy"
-
-# torch 走 PyTorch 官方 CPU 源，锁定 +cpu 构建（本机无 GPU 推理需求）
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[tool.uv.sources]
-torch = { index = "pytorch-cpu" }
 
 # ---- 代码质量与覆盖率门禁 ----
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = [".venv", "nlp_bert_document-segmentation_chinese-base"]
+extend-exclude = [".venv"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "W"]
 
 [tool.coverage.run]
-source = ["api", "base", "ingestion", "retrieval", "vector_store", "rag_evaluate"]
+source = ["api", "base", "ingestion", "retrieval", "vector_store"]
 
 [tool.coverage.report]
 show_missing = true
