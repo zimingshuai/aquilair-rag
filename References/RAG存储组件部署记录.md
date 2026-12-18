@@ -345,9 +345,6 @@ mc mb local-minio/rag-docs                                  # 建桶（已建）
 [milvus]
 host = 192.168.1.150
 port = 19530
-database_name = text_rag
-collection_name = chunks
-document_ledger_collection_name = ledger
 
 [ontology]
 database_name = aquilair_data_rag
@@ -356,16 +353,9 @@ ledger_collection_name = ledger
 project_ids = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f,01a1b05c-36ee-7000-b1a9-1a44242f854e
 indexed_element_types = rule,action,function
 
-[minio]
-endpoint = 192.168.1.150:19000
-access_key =
-secret_key =
-secure = false
-bucket = rag-docs
-default_knowledge_id = kb-supplychain-001
 ```
 
-> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` / `ontology/config.py` 读取，各 storage 层封装（`storage/minio_client.py`、`storage/document_ledger.py`、`core/vector_store.py`、`ontology/store.py`、`ontology/ledger.py`）据此连接；`[postgres]` 段已随 2026-12-15 去 PostgreSQL 删除。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
+> 完整配置见 `rag-servers/config.ini`。上述配置由 `rag-servers/base/config.py` 与 `base/ontology_config.py` 读取，存储层（`vector_store/ontology_store.py`、`vector_store/ontology_ledger.py`）据此连接。文档存储 `[minio]` 段已随文档库链路一起移出本项目（归档于标签 `archive/documents-2026-12-18`），`[postgres]` 段已于 2026-12-15 随去 PostgreSQL 删除。服务端 v3.0.7 配套 pymilvus 3.0.4；单独升级其中一侧时，以官方 release notes 的 Python SDK 配对表为准。
 
 ---
 

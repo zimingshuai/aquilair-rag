@@ -2,7 +2,7 @@
 
 > 本文件由 README「当前进度」迁移而来，记录各阶段迭代过程。
 > 其中 MCP 门面、PostgreSQL 账本、Dify /retrieval、requirements.txt、旧 core/ 与 storage/ 路径、
-> 旧测试数量等均为当时快照，已撤除或已变化；当前事实以 [README.md](README.md) 顶部章节与
+> 文档库链路与 RAGAS 评估、旧测试数量等均为当时快照，已撤除或已变化；当前事实以 [README.md](README.md) 顶部章节与
 > ../AGENTS.md 为准。
 
 - ✅ 目录骨架 + 基础层（config / logger / embedding_client）
@@ -54,3 +54,4 @@
 - ✅ **工程化加固**（2026-12-18）：新增 CI（ruff、pytest 覆盖率门禁、pip-audit 巡检、镜像构建）与真实 Milvus/MinIO 集成测试工作流、Dockerfile 与 compose、pre-commit；补齐请求标识与访问/审计日志、Prometheus 指标、存活与就绪检查、文档上传大小上限；新增检索过程 trace（`retrieval/trace.py`）；文档与本体重建改为先写新后删旧，消除重建期间检索为空的窗口。测试 506 项通过
 - ✅ **v1 查询接口成为对外唯一检索入口**（2026-12-18）：新增 `GET /v1/knowledge-bases`、`GET /v1/knowledge-bases/{knowledge_id}`、`POST /v1/retrieval/search`、`POST /v1/retrieval/fetch`；撤除 `POST /api/search/knowledge`、`POST /api/search/ontology` 与其专用的 `RAG_SEARCH_API_KEY`（查询接口改用按调用方的 `RAG_API_KEYS`，未配置时兼容管理密钥）。统一检索缺省只查默认本体项目（文档库需显式指定），多库同分按请求中的知识库先后排序；限流器加线程锁；镜像默认不再安装语义切分与 RAGAS 可选依赖。测试 506 项通过
 - ✅ **统一检索必须显式指定知识库（不设默认项目）**（2026-12-18）：`POST /v1/retrieval/search` 的 `knowledge_ids` 改为必填（至少 1 项），不传或传空返回 422，不再回退到「默认本体项目」或 API Key 的允许集合；共享查询服务 `search_ontology` 与 `OntologyRetriever.search` 的 `project_id` 同步改为必填（仅关键字传入）；删除 `[ontology] default_project_id` 配置项及其读取与校验。测试 502 项通过
+- ✅ **新项目只保留本体知识库链路**（2026-12-18）：项目迁到独立目录 `aquilair-rag`（沿用同一仓库与提交历史）；移除文档链路（MinIO 文档解析 / OCR / 切分 / 同步、文档库账本与检索、文档管理接口）与 RAGAS 评估模块，完整可运行的版本归档于标签 `archive/documents-2026-12-18`；查询接口收窄为只接受 `ontology:<项目ID>`；依赖收窄为 Web 框架、pymilvus、requests、python-dotenv、prometheus-client（不再有可选依赖组）；就绪检查不再探测文档存储，系统总览改为本体库摘要与项目同步统计。测试 391 项通过，覆盖率约 90%
