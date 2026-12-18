@@ -12,7 +12,6 @@ describe_index 返回索引详情 dict），不触碰真实连接与别名。
 
 import copy
 
-from pymilvus import DataType
 
 from vector_store.schemas import (
     DEFINITION_FIELDS,

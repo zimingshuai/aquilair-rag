@@ -103,7 +103,7 @@ def test_failure_paths_mark_failed_and_reraise(tmp_path, name, stack, exc_type, 
 
 # ===========二、失败后下游停摆与校验失败==========
 def test_failures_stop_downstream_writes(tmp_path) -> None:
-    """验证失败后下游停摆：编码失败不写 Milvus，删旧失败不插入，写入失败不记账。
+    """验证失败后下游停摆：编码失败不写 Milvus，清理失败不记账，写入失败不记账。
 
     Args:
         tmp_path: pytest 临时目录。
@@ -118,13 +118,13 @@ def test_failures_stop_downstream_writes(tmp_path) -> None:
     _assert_marked_failed(stack)
     assert stack.inserted_rows is None
     assert stack.replaced == []
-    #   2. 删旧失败：不再插入新行（inserted_rows 仍为 None）。
+    #   2. 清理旧行失败：新行可能已写入，但不再写账本（旧行回收由下轮重试）。
     stack = FakeStack(delete_error=RuntimeError("删除失败"))
     _, indexer = _make(tmp_path, stack)
     with pytest.raises(RuntimeError, match="删除失败"):
         indexer.sync()
     _assert_marked_failed(stack)
-    assert stack.inserted_rows is None
+    assert stack.inserted_rows is not None
     assert stack.replaced == []
     #   3. 写入失败：不写账本（replace 未发生）。
     stack = FakeStack(insert_error=RuntimeError("写入失败"))

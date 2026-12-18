@@ -30,15 +30,20 @@
 - ``GET  /api/ontology/elements``             列举本体元素（类型/关键字过滤）
 - ``GET  /api/ontology/elements/{ref_code}``  查询单个本体元素全量账本行
 - ``GET  /api/system/overview``               Milvus 库/集合摘要与文档知识库统计
-- ``POST /api/search/knowledge``              文档库检索（HTTP 检索入口）
-- ``POST /api/search/ontology``               本体语义检索（HTTP 检索入口）
-- ``GET  /healthz``                           管理服务健康检查（公开，免鉴权）
+- ``GET  /healthz``                           存活检查（公开，免鉴权）
+- ``GET  /readyz``                            就绪检查：存储可达性与向量密钥是否已配置（公开）
+- ``GET  /metrics``                           Prometheus 指标（管理鉴权）
+- ``GET  /v1/knowledge-bases``                列出当前 API Key 可访问的知识库目录
+- ``GET  /v1/knowledge-bases/{knowledge_id}`` 读取单个知识库目录条目
+- ``POST /v1/retrieval/search``               统一检索文档库与本体知识库
+- ``POST /v1/retrieval/fetch``                按知识库与条目 ID 读取完整内容
 
-鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
-``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
-创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索服务经共享模块 ``retrieval/knowledge.py`` 与 ``retrieval/ontology.py``
-提供，HTTP 检索端点 ``POST /api/search/*`` 委托共享查询服务）。
+鉴权与安全：``/api/*`` 管理端点挂 ``_require_admin``，密钥读 ``.env
+RAG_ADMIN_API_KEY``，为空时 fail-closed 全拒并日志提示。``/v1/*`` 查询端点
+挂 ``api.v1_auth.require_api_key``：按调用方 API Key（环境变量
+``RAG_API_KEYS``，只存哈希）限定可访问的知识库与每分钟请求数，管理密钥兼容
+放行。检索能力由共享查询服务 ``retrieval/knowledge.py`` 与
+``retrieval/ontology.py`` 提供，对外只经 ``/v1/retrieval/*`` 暴露。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
 重建是 OCR 秒级/页的分钟级任务，``_trigger_sync`` 把 ``sync_once`` 放进
@@ -48,8 +53,6 @@
 
 import asyncio
 import os
-import shutil
-import tempfile
 import threading
 from contextlib import asynccontextmanager
 
@@ -75,11 +78,15 @@ from api.envelope import (
     error,
     ok,
 )
+from api.health import create_health_router
+from api.middleware import RequestContextMiddleware
 from api.ontology import create_ontology_router
-from api.search import create_search_router
 from api.system import create_system_router
+from api.v1 import create_v1_router
+from api.uploads import UploadTooLargeError, save_upload_to_temp
 from base.config import Config
-from base.create_logger import logger
+from base.create_logger import bind_request_id, get_request_id, logger
+from base.metrics import observe_job
 from ingestion.sync_service import sync_service
 from vector_store.collections import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
@@ -181,13 +188,17 @@ def _trigger_sync(knowledge_id: str) -> bool:
     """
     if not _SYNC_LOCK.acquire(blocking=False):
         return False
+    request_id = get_request_id()
 
     def _run() -> None:
         """执行同步并在结束时释放互斥锁。"""
+        bind_request_id(request_id)
         try:
             counters = sync_service.sync_once(knowledge_id)
+            observe_job("sync", "success")
             logger.info("====触发式同步完成==: %s -> %s", knowledge_id, counters)
         except Exception:
+            observe_job("sync", "error")
             logger.exception("====触发式同步失败==: %s", knowledge_id)
         finally:
             _SYNC_LOCK.release()
@@ -197,8 +208,7 @@ def _trigger_sync(knowledge_id: str) -> bool:
 
 
 # ===========四、路由定义==========
-# router：公开路由（健康检查）；secure_router：/api/* 管理路由，统一鉴权。
-router = APIRouter()
+# secure_router：/api/* 管理路由，统一鉴权；公开健康检查路由在 api.health。
 secure_router = APIRouter(dependencies=[Depends(_require_admin)])
 
 
@@ -261,24 +271,25 @@ def upload_document(
     # suffix：保留扩展名——临时文件与账本 file_type 都依赖它选加载器。
     suffix = os.path.splitext(filename)[1]
 
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
-        file.file.seek(0)
-        shutil.copyfileobj(file.file, tmp)
-    finally:
-        tmp.close()
+        tmp_path = save_upload_to_temp(
+            file.file, suffix, config.MAX_UPLOAD_MB * 1024 * 1024
+        )
+    except UploadTooLargeError as exc:
+        logger.warning("====上传超限拒绝==: %s/%s，原因: %s", kb_id, filename, exc)
+        return error(413, str(exc))
     try:
         #   1. 先落对象存储（源头事实）；失败则账本不产生任何痕迹
-        minio_client.put_object(tmp.name, object_key)
+        minio_client.put_object(tmp_path, object_key)
     except Exception:
         logger.exception("====文档对象上传失败==: %s", object_key)
         return error(500, "对象上传失败，请检查 MinIO 可用性")
     finally:
         try:
-            os.remove(tmp.name)
+            os.remove(tmp_path)
         except OSError as cleanup_exc:
             logger.warning(
-                "====上传临时文件清理失败==: %s，原因: %s", tmp.name, cleanup_exc
+                "====上传临时文件清理失败==: %s，原因: %s", tmp_path, cleanup_exc
             )
 
     try:
@@ -467,12 +478,6 @@ def get_evaluation_status(report_id: str) -> dict | JSONResponse:
     return ok(job)
 
 
-@router.get("/healthz")
-def healthz() -> dict:
-    """管理服务健康检查：进程存活即 200（公开，免鉴权）。"""
-    return ok({"status": "ok"})
-
-
 # ===========五、应用装配==========
 def _validation_error_handler(
     request: Request, exc: RequestValidationError
@@ -531,18 +536,23 @@ def create_admin_app() -> FastAPI:
         可交给 uvicorn 或 TestClient 的 FastAPI 应用。
     """
     application = FastAPI(
-        title="rag-servers-admin",
+        title="rag-servers knowledge engine",
         version="0.1.0",
-        description="供应链知识库内部管理接口（设计文档 §8.2/§8.3）",
+        description=(
+            "知识库引擎：/v1 为 MCP 封装同事提供的统一检索 API；"
+            "/api 为内部管理 API（设计文档 §8.2/§8.3）"
+        ),
         lifespan=_lifespan,
     )
-    application.include_router(router)
+    application.add_middleware(RequestContextMiddleware)
+    application.include_router(create_health_router(_require_admin))
     application.include_router(secure_router)
     # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
     application.include_router(create_ontology_router(_require_admin))
-    # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
+    # 系统总览路由：与本体路由并列，共用同一管理鉴权依赖。
     application.include_router(create_system_router(_require_admin))
-    application.include_router(create_search_router(_require_admin))
+    # v1 查询路由：按调用方 API Key 鉴权（见 api/v1_auth.py），与管理鉴权分开。
+    application.include_router(create_v1_router())
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application

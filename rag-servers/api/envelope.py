@@ -48,7 +48,9 @@ def error(status_code: int, message: str) -> JSONResponse:
 
 
 # ===========二、Bearer 鉴权==========
-def auth_failure(authorization: str | None, admin_api_key: str) -> JSONResponse | None:
+def auth_failure(
+    authorization: str | None, admin_api_key: str
+) -> JSONResponse | None:
     """校验管理 Bearer 密钥；通过返回 ``None``，否则返回错误响应。
 
     服务端密钥为空时 fail-closed：全部请求 401，并在日志提示补配。密钥

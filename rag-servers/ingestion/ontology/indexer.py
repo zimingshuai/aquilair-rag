@@ -13,7 +13,7 @@
 坐标 ``position`` 不参与哈希）→ 模型校验（对完整工作区模型做，引用
 完整性需要看全量）→ 单元化（只构建 ``indexed_element_types`` 内的
 类型）→ 契约校验 → 该项目集合就绪（元素集合按项目独立）→ 分批编码
-→ 写 Milvus（在项目集合内先删旧再插新，全量替换）→ 写账本
+→ 写 Milvus（先插入新行覆盖同主键，再删除不在新主键集合内的旧行）→ 写账本
 （整行替换模型行，账本共享、每项目一行）。任何环节失败都先按当前项目
 ``mark_failed`` 再原样抛出，不降级、不吞异常、不在失败后继续写本项目；
 ``mark_failed`` 自身失败只记日志，绝不覆盖原始异常。项目移除后的集合
@@ -261,7 +261,7 @@ class OntologyIndexer:
         """对单个项目执行整条同步链路（步骤见模块 docstring）。
 
         Args:
-            project_id: 当前同步的本体项目 ID（元素行、删旧与账本行都以
+            project_id: 当前同步的本体项目 ID（元素行、旧行清理与账本行都以
                 它为键，绝不使用全局首项）。
             force: True 时跳过变更检测强制重建。
         Returns:
@@ -306,13 +306,14 @@ class OntologyIndexer:
             raise
         #   8. 分批编码：按配置批大小切批，逐批编码并校验返回数量。
         dense_vectors, sparse_vectors = self._encode_batches(elements, project_id)
-        #   9. 写 Milvus：在该项目集合内先删旧再插新（全量替换语义）。
+        #   9. 写 Milvus：先写新（同主键覆盖），再删除不在新主键内的旧行——
+        #      避免「先删后写」窗口内检索为空或半成品；清理失败标记后重试。
         rows = self._build_rows(elements, dense_vectors, sparse_vectors)
         try:
-            self.store.delete_by_model(project_id)
             self.store.insert(project_id, rows)
+            self.store.delete_stale(project_id, [row["id"] for row in rows])
         except Exception as exc:
-            self._mark_failed(project_id, f"本体元素写入 Milvus 失败：{exc}")
+            self._mark_failed(project_id, f"本体元素写入/清理 Milvus 失败：{exc}")
             raise
         #   10. 写账本：整行写入模型行（元素行已在上一步写入元素集合）。
         model_row = {

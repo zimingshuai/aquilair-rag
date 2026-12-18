@@ -9,9 +9,9 @@
 本模块合并原编排层（OntologyRetriever）与查询服务（HTTP 检索端点
 共用入口）：编码与混合检索委托 ``retrieval.service``，元素集合
 定位与客户端委托 ``vector_store.collections.OntologyStore``，精确查询委托
-``vector_store.ontology_ledger.OntologyLedger``。语义检索面向单个项目
-（缺省默认项目；显式 ``project_id`` 须在配置列表内）；精确列举与单元素
-查询保留「None = 全部配置项目」的管理面语义。仅接受配置
+``vector_store.ontology_ledger.OntologyLedger``。语义检索面向单个项目，
+``project_id`` 必须显式指定且在配置列表内（没有默认项目，不指定即报错）；
+精确列举与单元素查询保留「None = 全部配置项目」的管理面语义。仅接受配置
 ``INDEXED_ELEMENT_TYPES`` 内的类型。分数口径为融合分归一化
 （``fusion_normalized``）；编码与向量检索失败原样抛出。
 """
@@ -20,6 +20,8 @@ from base.create_logger import logger
 from retrieval.hybrid_search import normalize_scores
 from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
+from retrieval.trace import current_trace, finish_trace, start_trace
+from retrieval.validation import normalize_element_types, validate_project_id
 from base.config import OntologyConfig
 from vector_store.collections import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
@@ -57,7 +59,7 @@ class OntologyRetriever:
         """装配配置与协作组件（缺省单例/既有方式构造，测试可全量替身）。
 
         Args:
-            config: 本体检索配置（含项目 ID 列表、默认检索项目与检索调参项）。
+            config: 本体检索配置（含项目 ID 列表与检索调参项）。
             store: Milvus 存储层；缺省按 ``OntologyConfig`` 构造
                 ``OntologyStore``。
             embedder: 双向量编码客户端；传入时构造带该编码器的统一检索
@@ -72,9 +74,6 @@ class OntologyRetriever:
         self.project_ids = tuple(config.PROJECT_IDS)
         # project_id：主项目 ID（首个；兼容单项目语义的引用入口）。
         self.project_id = config.PROJECT_ID
-        # default_project_id：语义检索缺省目标项目（显式传 project_id 时以
-        # 显式值为准；构造时固化）。
-        self.default_project_id = config.DEFAULT_PROJECT_ID
         self.logger = logger
         # 协作组件：Milvus 存储层、统一检索服务与 Milvus 账本。
         self.store = store or self._build_store(config)
@@ -97,7 +96,8 @@ class OntologyRetriever:
         element_types: list[str] | tuple[str, ...] | None = None,
         include_disabled: bool = False,
         score_threshold: float | None = None,
-        project_id: str | None = None,
+        *,
+        project_id: str,
     ) -> list[dict]:
         """语义检索本体元素：编码 → 混合召回 → 融合分归一化裁剪。
 
@@ -108,8 +108,8 @@ class OntologyRetriever:
                 ``config.INDEXED_ELEMENT_TYPES``（已入库类型）内。
             include_disabled: 是否包含停用元素；默认仅检索启用元素。
             score_threshold: 可选分数阈值（0~1），低于阈值的记录被丢弃。
-            project_id: 可选目标项目；None 时检索默认项目，非 None 时须在
-                ``config.PROJECT_IDS`` 内。本体检索只查单个项目。
+            project_id: 目标项目（仅关键字传入，必填），须在
+                ``config.PROJECT_IDS`` 内；本体检索只查该项目的集合。
         Returns:
             records 列表，每项含 ``element_id``/``element_type``/``ref_code``/
             ``model_id``/``name``/``enabled``/``parent_id``/``score``/
@@ -117,6 +117,7 @@ class OntologyRetriever:
         Raises:
             ValueError: 查询为空、元素类型未入库、project_id 不在配置列表、
                 top_k 或阈值非法时抛出。
+            TypeError: 未传 project_id 时抛出。
             RuntimeError: 双向量编码失败时透传（不吞，链路不静默降级）。
             Exception: Milvus 检索失败时透传统一检索服务异常。
         """
@@ -124,9 +125,7 @@ class OntologyRetriever:
         if query is None or not str(query).strip():
             raise ValueError("查询不可为空（去空白后为空串）")
         trimmed_query = str(query).strip()
-        # target_project：目标项目（显式 project_id 优先，缺省取默认项目）。
-        target_project = project_id if project_id is not None else self.default_project_id
-        self._check_project_id(target_project)
+        self._check_project_id(project_id)
         if element_types is not None:
             invalid_types = [
                 t for t in element_types if t not in self.config.INDEXED_ELEMENT_TYPES
@@ -151,7 +150,7 @@ class OntologyRetriever:
         self._ensure_collection()
         target = RetrievalTarget(
             client=self.store.get_client(),
-            collection_name=self.store.collection_name_for(target_project),
+            collection_name=self.store.collection_name_for(project_id),
             output_fields=tuple(ONTOLOGY_OUTPUT_FIELDS),
             metric_type=self.config.METRIC_TYPE,
             group_by_field=None,
@@ -160,7 +159,7 @@ class OntologyRetriever:
             trimmed_query,
             target,
             limit=final_k * self.config.RECALL_RATIO,
-            expr=self._build_expr(element_types, include_disabled, target_project),
+            expr=self._build_expr(element_types, include_disabled, project_id),
         )
 
         #   3. 融合分归一化 → 阈值过滤与 top_k 截断。
@@ -337,17 +336,39 @@ class OntologyRetriever:
             records 列表；``score_source`` 恒为 ``fusion_normalized``。
         """
         if not hits:
+            trace = current_trace()
+            if trace is not None:
+                trace.add_stage(
+                    "final",
+                    top_k=top_k,
+                    threshold=score_threshold,
+                    returned=0,
+                    kept=[],
+                    dropped_threshold=[],
+                    dropped_top_k=[],
+                )
             self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
             return []
         scores = normalize_scores([float(hit.get("score") or 0.0) for hit in hits])
         paired = sorted(zip(hits, scores), key=lambda pair: pair[1], reverse=True)
         records = []
+        trace = current_trace()
+        kept: list[dict] = []
+        dropped_threshold: list[dict] = []
+        dropped_top_k: list[dict] = []
         for hit, score in paired:
             if len(records) >= top_k:
-                break
+                dropped_top_k.append(
+                    {"element_id": hit.get("id"), "score": round(score, 4)}
+                )
+                continue
             # 逐条过滤（不 break）：低分候选跳过后仍继续看后续候选。
             if score_threshold is not None and score < score_threshold:
+                dropped_threshold.append(
+                    {"element_id": hit.get("id"), "score": round(score, 4)}
+                )
                 continue
+            kept.append({"element_id": hit.get("id"), "score": round(score, 4)})
             entity = hit.get("entity") or {}
             records.append(
                 {
@@ -362,6 +383,16 @@ class OntologyRetriever:
                     "score_source": SCORE_SOURCE_FUSION,
                     "payload": entity.get("payload") or {},
                 }
+            )
+        if trace is not None:
+            trace.add_stage(
+                "final",
+                top_k=top_k,
+                threshold=score_threshold,
+                returned=len(records),
+                kept=kept,
+                dropped_threshold=dropped_threshold,
+                dropped_top_k=dropped_top_k,
             )
         return records
 
@@ -388,85 +419,66 @@ def _get_ontology_retriever():
     return _ontology_retriever
 
 
-def _validate_element_type(element_type: str | None) -> None:
-    """校验单个元素类型参数是否在已入库类型内。
-
-    Args:
-        element_type: 元素类型；None 表示不做类型过滤。
-    Returns:
-        None。
-    Raises:
-        ValueError: 未入库（含拼错）时抛出，消息列出已入库可选类型。
-    """
-    if element_type is None:
-        return
-    if element_type not in ontology_config.INDEXED_ELEMENT_TYPES:
-        raise ValueError(
-            f"element_type={element_type!r} 未入库，可选："
-            f"{list(ontology_config.INDEXED_ELEMENT_TYPES)}"
-        )
-
-
-def _validate_project_id(project_id: str | None) -> None:
-    """校验项目过滤参数是否在已配置项目内。
-
-    Args:
-        project_id: 项目 ID；None 表示不指定项目（检索默认项目）。
-    Returns:
-        None。
-    Raises:
-        ValueError: 非法时抛出，消息列出已配置项目。
-    """
-    if project_id is None or project_id in ontology_config.PROJECT_IDS:
-        return
-    raise ValueError(
-        f"project_id={project_id!r} 不在本体配置项目内，"
-        f"可选：{ontology_config.PROJECT_IDS}"
-    )
-
-
 def search_ontology(
     query: str,
     top_k: int | None = None,
-    element_type: str | None = None,
+    element_type: str | list[str] | None = None,
     score_threshold: float = 0.0,
     include_disabled: bool = False,
-    project_id: str | None = None,
+    *,
+    project_id: str,
 ) -> dict:
     """执行本体检索：校验与钳制参数 → 委托本体检索编排层。
 
     Args:
         query: 检索查询文本（去空白后送检索器）。
         top_k: 返回条数（钳制 1~MAX_TOP_K；None 取配置 ``RETRIEVAL_K``）。
-        element_type: 可选元素类型过滤（单值，须为已入库类型）。
+        element_type: 可选元素类型过滤（单值或列表，须为已入库类型）。
         score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
         include_disabled: 是否包含已停用元素。
-        project_id: 可选目标项目（须在配置项目内）；None 检索默认项目。
+        project_id: 目标项目（仅关键字传入，必填），须在配置项目内。
     Returns:
-        ``{model_id, query, count, elements}``；model_id 为指定的项目或
-        默认项目（未指定时）。
+        ``{model_id, query, count, elements}``；``model_id`` 即指定的项目。
     Raises:
         ValueError: 查询为空、元素类型未入库或项目 ID 非法时抛出。
+        TypeError: 未传 project_id 时抛出。
         Exception: 本体检索器编码或 Milvus 查询失败时透传。
     """
     if not query or not query.strip():
         raise ValueError("query 不能为空")
-    _validate_element_type(element_type)
-    _validate_project_id(project_id)
+    element_types = normalize_element_types(
+        element_type, ontology_config.INDEXED_ELEMENT_TYPES
+    )
+    validate_project_id(project_id, ontology_config.PROJECT_IDS)
     resolved_top_k = ontology_config.RETRIEVAL_K if top_k is None else int(top_k)
     final_top_k = min(max(resolved_top_k, 1), MAX_TOP_K)
     threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
-    records = _get_ontology_retriever().search(
-        query.strip(),
-        top_k=final_top_k,
-        element_types=[element_type] if element_type else None,
-        include_disabled=include_disabled,
-        score_threshold=threshold if threshold > 0 else None,
+    trace = start_trace(
+        query,
+        "ontology",
         project_id=project_id,
+        top_k=final_top_k,
+        element_type=element_types,
+        include_disabled=include_disabled,
+        score_threshold=threshold,
     )
-    return {
-        "model_id": project_id or ontology_config.DEFAULT_PROJECT_ID,
-        "query": query,
-        "count": len(records),
-        "elements": records,
-    }
+    try:
+        records = _get_ontology_retriever().search(
+            query.strip(),
+            top_k=final_top_k,
+            element_types=element_types,
+            include_disabled=include_disabled,
+            score_threshold=threshold if threshold > 0 else None,
+            project_id=project_id,
+        )
+        return {
+            "model_id": project_id,
+            "query": query,
+            "count": len(records),
+            "elements": records,
+        }
+    except Exception as exc:
+        trace.set_error(exc)
+        raise
+    finally:
+        finish_trace(trace)

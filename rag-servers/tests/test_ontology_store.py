@@ -22,7 +22,6 @@ from ontology_store_fakes import (
     DENSE_INDEX,
     EXPECTED_INDEXED_FIELDS,
     REQUIRED_FIELD_NAMES,
-    SCALAR_INDEX,
     SPARSE_INDEX,
     STORE_COLLECTION,
     STORE_PARAMS,

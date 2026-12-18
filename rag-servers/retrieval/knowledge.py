@@ -17,6 +17,7 @@ from base.create_logger import logger
 from retrieval.hybrid_search import normalize_scores
 from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
+from retrieval.trace import current_trace, finish_trace, start_trace
 from vector_store.collections import vector_store
 from vector_store.filters import FILTERABLE_FIELDS as _FILTERABLE_FIELDS
 from vector_store.filters import build_expr as _build_filter_expr
@@ -171,6 +172,15 @@ class RAGSystem:
             query, target, limit=recall_limit, expr=expr
         )
         parents = self.searcher.dedupe_parents(hits)
+        trace = current_trace()
+        if trace is not None:
+            trace.add_stage(
+                "dedupe",
+                raw_hits=len(hits),
+                parents=len(parents),
+                parent_ids=[parent.get("parent_id") for parent in parents],
+                child_ids=[hit.get("id") for hit in hits],
+            )
         records = self._build_records(parents, final_k, score_threshold)
         self.logger.info(
             "====检索完成==: 子块命中 %s → 去重父块 %s → 返回 %s 条，耗时 %.2fs",
@@ -199,6 +209,17 @@ class RAGSystem:
             ``SCORE_SOURCE_FUSION``。
         """
         if not parents:
+            trace = current_trace()
+            if trace is not None:
+                trace.add_stage(
+                    "final",
+                    top_k=top_k,
+                    threshold=score_threshold,
+                    returned=0,
+                    kept=[],
+                    dropped_threshold=[],
+                    dropped_top_k=[],
+                )
             self.logger.warning("====没有检索到相似文档，返回空结果==")
             return []
 
@@ -209,12 +230,25 @@ class RAGSystem:
         ordered_scores = self._normalize_scores([score for _, score in paired])
 
         records = []
+        trace = current_trace()
+        kept: list[dict] = []
+        dropped_threshold: list[dict] = []
+        dropped_top_k: list[dict] = []
         for parent, score in zip(ordered, ordered_scores):
             if len(records) >= top_k:
-                break
+                dropped_top_k.append(
+                    {"parent_id": parent.get("parent_id"), "score": round(score, 4)}
+                )
+                continue
             # 逐条过滤（不 break）：低分候选跳过后仍继续看后续候选。
             if score_threshold is not None and score < score_threshold:
+                dropped_threshold.append(
+                    {"parent_id": parent.get("parent_id"), "score": round(score, 4)}
+                )
                 continue
+            kept.append(
+                {"parent_id": parent.get("parent_id"), "score": round(score, 4)}
+            )
             records.append(
                 {
                     "content": parent["content"],
@@ -226,6 +260,16 @@ class RAGSystem:
                     },
                     "score": round(score, 4),
                 }
+            )
+        if trace is not None:
+            trace.add_stage(
+                "final",
+                top_k=top_k,
+                threshold=score_threshold,
+                returned=len(records),
+                kept=kept,
+                dropped_threshold=dropped_threshold,
+                dropped_top_k=dropped_top_k,
             )
         return records
 
@@ -286,20 +330,34 @@ def search_knowledge(
     threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
     condition = {"doc_id": doc_id} if doc_id else None
     target_knowledge_id = knowledge_id or DEFAULT_KNOWLEDGE_ID
-    _ensure_milvus()
-    records = rag_system.retrieve(
+    trace = start_trace(
         query,
+        "knowledge",
         knowledge_id=target_knowledge_id,
         top_k=final_top_k,
-        score_threshold=threshold if threshold > 0 else None,
-        metadata_condition=condition,
+        score_threshold=threshold,
+        doc_id=doc_id,
     )
-    return {
-        "knowledge_id": target_knowledge_id,
-        "query": query,
-        "count": len(records),
-        "records": records,
-    }
+    try:
+        _ensure_milvus()
+        records = rag_system.retrieve(
+            query,
+            knowledge_id=target_knowledge_id,
+            top_k=final_top_k,
+            score_threshold=threshold if threshold > 0 else None,
+            metadata_condition=condition,
+        )
+        return {
+            "knowledge_id": target_knowledge_id,
+            "query": query,
+            "count": len(records),
+            "records": records,
+        }
+    except Exception as exc:
+        trace.set_error(exc)
+        raise
+    finally:
+        finish_trace(trace)
 
 
 # ===========八、模块调试入口==========

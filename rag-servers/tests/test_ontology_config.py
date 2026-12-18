@@ -151,8 +151,6 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
     # 集合前缀默认值与账本集合名：规格规定的调参默认（elements / ledger）。
     assert config.COLLECTION_PREFIX == "elements"
     assert config.LEDGER_COLLECTION_NAME == "ledger"
-    # 默认检索项目缺省取 project_ids 首项（未配置 default_project_id 时）。
-    assert config.DEFAULT_PROJECT_ID == MOCK_PROJECT_ID
     # database 名取夹具假值（必填项由配置注入，代码无默认值）。
     assert config.DATABASE_NAME == MOCK_DATABASE_NAME
     assert config.METRIC_TYPE == "IP"
@@ -165,7 +163,7 @@ def test_defaults_with_required_fields_only(tmp_path, monkeypatch) -> None:
 
 
 def test_index_tuning_attributes_removed(tmp_path) -> None:
-    """验证索引调参时代的 [ontology] 配置属性已被移除。
+    """验证已下线的 [ontology] 配置属性（索引调参项、默认检索项目）已被移除。
 
     Returns:
         None；断言失败说明旧属性残留（调用方可能误用）。
@@ -178,6 +176,7 @@ def test_index_tuning_attributes_removed(tmp_path) -> None:
         "HNSW_M",
         "HNSW_EF_CONSTRUCTION",
         "HNSW_EF",
+        "DEFAULT_PROJECT_ID",
     ):
         assert not hasattr(config, gone), gone
 
@@ -225,56 +224,7 @@ def test_invalid_collection_prefix_reports_violation(tmp_path, bad_prefix) -> No
     assert "collection_prefix" in message
 
 
-# ===========三 A、默认检索项目==========
-def test_default_project_id_read_from_ini(tmp_path) -> None:
-    """验证 default_project_id 配置行被读取为 DEFAULT_PROJECT_ID。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；读取值不符即失败。
-    """
-    lines = (
-        f"project_ids = {MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}\n"
-        f"default_project_id = {MOCK_PROJECT_ID_2}"
-    )
-    config = OntologyConfig(_write_ini(tmp_path, lines, project_id=None))
-    assert config.DEFAULT_PROJECT_ID == MOCK_PROJECT_ID_2
-
-
-def test_default_project_id_falls_back_to_first_project(tmp_path) -> None:
-    """验证未配置 default_project_id 时回退取 project_ids 首项。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；回退未生效即失败。
-    """
-    lines = f"project_ids = {MOCK_PROJECT_ID_2},{MOCK_PROJECT_ID}"
-    config = OntologyConfig(_write_ini(tmp_path, lines, project_id=None))
-    assert config.DEFAULT_PROJECT_ID == MOCK_PROJECT_ID_2
-
-
-def test_default_project_id_outside_project_ids_raises(tmp_path) -> None:
-    """验证 default_project_id 不在 project_ids 内时报错并列出可选项目。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；越界默认项目被放行或可选清单缺失即失败。
-    """
-    lines = (
-        f"project_ids = {MOCK_PROJECT_ID}\n"
-        f"default_project_id = {MOCK_PROJECT_ID_2}"
-    )
-    with pytest.raises(ValueError) as excinfo:
-        OntologyConfig(_write_ini(tmp_path, lines, project_id=None))
-    message = str(excinfo.value)
-    assert "default_project_id" in message
-    assert MOCK_PROJECT_ID_2 in message
-    assert MOCK_PROJECT_ID in message
-
-
+# ===========三 A、database 名==========
 def test_database_name_read_from_ini(tmp_path) -> None:
     """验证 database_name 配置行被读取为 DATABASE_NAME。
 

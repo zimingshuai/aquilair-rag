@@ -114,13 +114,6 @@ class SyncService:
         title = file_name
         local_path = os.path.join(self._ensure_tmp(), doc_id + extension)
 
-        #   0. 幂等清理（设计文档 §5.4）：重入库前清掉该文档已有的
-        #      Milvus 分块，防止并发/重复入库产生重复分块
-        try:
-            vector_store.delete_by_doc_id(doc_id)
-        except Exception as exc:
-            self.logger.warning("====入库前清理跳过==: %s，原因: %s", doc_id, exc)
-
         try:
             #   1. 下载并流式计算源文件哈希
             minio_client.download_to(object_key, local_path)
@@ -155,7 +148,10 @@ class SyncService:
             texts = [chunk["text"] for chunk in chunks]
             dense_vectors, sparse_vectors = embedding_client.encode(texts)
             rows = build_vector_rows(chunks, dense_vectors, sparse_vectors)
+            # 先写新分块（同主键覆盖），再清理不在新主键集合内的旧分块——
+            # 避免「先删后写」窗口内该文档检索为空，也避免新分块未写完时丢失旧数据。
             vector_store.insert_chunks(rows)
+            vector_store.delete_stale_by_doc(doc_id, [row["id"] for row in rows])
 
             #   4. 回填文档状态
             document_ledger.mark_document_status(doc_id, "ingested", len(chunks))
@@ -243,7 +239,7 @@ class SyncService:
         ledger_doc: dict,
         fingerprint: str = "",
     ) -> None:
-        """清除旧数据后重新入库已变更对象。
+        """重新入库已变更对象（新分块先写后清旧行，由入库链路统一处理）。
 
         Args:
             object_key: 已变更的 MinIO 对象键。
@@ -253,9 +249,6 @@ class SyncService:
         Returns:
             None。
         """
-        doc_id = ledger_doc["id"]
-        document_ledger.delete_document_rows(doc_id)
-        vector_store.delete_by_doc_id(doc_id)
         self._ingest_object(object_key, knowledge_id, fingerprint)
 
     # ===========四、单轮同步==========

@@ -17,9 +17,9 @@ from base.config import VALID_METRIC_TYPES, Config
 from base.create_logger import logger
 from base.config import OntologyConfig
 from vector_store.collection import (
-    DENSE_INDEX_TYPE,
-    SCALAR_INDEX_TYPE,
-    SPARSE_INDEX_TYPE,
+    DENSE_INDEX_TYPE as DENSE_INDEX_TYPE,
+    SCALAR_INDEX_TYPE as SCALAR_INDEX_TYPE,
+    SPARSE_INDEX_TYPE as SPARSE_INDEX_TYPE,
     CollectionIndexMismatchError,
     CollectionSchemaMismatchError,
     CollectionSpec,
@@ -27,6 +27,7 @@ from vector_store.collection import (
 )
 from vector_store.filters import escape_expr, json_list
 from vector_store.schemas import (
+    HYBRID_OUTPUT_FIELDS,
     SCALAR_INDEX_FIELDS,
     SCALAR_INDEXED_FIELDS,
     build_chunk_fields,
@@ -194,6 +195,49 @@ class VectorStore:
             return
         self._collection().delete_by_ids(chunk_ids)
         self.logger.info("====Milvus 分块删除完成==: %s 条", len(chunk_ids))
+
+    def delete_stale_by_doc(self, doc_id: str, keep_ids: list[str]) -> None:
+        """删除文档内不在新主键集合内的旧分块（先写新后清旧，避免重建空窗）。
+
+        Args:
+            doc_id: 稳定文档标识。
+            keep_ids: 本轮已写入的新分块主键；为空时删除该文档全部分块。
+        Returns:
+            None。
+        Raises:
+            Exception: Milvus 删除失败时透传客户端异常。
+        """
+        # expression：doc_id 值做表达式转义，防注入破坏过滤语义。
+        expression = f'doc_id == "{escape_expr(doc_id)}"'
+        if keep_ids:
+            expression += f" and id not in {json_list(keep_ids)}"
+        self._collection().delete(expression)
+        self.logger.info(
+            "====Milvus 文档旧分块清理完成==: %s（保留 %s 个新主键）",
+            doc_id,
+            len(keep_ids),
+        )
+
+    def get_chunk(self, chunk_id: str) -> dict | None:
+        """按主键读取单个分块行（v1 详情接口用；强一致读）。
+
+        Args:
+            chunk_id: 分块主键（chunk_id）。
+        Returns:
+            分块行字典（含 id 与输出字段白名单字段）；不存在时返回 None。
+        Raises:
+            Exception: Milvus 查询失败时透传客户端异常。
+        """
+        # expression：主键等值过滤，值转义防注入。
+        expression = f'id == "{escape_expr(chunk_id)}"'
+        rows = self._collection().get_client().query(
+            collection_name=self.collection_name,
+            filter=expression,
+            output_fields=["id", *HYBRID_OUTPUT_FIELDS],
+            limit=1,
+            consistency_level="Strong",
+        )
+        return rows[0] if rows else None
 
     def count(self) -> int:
         """统计集合实体数量（服务端 count(*)，容忍轻微滞后）。
@@ -423,6 +467,34 @@ class OntologyStore:
             "====本体元素按项目清理完成==: 项目 %s（集合 %s）",
             project_id,
             collection.collection_name,
+        )
+
+    def delete_stale(self, project_id: str, keep_ids: list[str]) -> None:
+        """删除项目中不在新主键集合内的旧元素（先写新后清旧，避免重建空窗）。
+
+        Args:
+            project_id: 本体项目 ID（集合与过滤表达式都按它定位）。
+            keep_ids: 本轮已写入的新元素主键；为空时删除项目全部旧元素。
+        Returns:
+            None。
+        Raises:
+            Exception: Milvus 删除失败时透传客户端异常。
+        Notes:
+            以 ``id not in [...]`` 表达式一次性删除旧行，适用于当前数百
+            元素规模；元素规模上万时表达式长度会增大，需改用分批查询主键
+            后按 id in 删除。
+        """
+        collection = self._collection_for(project_id)
+        # expression：model_id 值做表达式转义，防注入破坏过滤语义。
+        expression = f'model_id == "{escape_expr(project_id)}"'
+        if keep_ids:
+            expression += f" and id not in {json_list(keep_ids)}"
+        collection.delete(expression)
+        self.logger.info(
+            "====本体元素清理旧行完成==: 项目 %s（集合 %s，保留 %s 个新主键）",
+            project_id,
+            collection.collection_name,
+            len(keep_ids),
         )
 
     def count(self, project_id: str) -> int:

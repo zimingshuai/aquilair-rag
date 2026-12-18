@@ -30,8 +30,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from api.envelope import error, ok
-from base.create_logger import logger
+from base.create_logger import bind_request_id, get_request_id, logger
 from base.config import OntologyConfig
+from base.metrics import observe_job
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.collections import OntologyStore
@@ -149,9 +150,11 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         #   1. 非阻塞获取互斥锁：拿不到说明已有一轮触发式同步在执行。
         if not _ONTOLOGY_SYNC_LOCK.acquire(blocking=False):
             return error(409, "已有一轮本体同步在执行，请稍后再触发")
+        request_id = get_request_id()
 
         def _run() -> None:
             """后台执行一轮本体同步（全部配置项目）并保证释放互斥锁（异常只进日志）。"""
+            bind_request_id(request_id)
             try:
                 summary = _get_indexer().sync(force=force)
                 logger.info(
@@ -160,7 +163,12 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                     len(summary.get("failures", {})),
                     summary,
                 )
+                observe_job(
+                    "ontology",
+                    "error" if summary.get("failures") else "success",
+                )
             except Exception:
+                observe_job("ontology", "error")
                 logger.exception("====触发式本体同步失败==: 配置项目 %s", ontology_config.PROJECT_IDS)
             finally:
                 _ONTOLOGY_SYNC_LOCK.release()

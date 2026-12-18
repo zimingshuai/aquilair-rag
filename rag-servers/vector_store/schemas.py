@@ -18,8 +18,8 @@ import re
 from pymilvus import DataType
 
 from base.hashing import chunk_text_hash
-from ingestion.ontology.model import ELEMENT_TYPES
-from vector_store.collection import DENSE_DIM, SCALAR_INDEX_TYPE
+from ingestion.ontology.model import ELEMENT_TYPES as ELEMENT_TYPES
+from vector_store.collection import DENSE_DIM, SCALAR_INDEX_TYPE as SCALAR_INDEX_TYPE
 
 
 # ===========一、文档库集合常量与输出字段==========

@@ -1,11 +1,11 @@
-"""验证本体检索编排的项目维度：默认单项目检索、显式项目与集合预初始化。
+"""验证本体检索编排的项目维度：项目必传、显式项目与集合预初始化。
 
 主要 Input：注入替身的 ``OntologyRetriever``（复用
 ``test_ontology_retriever`` 的替身与装配辅助）与 tmp_path 写出的最小
-INI 配置（假值地址与项目 ID，可带多项目与默认项目行）。
-主要 Output：缺省只检索默认项目（store 收到默认项目、表达式为单项目
-等值）、显式 project_id 检索该项目、非法项目报错、``_ensure_collection``
-对全部配置项目各 ensure 一次、list/get 的全项目与单项目语义的断言结果。
+INI 配置（假值地址与项目 ID，可带多项目行）。
+主要 Output：语义检索不传项目即报错（没有默认项目）、显式 project_id
+检索该项目、非法项目报错、``_ensure_collection`` 对全部配置项目各
+ensure 一次、list/get 的全项目与单项目语义的断言结果。
 
 全部依赖为进程内替身：不连接真实 Milvus / 向量服务 / 本体平台；
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -24,49 +24,27 @@ from test_ontology_retriever import (
 )
 
 
-# ===========一、默认项目检索（缺省单项目）==========
-def test_search_default_targets_first_project_when_default_unset(tmp_path) -> None:
-    """验证多项目配置未写 default_project_id 时缺省检索首项（回退默认）。
+# ===========一、项目必传（没有默认项目）==========
+def test_search_requires_explicit_project_id(tmp_path) -> None:
+    """验证语义检索不传 project_id 直接报错，不回退到任何默认项目。
 
     Args:
         tmp_path: pytest 临时目录。
     Returns:
-        None；检索目标集合不是首项目或表达式仍为 in 列表即失败。
+        None；缺省被放行、回退到首项或触达编码/检索即失败。
     """
+    embedder = FakeEmbedder()
     store = FakeStore()
     retriever = _retriever(
         tmp_path,
         store=store,
+        embedder=embedder,
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
     )
-    retriever.search("查询")
-    # 缺省只查默认项目（回退取 project_ids 首项），不再检索全部项目。
-    args = retriever.retrieval_service.args
-    assert args["target"].collection_name == store.collection_name_for(MOCK_PROJECT_ID)
-    assert args["expr"] == f'model_id == "{MOCK_PROJECT_ID}" and enabled == true'
-
-
-def test_search_default_targets_configured_default_project(tmp_path) -> None:
-    """验证显式配置 default_project_id 时缺省检索该项目（而非首项）。
-
-    Args:
-        tmp_path: pytest 临时目录。
-    Returns:
-        None；缺省目标与配置默认项目不符即失败。
-    """
-    store = FakeStore()
-    retriever = _retriever(
-        tmp_path,
-        store=store,
-        project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-        default_project_id=MOCK_PROJECT_ID_2,
-    )
-    retriever.search("查询")
-    args = retriever.retrieval_service.args
-    assert args["target"].collection_name == store.collection_name_for(MOCK_PROJECT_ID_2)
-    assert args["expr"] == (
-        f'model_id == "{MOCK_PROJECT_ID_2}" and enabled == true'
-    )
+    with pytest.raises(TypeError, match="project_id"):
+        retriever.search("查询")
+    assert embedder.texts is None  # 未触达编码
+    assert retriever.retrieval_service.args is None  # 未触达检索
 
 
 def test_records_carry_target_project_model_id(tmp_path) -> None:
@@ -77,20 +55,20 @@ def test_records_carry_target_project_model_id(tmp_path) -> None:
     Returns:
         None；来源项目缺失或取值错误即失败。
     """
-    # hits：两条命中（第一条来源默认项目，第二条改写来源为第二项目）。
+    # hits：两条命中（第一条来源 MOCK_PROJECT_ID，第二条改写来源为第二项目）。
     hits = [_hit("act_a", 0.8), _hit("act_b", 0.6)]
     hits[1]["entity"]["model_id"] = MOCK_PROJECT_ID_2
     records = _retriever(
         tmp_path,
         store=FakeStore(hits),
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
-    ).search("查询", top_k=2)
+    ).search("查询", top_k=2, project_id=MOCK_PROJECT_ID)
     assert [record["model_id"] for record in records] == [MOCK_PROJECT_ID, MOCK_PROJECT_ID_2]
 
 
 # ===========二、显式项目检索==========
 def test_search_with_project_id_targets_that_project(tmp_path) -> None:
-    """验证指定合法 project_id 时检索该项目集合（覆盖默认项目）。
+    """验证指定合法 project_id 时只检索该项目集合。
 
     Args:
         tmp_path: pytest 临时目录。
@@ -148,8 +126,8 @@ def test_ensure_collection_covers_all_projects_once(tmp_path) -> None:
         store=store,
         project_ids=f"{MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}",
     )
-    retriever.search("查询")
-    retriever.search("第二问")
+    retriever.search("查询", project_id=MOCK_PROJECT_ID)
+    retriever.search("第二问", project_id=MOCK_PROJECT_ID)
     # 两个项目各 ensure 一次；多次检索不重复初始化（项目清单不再增长）。
     assert store.ensure_calls == 2
     assert store.ensure_project_ids == [MOCK_PROJECT_ID, MOCK_PROJECT_ID_2]

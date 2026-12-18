@@ -19,7 +19,8 @@ import uuid
 from datetime import datetime
 
 from base.config import Config
-from base.create_logger import logger
+from base.create_logger import bind_request_id, get_request_id, logger
+from base.metrics import observe_job
 from rag_evaluate.eval_records import EvalRequest
 
 # ===========一、模块常量==========
@@ -58,13 +59,17 @@ def start_evaluation(request: EvalRequest) -> dict | None:
     }
     with _JOBS_LOCK:
         _JOBS[report_id] = job
+    request_id = get_request_id()
     threading.Thread(
-        target=_execute, args=(report_id, request), daemon=True, name="admin-eval"
+        target=_execute,
+        args=(report_id, request, request_id),
+        daemon=True,
+        name="admin-eval",
     ).start()
     return dict(job)
 
 
-def _execute(report_id: str, request: EvalRequest) -> None:
+def _execute(report_id: str, request: EvalRequest, request_id: str = "-") -> None:
     """线程体：执行评估、持久化报告并更新作业状态。
 
     评估框架级异常与业务失败统一落 failed，原因写入作业视图供轮询端点
@@ -73,9 +78,11 @@ def _execute(report_id: str, request: EvalRequest) -> None:
     Args:
         report_id: 本轮报告标识。
         request: 评估请求。
+        request_id: 触发请求的标识（写进后台线程日志，便于关联）。
     Returns:
         None。
     """
+    bind_request_id(request_id)
     try:
         # 延迟导入：ragas 及其 langchain 家族只在真正评估时装载。
         from rag_evaluate.ragas_evaluator import EvalFailure, run_evaluation
@@ -90,10 +97,13 @@ def _execute(report_id: str, request: EvalRequest) -> None:
         # completed 状态置在存取与日志全部成功之后，避免收尾环节异常
         # 把已完成的作业误标为 failed。
         _update_job(report_id, status="completed", report=report)
+        observe_job("eval", "success")
     except EvalFailure as exc:
+        observe_job("eval", "error")
         logger.warning("====RAGAS 评估失败==: %s，原因: %s", report_id, exc)
         _update_job(report_id, status="failed", reason=str(exc))
     except Exception:
+        observe_job("eval", "error")
         logger.exception("====RAGAS 评估异常==: %s", report_id)
         _update_job(report_id, status="failed", reason="评估执行异常，详见服务日志")
     finally:

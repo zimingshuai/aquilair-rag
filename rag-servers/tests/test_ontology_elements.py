@@ -14,7 +14,6 @@ from ingestion.ontology.elements import (
     build_elements,
     clip_utf8,
     element_id,
-    payload_hash,
     utf8_size,
 )
 from ingestion.ontology.model import (

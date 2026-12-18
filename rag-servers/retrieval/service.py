@@ -9,12 +9,14 @@
 父块去重或分数归一化（这些由各自的编排层完成）。
 """
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
 from retrieval.hybrid_search import execute_hybrid_search
+from retrieval.trace import current_trace
 from vector_store.embedding_client import embedding_client
 
 
@@ -118,14 +120,33 @@ class RetrievalService:
             Exception: 查询向量编码失败时记录中文错误日志后原样抛出；
                 Milvus 检索失败时透传客户端异常（不吞、不降级）。
         """
+        # trace：当前检索过程记录（直接调用且未开启 trace 时为 None）。
+        trace = current_trace()
         #   1. 查询编码：一次编码同时取得稠密与稀疏向量。
+        encode_started = time.perf_counter()
         try:
             dense_vectors, sparse_vectors = self.embedder.encode([query])
         except Exception as exc:
+            if trace is not None:
+                trace.add_stage(
+                    "encode",
+                    error=f"{type(exc).__name__}: {str(exc)[:200]}",
+                    elapsed_ms=round(
+                        (time.perf_counter() - encode_started) * 1000, 3
+                    ),
+                )
             self.logger.error("====查询向量编码失败==: %s", exc)
             raise
+        if trace is not None:
+            trace.add_stage(
+                "encode",
+                elapsed_ms=round((time.perf_counter() - encode_started) * 1000, 3),
+                dense_dim=len(dense_vectors[0]),
+                sparse_nonzero=len(sparse_vectors[0]),
+            )
         #   2. 混合检索：过滤、融合参数与分组字段全部按目标与配置透传。
-        return execute_hybrid_search(
+        search_started = time.perf_counter()
+        hits = execute_hybrid_search(
             client=target.client,
             collection_name=target.collection_name,
             dense_vec=dense_vectors[0],
@@ -140,6 +161,19 @@ class RetrievalService:
             rrf_k=self.rrf_k,
             group_by_field=target.group_by_field,
         )
+        if trace is not None:
+            trace.add_stage(
+                "search",
+                elapsed_ms=round((time.perf_counter() - search_started) * 1000, 3),
+                collection=target.collection_name,
+                limit=limit,
+                returned=len(hits),
+                hits=[
+                    {"id": hit.get("id"), "raw_score": hit.get("score")}
+                    for hit in hits
+                ],
+            )
+        return hits
 
 
 # ===========四、模块导出==========

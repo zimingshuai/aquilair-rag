@@ -406,6 +406,18 @@ def test_delete_by_ids_uses_json_array(monkeypatch) -> None:
     assert len(client.deleted) == 1
 
 
+def test_delete_stale_by_doc_keeps_new_ids(monkeypatch) -> None:
+    """验证文档旧分块清理保留新主键，无新主键时删除全部分块。"""
+    client = _FakeClient()
+    store = _store(monkeypatch, client)
+    store.delete_stale_by_doc("doc-1", ["c1", "c2"])
+    assert client.deleted == [
+        f'doc_id == "doc-1" and id not in {json.dumps(["c1", "c2"])}'
+    ]
+    store.delete_stale_by_doc("doc-1", [])
+    assert client.deleted[-1] == 'doc_id == "doc-1"'
+
+
 def test_count_queries_count_star(monkeypatch) -> None:
     """验证计数走服务端 count(*) 且不触发 flush。
 

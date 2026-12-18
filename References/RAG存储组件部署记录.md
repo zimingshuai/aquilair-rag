@@ -353,8 +353,7 @@ document_ledger_collection_name = ledger
 database_name = aquilair_data_rag
 collection_prefix = elements
 ledger_collection_name = ledger
-default_project_id = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
-project_ids = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
+project_ids = 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f,01a1b05c-36ee-7000-b1a9-1a44242f854e
 indexed_element_types = rule,action,function
 
 [minio]
