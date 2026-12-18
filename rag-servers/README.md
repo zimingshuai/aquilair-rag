@@ -46,7 +46,8 @@ rag-servers/
 │       ├── validate.py         #   引用完整性校验（错误拒绝入库 / 警告知会）
 │       ├── operands.py         #   动作步骤的引用扫描
 │       ├── elements.py         #   检索单元构建（标识、按字节长度校验）
-│       ├── flatten.py          #   通用 JSON 扁平化渲染（编码文本）
+│       ├── flatten.py          #   编码文本模板渲染（字段中文标签 + 引用解析）
+│       ├── key_labels.py       #   字段中文标签表（模板渲染用）
 │       ├── element_payload.py  #   元素载荷（定义 + 反向关联）与哈希
 │       ├── element_contract.py #   元素契约校验
 │       └── indexer.py          #   同步编排（逐项目拉取 → 校验 → 单元化 → 编码 → 写库 → 写账本）
@@ -195,7 +196,7 @@ uv run -m vector_store.embedding_client
 
 # 3b. 验证本体配置与单元化效果（不连平台、不写库）
 uv run -m base.ontology_config          # 打印 [ontology] 段解析结果（令牌只报是否已配置）
-uv run -m ingestion.ontology.flatten    # 打印通用 JSON 扁平化渲染示例（编码文本）
+uv run -m ingestion.ontology.flatten    # 打印编码文本渲染示例（模板版与旧版叶子对照）
 uv run -m ingestion.ontology.elements   # 用内置示例模型打印入库三类的编码文本
 
 # 4. 启动服务（启动时会连接 Milvus 并确保各项目集合就绪）

@@ -33,7 +33,7 @@ vector_store/ledger.py    通用 Milvus 占位向量账本基类
 vector_store/ontology_ledger.py   本体模型账本（继承基类）
 vector_store/embedding_client.py / filters.py   双向量编码 / 表达式值转义
 
-ingestion/ontology/       接口 JSON 数据处理（metadata_client/model/validate/operands/elements/flatten/element_payload/element_contract/indexer）
+ingestion/ontology/       接口 JSON 数据处理（metadata_client/model/validate/operands/elements/flatten/key_labels/element_payload/element_contract/indexer）
                           本体同步编排（逐 PROJECT_IDS 项目）：平台接口拉取 → 变更检测 → 校验 → 单元化 → 分批编码 → 写 Milvus → 写 Milvus 账本
 ```
 
@@ -53,7 +53,7 @@ ingestion/ontology/       接口 JSON 数据处理（metadata_client/model/valid
 - **本体知识库（核心）**（`rag-servers/ingestion/ontology/` 包；配置速查见 README）：
   - **数据源**是本体管理平台的工作区模型接口 `getWorkspaceModel`（不是导出的 yaml）。平台根地址与**项目 ID 列表**（`[ontology] project_ids`，逗号分隔；旧键 `project_id` 单值兼容）配在 `config.ini [ontology]`，是必填业务值、代码无默认值；接口令牌在 `.env RAG_METADATA_API_TOKEN`（登录态 JWT，约 12 小时过期，过期需换），配置期不校验，同步时缺失即鉴权失败。
   - **入库范围**：**只入规则（rule）、动作（action）、函数（function）**——由 `[ontology] indexed_element_types`（必填，在 `INDEXABLE_ELEMENT_TYPES` 内校验）配置驱动；实体、属性、关系、算法不入本服务。同步仍解析并校验完整工作区模型（引用完整性看全量），单元化只构建配置内的类型。
-  - **检索单元**：标识 `<项目ID>:<元素类型>:<引用码>`（每元素一个单元、不切分，`parent_id` 为自身）。编码文本由 `ingestion/ontology/flatten.py` 通用 JSON 扁平化渲染：收集全部字符串叶子（引用码替换为名称、去重保序、按 UTF-8 字节截断，`position` / `*EditorMode` / 顶层 `id` 不收集）；结构化定义原样经 `payload`（完整定义 + 反向关联）交付智能体，不渲染可读全文，元素集合无 `content` 字段（13 字段）。停用元素照常入库，默认检索过滤。
+  - **检索单元**：标识 `<项目ID>:<元素类型>:<引用码>`（每元素一个单元、不切分，`parent_id` 为自身）。编码文本由 `ingestion/ontology/flatten.py` 确定性模板渲染：首行「类型：名称（引用码）」，其后按定义键顺序递归输出「字段中文标签：值」行（标签表在 `ingestion/ontology/key_labels.py`，未收录键退回原键名；数字、布尔与键名全部进入文本；引用解析为「名称（引用码）」（属性为「实体名.属性名（引用码）」）；空值、`position`、`*EditorMode` 与顶层 `id` / `refCode` / `name` 不输出；按 UTF-8 字节截断）。旧版字符串叶子渲染保留在 `flatten.py` 的 `render_search_text_leaves`，仅作 A/B 对照基线。结构化定义原样经 `payload`（完整定义 + 反向关联）交付智能体，不渲染可读全文，元素集合无 `content` 字段（13 字段）。停用元素照常入库，默认检索过滤。
   - **存储**：本体独立 database `[ontology] database_name = aquilair_data_rag`；每个项目一个独立元素集合 `elements_<项目ID规范化>`（命名单一来源 `vector_store.schemas.project_collection_name`；字段或索引与定义 / 配置不一致时拒绝服务并提示删除集合重建）+ 共享 Milvus 账本集合 `ledger`。管理端点的元素列举 / 详情走元素集合标量查询、不依赖账本（不传 `project_id` 时遍历全部配置项目集合，`ref_code` 重复报歧义）。
   - **同步**（`ingestion/ontology/indexer.py`）：逐 `PROJECT_IDS` 项目执行，各自 `ensure_collection(project_id)`（缺失则创建）→ 先插入新（同主键覆盖）→ 清理不在新主键集合内的旧行 → 写账本行；全量替换；账本行的 `content_hash` 做变更检测（画布坐标 `position` 不参与）；引用完整性校验的错误拒绝入库、警告只知会；单项目失败只在项目账本标记失败并继续其它项目（单项目部署失败仍原样抛出）；编码按 `[ontology] encode_batch_size` 分批。元素契约校验在 `ingestion/ontology/element_contract.py`。
   - **检索**：委托统一检索服务 `retrieval/service.py`（融合参数在 `[retrieval]` 段，默认 `rrf`）。**没有默认项目，每次检索只查调用方显式指定的项目**：`search_ontology` / `OntologyRetriever.search` 的 `project_id` 必填，只进该项目的集合；要查多个项目就在 `knowledge_ids` 里写多个 `ontology:<项目ID>`，各自检索后合并（各项目分数各自归一化、跨项目不可比，同分按请求中的先后排序）。可按 `filters.element_types`（只接受已入库类型）与 `include_disabled` 过滤。`DELETE /api/ontology/projects/{project_id}` 仅清理已移出 `project_ids` 的项目（删其元素集合 + 账本行，在用项目 409）。
