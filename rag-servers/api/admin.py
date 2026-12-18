@@ -78,6 +78,7 @@ from api.middleware import RequestContextMiddleware, SearchRateLimitMiddleware
 from api.ontology import create_ontology_router
 from api.search import create_search_router
 from api.system import create_system_router
+from api.v1 import create_v1_router
 from api.uploads import UploadTooLargeError, save_upload_to_temp
 from base.config import Config
 from base.create_logger import bind_request_id, get_request_id, logger
@@ -555,9 +556,12 @@ def create_admin_app() -> FastAPI:
         可交给 uvicorn 或 TestClient 的 FastAPI 应用。
     """
     application = FastAPI(
-        title="rag-servers-admin",
+        title="rag-servers knowledge engine",
         version="0.1.0",
-        description="供应链知识库内部管理接口（设计文档 §8.2/§8.3）",
+        description=(
+            "知识库引擎：/v1 为 MCP 封装同事提供的统一检索 API；"
+            "/api 为内部管理 API（设计文档 §8.2/§8.3）"
+        ),
         lifespan=_lifespan,
     )
     application.add_middleware(
@@ -572,6 +576,7 @@ def create_admin_app() -> FastAPI:
     # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
     application.include_router(create_system_router(_require_admin))
     application.include_router(create_search_router(_require_search))
+    application.include_router(create_v1_router())
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application
