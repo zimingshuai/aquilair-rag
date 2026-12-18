@@ -1,13 +1,14 @@
-"""多 API Key 配置解析与租户上下文解析（供 /v1 知识库引擎使用）。
+"""按调用方 API Key 配置解析与请求鉴权上下文（供 /v1 查询接口使用）。
 
-主要 Input：环境变量 ``RAG_API_KEYS`` 的 JSON 文本、调用方 Bearer token，
-以及历史兼容的检索/管理静态密钥。
-主要 Output：``ApiKeyRecord`` 列表与 ``ApiKeyContext``（名称、权限范围、
-允许访问的知识库集合、每分钟限流值）。
+主要 Input：环境变量 ``RAG_API_KEYS`` 的 JSON 文本、请求携带的 Bearer Key
+以及管理密钥（未配置 API Key 时兼容放行）。
+主要 Output：``ApiKeyRecord`` 记录元组与鉴权通过后的 ``ApiKeyContext``
+（调用方名称、允许访问的知识库集合、每分钟限流值）。
 
-配置中的 ``key_sha256`` 是原始 API Key 的 SHA-256 十六进制摘要，不保存
-明文密钥；同一份配置中 name 与 key_sha256 必须唯一。解析失败即抛
-``ValueError``（在 Config 初始化期 fail-fast）。
+配置中的 ``key_sha256`` 是原始 API Key 的 SHA-256 十六进制摘要，不保存明文
+Key；同一份配置中 name 与 key_sha256 必须唯一。出现未知字段即报错，防止
+配置项拼错后被静默忽略。解析失败抛 ``ValueError``（在 Config 初始化期
+fail-fast）。
 """
 
 import hashlib
@@ -17,19 +18,32 @@ import sys
 from dataclasses import dataclass
 
 
-# ALLOWED_SCOPES：API Key 可声明的权限范围全集。
-ALLOWED_SCOPES = frozenset({"retrieval", "admin"})
-# KEY_HASH_HEX_LENGTH：SHA-256 十六进制摘要长度。
+# KEY_HASH_HEX_LENGTH：SHA-256 十六进制摘要的字符数。
 KEY_HASH_HEX_LENGTH = 64
+# KEY_HASH_ALPHABET：十六进制摘要允许出现的字符。
+KEY_HASH_ALPHABET = frozenset("0123456789abcdef")
+# RECORD_FIELDS：一条 API Key 配置记录允许出现的字段（其余字段一律拒绝）。
+RECORD_FIELDS = frozenset(
+    {"name", "key_sha256", "knowledge_ids", "rate_limit_per_minute", "enabled"}
+)
 
 
 @dataclass(frozen=True)
 class ApiKeyRecord:
-    """一条经过校验的 API Key 配置记录。"""
+    """一条经过校验的 API Key 配置记录。
+
+    Input:
+        name: 调用方唯一名称（日志归因与限流分桶）。
+        key_sha256: 原始 Key 的 SHA-256 十六进制摘要。
+        knowledge_ids: 允许访问的知识库规范 ID 集合；None 表示全部知识库。
+        rate_limit_per_minute: 该 Key 每分钟请求上限；None 表示取全局缺省值。
+        enabled: 是否启用。
+    Return:
+        供 ``resolve_api_key`` 匹配请求 Key 的只读记录。
+    """
 
     name: str
     key_sha256: str
-    scopes: frozenset[str]
     knowledge_ids: frozenset[str] | None
     rate_limit_per_minute: int | None
     enabled: bool = True
@@ -39,15 +53,12 @@ class ApiKeyRecord:
 class ApiKeyContext:
     """一次请求鉴权成功后的调用方上下文。"""
 
+    # name：调用方名称（限流分桶与日志归因）。
     name: str
-    scopes: frozenset[str]
+    # knowledge_ids：允许访问的知识库规范 ID 集合；None 表示不受限。
     knowledge_ids: frozenset[str] | None
+    # rate_limit_per_minute：该调用方每分钟请求上限；None 表示取全局缺省值。
     rate_limit_per_minute: int | None = None
-
-    @property
-    def can_retrieve(self) -> bool:
-        """是否具备检索读取权限（admin 隐含检索权限）。"""
-        return "retrieval" in self.scopes or "admin" in self.scopes
 
 
 def hash_api_key(token: str) -> str:
@@ -73,7 +84,7 @@ def _validate_knowledge_ids(raw_value) -> frozenset[str] | None:
 
 
 def _validate_rate_limit(raw_value) -> int | None:
-    """校验每 Key 限流值（None 表示回退全局配置）。"""
+    """校验每 Key 限流值（None 表示取全局缺省值）。"""
     if raw_value is None:
         return None
     if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 0:
@@ -85,6 +96,9 @@ def _parse_record(item, index: int) -> ApiKeyRecord:
     """解析并校验单条 API Key 配置。"""
     if not isinstance(item, dict):
         raise ValueError(f"第 {index} 条 API Key 配置必须是对象")
+    unknown = sorted(set(item) - RECORD_FIELDS)
+    if unknown:
+        raise ValueError(f"第 {index} 条 API Key 配置含未知字段 {unknown}")
     name = item.get("name")
     key_hash = item.get("key_sha256")
     if not isinstance(name, str) or not name.strip():
@@ -92,25 +106,15 @@ def _parse_record(item, index: int) -> ApiKeyRecord:
     if (
         not isinstance(key_hash, str)
         or len(key_hash) != KEY_HASH_HEX_LENGTH
-        or any(char not in "0123456789abcdef" for char in key_hash.lower())
+        or any(char not in KEY_HASH_ALPHABET for char in key_hash.lower())
     ):
         raise ValueError(f"API Key {name!r} 的 key_sha256 必须是 64 位十六进制")
-    raw_scopes = item.get("scopes")
-    if (
-        not isinstance(raw_scopes, list)
-        or not raw_scopes
-        or any(scope not in ALLOWED_SCOPES for scope in raw_scopes)
-    ):
-        raise ValueError(
-            f"API Key {name!r} 的 scopes 必须非空且只含 {sorted(ALLOWED_SCOPES)}"
-        )
     enabled = item.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError(f"API Key {name!r} 的 enabled 必须为布尔值")
     return ApiKeyRecord(
         name=name.strip(),
         key_sha256=key_hash.lower(),
-        scopes=frozenset(raw_scopes),
         knowledge_ids=_validate_knowledge_ids(item.get("knowledge_ids")),
         rate_limit_per_minute=_validate_rate_limit(
             item.get("rate_limit_per_minute")
@@ -123,7 +127,7 @@ def parse_api_keys(raw: str) -> tuple[ApiKeyRecord, ...]:
     """从 ``RAG_API_KEYS`` 的 JSON 文本解析 API Key 配置。
 
     Args:
-        raw: JSON 数组文本；空串表示未配置任何多 Key。
+        raw: JSON 数组文本；空串表示未配置任何 API Key。
     Returns:
         API Key 记录元组。
     Raises:
@@ -155,48 +159,33 @@ def parse_api_keys(raw: str) -> tuple[ApiKeyRecord, ...]:
 def resolve_api_key(
     token: str,
     records: tuple[ApiKeyRecord, ...],
-    legacy_search_key: str = "",
-    legacy_admin_key: str = "",
+    admin_api_key: str = "",
 ) -> ApiKeyContext | None:
-    """解析 Bearer token 对应的调用方上下文。
+    """解析 Bearer Key 对应的调用方上下文。
 
     Args:
-        token: 请求携带的原始 token。
-        records: 解析后的多 Key 记录。
-        legacy_search_key: 历史检索只读密钥（全知识库检索范围）。
-        legacy_admin_key: 历史管理密钥（检索 + 管理范围）。
+        token: 请求携带的原始 Key。
+        records: 解析后的 API Key 记录。
+        admin_api_key: 管理密钥；请求 Key 与之相同时以运维身份放行（不受
+            知识库范围限制）。
     Returns:
         匹配成功返回上下文，否则返回 None（调用方统一按 401 处理）。
     """
     token_hash = hash_api_key(token)
-    matched: ApiKeyRecord | None = None
     for record in records:
         if record.enabled and hmac.compare_digest(record.key_sha256, token_hash):
-            matched = record
-    if matched is not None:
-        return ApiKeyContext(
-            name=matched.name,
-            scopes=matched.scopes,
-            knowledge_ids=matched.knowledge_ids,
-            rate_limit_per_minute=matched.rate_limit_per_minute,
-        )
-    if legacy_search_key and hmac.compare_digest(token, legacy_search_key):
-        return ApiKeyContext(
-            name="legacy-search",
-            scopes=frozenset({"retrieval"}),
-            knowledge_ids=None,
-        )
-    if legacy_admin_key and hmac.compare_digest(token, legacy_admin_key):
-        return ApiKeyContext(
-            name="legacy-admin",
-            scopes=frozenset({"retrieval", "admin"}),
-            knowledge_ids=None,
-        )
+            return ApiKeyContext(
+                name=record.name,
+                knowledge_ids=record.knowledge_ids,
+                rate_limit_per_minute=record.rate_limit_per_minute,
+            )
+    if admin_api_key and hmac.compare_digest(token, admin_api_key):
+        return ApiKeyContext(name="admin", knowledge_ids=None)
     return None
 
 
 if __name__ == "__main__":
-    # 调试入口：python -m base.api_keys <原始Key> → 打印 key_sha256
+    # 调试入口：python -m base.api_keys <原始Key> → 打印该 Key 的 SHA-256 哈希
     if len(sys.argv) != 2:
         print("用法: python -m base.api_keys <API_KEY>")
         raise SystemExit(2)

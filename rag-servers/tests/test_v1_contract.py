@@ -4,15 +4,18 @@
 主要 Output：状态码、统一信封、目录字段与限流头断言。
 """
 
+import json
+
 import pytest
 
 import api.v1_auth as v1_auth
+from base.api_keys import parse_api_keys
 from tests.v1_test_support import (
     DOC_A,
     DOC_B,
     PROJECT_A,
     build_v1_env,
-    enable_legacy_keys,
+    install_admin_key,
     install_api_key,
 )
 
@@ -89,12 +92,11 @@ def test_hashed_api_key_scope_limits_catalog_and_search(env) -> None:
     assert denied_search.json()["code"] == 403
 
 
-def test_disabled_key_rejected_and_legacy_keys_supported(env) -> None:
-    """禁用 Key 返回 401；历史检索/管理静态密钥兼容且不受 allowlist 限制。"""
+def test_disabled_key_rejected_and_admin_key_sees_all_knowledge_bases(env) -> None:
+    """停用的 Key 返回 401；管理密钥在未配置 API Key 时可访问且不受知识库范围限制。"""
     disabled_headers = install_api_key(env.monkeypatch, "disabled-key", enabled=False)
     assert env.client.get("/v1/knowledge-bases", headers=disabled_headers).status_code == 401
-    env.monkeypatch.setattr(v1_auth, "API_KEYS", ())
-    headers = enable_legacy_keys(env.monkeypatch)
+    headers = install_admin_key(env.monkeypatch)
     response = env.client.get("/v1/knowledge-bases", headers=headers)
     assert response.status_code == 200
     ids = [item["knowledge_id"] for item in response.json()["data"]["knowledge_bases"]]
@@ -104,13 +106,22 @@ def test_disabled_key_rejected_and_legacy_keys_supported(env) -> None:
         f"ontology:{PROJECT_A}",
         "ontology:proj-b",
     ]
-    admin = {"Authorization": "Bearer legacy-admin-key"}
-    assert env.client.get("/v1/knowledge-bases", headers=admin).status_code == 200
+
+
+def test_api_key_parsing_rejects_unknown_field_and_duplicate() -> None:
+    """API Key 配置出现未知字段或重名时解析即报错，不会被静默忽略。"""
+    base = {"name": "mcp-server", "key_sha256": "a" * 64}
+    with pytest.raises(ValueError, match="未知字段"):
+        parse_api_keys(json.dumps([{**base, "knowledge_id": ["ontology:x"]}]))
+    with pytest.raises(ValueError, match="name 重复"):
+        parse_api_keys(json.dumps([base, {**base, "key_sha256": "b" * 64}]))
+    with pytest.raises(ValueError, match="key_sha256"):
+        parse_api_keys(json.dumps([{**base, "key_sha256": "not-a-hash"}]))
 
 
 def test_catalog_fields_and_detail(env) -> None:
     """目录返回文档库/本体库统一字段与状态统计，详情可按规范 ID 读取。"""
-    headers = enable_legacy_keys(env.monkeypatch)
+    headers = install_admin_key(env.monkeypatch)
     response = env.client.get("/v1/knowledge-bases", headers=headers)
     assert response.status_code == 200
     items = {item["knowledge_id"]: item for item in response.json()["data"]["knowledge_bases"]}
@@ -159,3 +170,14 @@ def test_per_key_rate_limit_returns_429_with_retry_after(env) -> None:
     assert second.status_code == 429
     assert second.json()["code"] == 429
     assert int(second.headers["Retry-After"]) >= 1
+
+
+def test_global_rate_limit_applies_when_key_has_no_own_limit(env) -> None:
+    """Key 未单独配置限流时，按全局缺省上限限流并返回 429 与 Retry-After。"""
+    env.monkeypatch.setattr(v1_auth.config, "SEARCH_RATE_LIMIT_PER_MINUTE", 2)
+    headers = install_admin_key(env.monkeypatch)
+    assert env.client.get("/v1/knowledge-bases", headers=headers).status_code == 200
+    assert env.client.get("/v1/knowledge-bases", headers=headers).status_code == 200
+    third = env.client.get("/v1/knowledge-bases", headers=headers)
+    assert third.status_code == 429
+    assert int(third.headers["Retry-After"]) >= 1

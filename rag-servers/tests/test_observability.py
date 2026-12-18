@@ -18,9 +18,8 @@ from api.admin import create_admin_app
 
 @pytest.fixture()
 def client(monkeypatch) -> TestClient:
-    """构造管理应用客户端并固定两把密钥。"""
+    """构造管理应用客户端并固定管理密钥。"""
     monkeypatch.setattr(admin_mod, "ADMIN_API_KEY", "unit-admin-key")
-    monkeypatch.setattr(admin_mod, "SEARCH_API_KEY", "")
     return TestClient(create_admin_app())
 
 

@@ -21,7 +21,7 @@ def test_project_config_exposes_app_limits() -> None:
     config = Config()
     assert config.MAX_UPLOAD_MB > 0
     assert config.SEARCH_RATE_LIMIT_PER_MINUTE >= 0
-    assert isinstance(config.SEARCH_API_KEY, str)
+    assert isinstance(config.API_KEYS, tuple)
 
 
 def test_upload_limit_must_be_positive(tmp_path) -> None:

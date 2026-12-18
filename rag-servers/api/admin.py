@@ -30,15 +30,20 @@
 - ``GET  /api/ontology/elements``             列举本体元素（类型/关键字过滤）
 - ``GET  /api/ontology/elements/{ref_code}``  查询单个本体元素全量账本行
 - ``GET  /api/system/overview``               Milvus 库/集合摘要与文档知识库统计
-- ``POST /api/search/knowledge``              文档库检索（HTTP 检索入口）
-- ``POST /api/search/ontology``               本体语义检索（HTTP 检索入口）
-- ``GET  /healthz``                           管理服务健康检查（公开，免鉴权）
+- ``GET  /healthz``                           存活检查（公开，免鉴权）
+- ``GET  /readyz``                            就绪检查：存储可达性与向量密钥是否已配置（公开）
+- ``GET  /metrics``                           Prometheus 指标（管理鉴权）
+- ``GET  /v1/knowledge-bases``                列出当前 API Key 可访问的知识库目录
+- ``GET  /v1/knowledge-bases/{knowledge_id}`` 读取单个知识库目录条目
+- ``POST /v1/retrieval/search``               统一检索文档库与本体知识库
+- ``POST /v1/retrieval/fetch``                按知识库与条目 ID 读取完整内容
 
-鉴权与安全：``/api/*`` 统一挂 ``_require_admin`` 依赖，密钥读
-``.env RAG_ADMIN_API_KEY``；为空时 fail-closed 全拒并日志提示。
-创建新知识库本身就是管理操作，跨库隔离由检索表达式兜底
-（检索服务经共享模块 ``retrieval/knowledge.py`` 与 ``retrieval/ontology.py``
-提供，HTTP 检索端点 ``POST /api/search/*`` 委托共享查询服务）。
+鉴权与安全：``/api/*`` 管理端点挂 ``_require_admin``，密钥读 ``.env
+RAG_ADMIN_API_KEY``，为空时 fail-closed 全拒并日志提示。``/v1/*`` 查询端点
+挂 ``api.v1_auth.require_api_key``：按调用方 API Key（环境变量
+``RAG_API_KEYS``，只存哈希）限定可访问的知识库与每分钟请求数，管理密钥兼容
+放行。检索能力由共享查询服务 ``retrieval/knowledge.py`` 与
+``retrieval/ontology.py`` 提供，对外只经 ``/v1/retrieval/*`` 暴露。
 
 并发模型：全部端点为同步 ``def``（FastAPI 自动放入线程池）。入库与整库
 重建是 OCR 秒级/页的分钟级任务，``_trigger_sync`` 把 ``sync_once`` 放进
@@ -74,9 +79,8 @@ from api.envelope import (
     ok,
 )
 from api.health import create_health_router
-from api.middleware import RequestContextMiddleware, SearchRateLimitMiddleware
+from api.middleware import RequestContextMiddleware
 from api.ontology import create_ontology_router
-from api.search import create_search_router
 from api.system import create_system_router
 from api.v1 import create_v1_router
 from api.uploads import UploadTooLargeError, save_upload_to_temp
@@ -96,8 +100,6 @@ from ingestion.minio_client import minio_client
 config = Config()
 # ADMIN_API_KEY：管理 Bearer 密钥快照；为空时进入 fail-closed 状态。
 ADMIN_API_KEY = config.ADMIN_API_KEY
-# SEARCH_API_KEY：检索端点只读 Bearer 密钥快照；为空时回退 ADMIN_API_KEY。
-SEARCH_API_KEY = config.SEARCH_API_KEY
 # REINDEX_ETAG：reindex 端点写入 document.etag 的哨兵值。真实指纹是
 # MinIO ETag（md5 十六进制）或 "size:last_modified" 组合，不会与它相同；
 # 同步链路发现「指纹不符」即对该文档走清库重建（§5.4），从而以零改动
@@ -153,28 +155,6 @@ def _require_admin(
         AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
     """
     failure = auth_failure(authorization, ADMIN_API_KEY)
-    if failure is not None:
-        raise AdminAuthError(failure)
-
-
-def _require_search(
-    authorization: Annotated[str | None, Header()] = None,
-) -> None:
-    """FastAPI 依赖：校验检索端点只读密钥，失败抛 ``AdminAuthError``。
-
-    有效密钥在调用时读取本模块全局变量：``SEARCH_API_KEY`` 非空时只用它，
-    为空时兼容回退 ``ADMIN_API_KEY``（既有部署无需立刻改调用方）。
-
-    Args:
-        authorization: 请求的 Authorization 头原文。
-    Returns:
-        None（放行）。
-    Raises:
-        AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
-    """
-    effective_key = SEARCH_API_KEY or ADMIN_API_KEY
-    key_env = "RAG_SEARCH_API_KEY" if SEARCH_API_KEY else "RAG_ADMIN_API_KEY"
-    failure = auth_failure(authorization, effective_key, key_env)
     if failure is not None:
         raise AdminAuthError(failure)
 
@@ -564,18 +544,14 @@ def create_admin_app() -> FastAPI:
         ),
         lifespan=_lifespan,
     )
-    application.add_middleware(
-        SearchRateLimitMiddleware,
-        limit_per_minute=config.SEARCH_RATE_LIMIT_PER_MINUTE,
-    )
     application.add_middleware(RequestContextMiddleware)
     application.include_router(create_health_router(_require_admin))
     application.include_router(secure_router)
     # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
     application.include_router(create_ontology_router(_require_admin))
-    # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
+    # 系统总览路由：与本体路由并列，共用同一管理鉴权依赖。
     application.include_router(create_system_router(_require_admin))
-    application.include_router(create_search_router(_require_search))
+    # v1 查询路由：按调用方 API Key 鉴权（见 api/v1_auth.py），与管理鉴权分开。
     application.include_router(create_v1_router())
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)

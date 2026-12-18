@@ -1,8 +1,8 @@
-"""验证检索过程 trace：阶段记录、日志/JSONL 输出、入口包装与响应头。
+"""验证检索过程 trace：阶段记录、日志/JSONL 输出与入口包装。
 
-主要 Input：进程内 trace 对象、检索服务替身与经 TestClient 构造的检索请求。
-主要 Output：trace 阶段字段、retrieval_trace 日志行、JSONL 文件内容、
-trace_id 回写响应头与异常后上下文恢复的验证结果。
+主要 Input：进程内 trace 对象、检索服务替身与共享查询服务的调用。
+主要 Output：trace 阶段字段、retrieval_trace 日志行、JSONL 文件内容与
+异常后上下文恢复的验证结果。
 
 隔离策略：检索力学、Milvus 就绪与检索器全部替换为替身；JSONL 路径指向
 ``tmp_path``，不触碰真实日志目录与外部服务。
@@ -11,9 +11,6 @@ trace_id 回写响应头与异常后上下文恢复的验证结果。
 import json
 from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
-
-import api.admin as admin_mod
 import retrieval.knowledge as knowledge_mod
 import retrieval.ontology as ontology_mod
 import retrieval.service as service_mod
@@ -175,25 +172,3 @@ def test_search_knowledge_wraps_trace_and_restores_context(
     assert seen["trace"].kind == "knowledge"
     assert current_trace() is None
     assert _read_last(path)["filters"]["knowledge_id"] == result["knowledge_id"]
-
-
-def test_search_endpoint_returns_trace_id_header(tmp_path, monkeypatch) -> None:
-    """HTTP 检索成功后通过 X-Retrieval-Trace-ID 回写 trace_id。"""
-    path = _trace_file(tmp_path, monkeypatch)
-    monkeypatch.setattr(admin_mod, "ADMIN_API_KEY", "admin-key")
-    monkeypatch.setattr(admin_mod, "SEARCH_API_KEY", "search-key")
-    monkeypatch.setattr(knowledge_mod, "_ensure_milvus", lambda: None)
-    monkeypatch.setattr(
-        knowledge_mod.rag_system,
-        "retrieve",
-        lambda query, **kwargs: [],
-    )
-    client = TestClient(admin_mod.create_admin_app())
-    response = client.post(
-        "/api/search/knowledge",
-        json={"query": "冷链要求"},
-        headers={"Authorization": "Bearer search-key"},
-    )
-    assert response.status_code == 200
-    trace_id = response.headers["x-retrieval-trace-id"]
-    assert trace_id == _read_last(path)["trace_id"]

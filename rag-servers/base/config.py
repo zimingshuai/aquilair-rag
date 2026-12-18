@@ -41,9 +41,7 @@ LLM_API_KEY_ENV = "RAG_LLM_API_KEY"
 EMBEDDING_API_KEY_ENV = "RAG_EMBEDDING_API_KEY"
 # ADMIN_API_KEY_ENV：内部管理接口 Bearer 密钥（api/admin.py 校验）。
 ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
-# SEARCH_API_KEY_ENV：HTTP 检索端点只读 Bearer 密钥（仅从环境变量读取）。
-SEARCH_API_KEY_ENV = "RAG_SEARCH_API_KEY"
-# API_KEYS_ENV：多 API Key 配置（JSON 数组，/v1 知识库引擎鉴权）。
+# API_KEYS_ENV：按调用方 API Key 配置（JSON 数组，/v1 查询接口鉴权）。
 API_KEYS_ENV = "RAG_API_KEYS"
 
 # ===========一 A、枚举合法取值==========
@@ -257,17 +255,15 @@ class Config:
             ADMIN_API_KEY_ENV,
             self.cf.get("app", "admin_api_key", fallback=""),
         )
-        # SEARCH_API_KEY：检索端点只读 Bearer 密钥；为空时检索端点回退复用
-        # ADMIN_API_KEY（兼容既有调用方）。配置后检索方无需持有管理密钥。
-        self.SEARCH_API_KEY = os.getenv(SEARCH_API_KEY_ENV, "")
         # MAX_UPLOAD_MB：单文档上传大小上限（MB）；超出返回 413 且不落存储。
         self.MAX_UPLOAD_MB = self.cf.getint("app", "max_upload_mb", fallback=50)
-        # SEARCH_RATE_LIMIT_PER_MINUTE：单进程滑动窗口限流（每调用方每分钟
-        # 请求数；0=关闭）。多副本部署应在网关或共享存储层限流。
+        # SEARCH_RATE_LIMIT_PER_MINUTE：每个 API Key 每分钟请求上限的缺省值
+        # （单进程滑动窗口，按 Key 名称分桶；0=关闭，单 Key 可在 RAG_API_KEYS
+        # 中用 rate_limit_per_minute 覆盖）。多副本部署应在网关层限流。
         self.SEARCH_RATE_LIMIT_PER_MINUTE = self.cf.getint(
             "app", "search_rate_limit_per_minute", fallback=0
         )
-        # API_KEYS：/v1 多租户 API Key 配置（环境变量 JSON；配置期 fail-fast）。
+        # API_KEYS：按调用方 API Key 配置（环境变量 JSON；配置期 fail-fast）。
         self.API_KEYS = parse_api_keys(os.getenv(API_KEYS_ENV, ""))
         #   10. RAGAS 离线评估配置（rag_evaluate，设计文档 §9）
         # EVAL_REPORT_DIR：评估报告 JSON 输出目录（绝对路径）。

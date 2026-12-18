@@ -131,7 +131,6 @@ def install_api_key(
     token: str = "unit-v1-key",
     *,
     name: str = "mcp-server",
-    scopes: tuple[str, ...] = ("retrieval",),
     knowledge_ids: list[str] | None = None,
     rate_limit_per_minute: int | None = None,
     enabled: bool = True,
@@ -140,7 +139,6 @@ def install_api_key(
     record = {
         "name": name,
         "key_sha256": hash_api_key(token),
-        "scopes": list(scopes),
         "enabled": enabled,
     }
     if knowledge_ids is not None:
@@ -151,22 +149,17 @@ def install_api_key(
     return {"Authorization": f"Bearer {token}"}
 
 
-def enable_legacy_keys(
-    monkeypatch,
-    search: str = "legacy-search-key",
-    admin: str = "legacy-admin-key",
-) -> dict[str, str]:
-    """启用历史静态密钥并返回检索密钥的 Authorization 头。"""
-    monkeypatch.setattr(v1_auth, "LEGACY_SEARCH_KEY", search)
-    monkeypatch.setattr(v1_auth, "LEGACY_ADMIN_KEY", admin)
-    return {"Authorization": f"Bearer {search}"}
+def install_admin_key(monkeypatch, admin: str = "unit-admin-key") -> dict[str, str]:
+    """只启用管理密钥（未配置任何 API Key）并返回其 Authorization 头。"""
+    monkeypatch.setattr(v1_auth, "API_KEYS", ())
+    monkeypatch.setattr(v1_auth, "ADMIN_API_KEY", admin)
+    return {"Authorization": f"Bearer {admin}"}
 
 
 def build_v1_env(monkeypatch) -> SimpleNamespace:
     """构造完整隔离的 v1 测试环境。"""
     monkeypatch.setattr(v1_auth, "API_KEYS", ())
-    monkeypatch.setattr(v1_auth, "LEGACY_SEARCH_KEY", "")
-    monkeypatch.setattr(v1_auth, "LEGACY_ADMIN_KEY", "")
+    monkeypatch.setattr(v1_auth, "ADMIN_API_KEY", "")
     monkeypatch.setattr(v1_auth, "_limiter", SlidingWindowLimiter())
     monkeypatch.setattr(v1_auth.config, "SEARCH_RATE_LIMIT_PER_MINUTE", 0)
     document_ledger = FakeDocumentLedger()

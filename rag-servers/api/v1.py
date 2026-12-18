@@ -31,13 +31,13 @@ from base.create_logger import logger
 
 
 _AUTH_RESPONSES = {
-    401: {"model": ErrorEnvelope, "description": "未认证或 API Key 无效"},
-    403: {"model": ErrorEnvelope, "description": "API Key 无权限或越权访问知识库"},
-    429: {"model": ErrorEnvelope, "description": "超过该 API Key 的限流"},
+    401: {"model": ErrorEnvelope, "description": "Key 缺失或无效"},
+    429: {"model": ErrorEnvelope, "description": "超过该调用方的限流"},
 }
 _ERROR_RESPONSES = {
     400: {"model": ErrorEnvelope, "description": "请求参数非法"},
     **_AUTH_RESPONSES,
+    403: {"model": ErrorEnvelope, "description": "Key 无权访问所请求的知识库"},
     404: {"model": ErrorEnvelope, "description": "知识库或条目不存在"},
     500: {"model": ErrorEnvelope, "description": "服务内部错误"},
     502: {"model": ErrorEnvelope, "description": "所有知识库检索失败"},
