@@ -1,12 +1,11 @@
 """统一检索服务：查询编码 → 混合检索（稠密+稀疏）→ 过滤 → 融合排序。
 
 主要 Input：查询文本、检索目标 ``RetrievalTarget``（客户端、集合名、
-输出字段、度量与可选服务端分组字段）、召回上限与可选标量过滤表达式。
+输出字段与度量）、召回上限与可选标量过滤表达式。
 主要 Output：融合排序后的命中列表（每项含 ``id``/``score``/``entity``）。
 
-文档库与本体知识库共用同一套检索编排：本模块只负责把查询编码成双向量并
-委托 ``retrieval.hybrid_search.execute_hybrid_search`` 执行检索，不做结果裁剪、
-父块去重或分数归一化（这些由各自的编排层完成）。
+本模块只负责把查询编码成双向量并委托 ``retrieval.hybrid_search.execute_hybrid_search``
+执行检索，不做结果裁剪或分数归一化（这些由检索编排层 ``retrieval/ontology.py`` 完成）。
 """
 
 import time
@@ -21,7 +20,7 @@ from vector_store.embedding_client import embedding_client
 
 
 # ===========一、共享编排常量==========
-# MAX_TOP_K：单次返回条数防御上限（文档库与本体检索服务共用一份常量）。
+# MAX_TOP_K：单次返回条数防御上限。
 MAX_TOP_K = 20
 # SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
 # Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
@@ -38,7 +37,6 @@ class RetrievalTarget:
         collection_name: 目标集合名。
         output_fields: 命中需要随行返回的字段名元组。
         metric_type: 稠密向量度量方式（IP / COSINE / L2）。
-        group_by_field: 可选服务端分组字段；None 表示不分组。
     Return:
         冻结的检索目标对象，供 ``RetrievalService.retrieve`` 使用。
     """
@@ -47,12 +45,11 @@ class RetrievalTarget:
     collection_name: str  # 目标 Milvus 集合名
     output_fields: tuple[str, ...]  # 命中返回字段白名单
     metric_type: str  # 稠密向量度量方式
-    group_by_field: str | None = None  # 可选服务端分组字段
 
 
 # ===========三、统一检索服务==========
 class RetrievalService:
-    """文档库与本体知识库共用的唯一检索服务。
+    """本体知识库的统一检索服务。
 
     Input:
         embedder: 双向量编码客户端；缺省使用项目包级单例。
@@ -144,7 +141,7 @@ class RetrievalService:
                 dense_dim=len(dense_vectors[0]),
                 sparse_nonzero=len(sparse_vectors[0]),
             )
-        #   2. 混合检索：过滤、融合参数与分组字段全部按目标与配置透传。
+        #   2. 混合检索：过滤表达式与融合参数按目标与配置透传。
         search_started = time.perf_counter()
         hits = execute_hybrid_search(
             client=target.client,
@@ -159,7 +156,6 @@ class RetrievalService:
             dense_weight=self.dense_weight,
             sparse_weight=self.sparse_weight,
             rrf_k=self.rrf_k,
-            group_by_field=target.group_by_field,
         )
         if trace is not None:
             trace.add_stage(
@@ -217,4 +213,4 @@ if __name__ == "__main__":
         output_fields=("name",),
         metric_type="IP",
     )
-    print(retrieval_service.retrieve("冷链温度要求", demo_target, limit=3))
+    print(retrieval_service.retrieve("库存风险金额", demo_target, limit=3))

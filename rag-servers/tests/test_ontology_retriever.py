@@ -332,20 +332,6 @@ def test_recall_limit_is_top_k_times_ratio(tmp_path) -> None:
     assert retriever.retrieval_service.args["limit"] == 6
 
 
-def test_search_does_not_pass_group_by_field(tmp_path) -> None:
-    """验证检索目标不携带服务端分组字段（入库类型 parent_id 都是自身）。
-
-    Args:
-        tmp_path: pytest 提供的临时目录。
-    Returns:
-        None；目标 group_by_field 非 None 即失败。
-    """
-    store = FakeStore()
-    retriever = _retriever(tmp_path, store=store)
-    retriever.search("查询", project_id=MOCK_PROJECT_ID)
-    assert retriever.retrieval_service.args["target"].group_by_field is None
-
-
 def test_search_builds_target_for_project_collection(tmp_path) -> None:
     """验证检索目标声明项目集合、输出字段白名单与本体度量。
 

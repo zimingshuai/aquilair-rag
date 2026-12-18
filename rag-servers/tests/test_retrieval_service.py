@@ -2,8 +2,8 @@
 
 主要 Input：注入替身的 ``RetrievalService``、伪造的编码器与
 ``execute_hybrid_search`` 替身。
-主要 Output：目标字段契约、编码输入与双向量透传、融合参数与分组字段
-透传、编码失败记日志并抛出、模块单例存在的验证结果。
+主要 Output：目标字段契约、编码输入与双向量透传、融合参数透传、编码失败
+记日志并抛出、模块单例存在的验证结果。
 
 全部依赖为进程内替身：不连接真实 Milvus 与向量服务。
 """
@@ -52,27 +52,25 @@ class _FakeEmbedder:
         return [[0.1, 0.2]], [{1: 0.5}]
 
 
-def _target(client, group_by_field: str | None = "parent_id") -> RetrievalTarget:
+def _target(client) -> RetrievalTarget:
     """构造一个检索目标替身。
 
     Args:
         client: 目标集合使用的客户端替身。
-        group_by_field: 可选服务端分组字段。
     Returns:
         检索目标实例。
     """
     return RetrievalTarget(
         client=client,
-        collection_name="chunks",
-        output_fields=("text", "parent_id"),
+        collection_name="elements_demo",
+        output_fields=("name", "ref_code"),
         metric_type="IP",
-        group_by_field=group_by_field,
     )
 
 
 # ===========二、检索目标契约==========
 def test_retrieval_target_fields_and_immutability() -> None:
-    """验证检索目标字段齐全、分组字段默认 None 且对象不可变。
+    """验证检索目标字段齐全且对象不可变。
 
     Returns:
         None；字段缺失、默认可改或可变即失败。
@@ -80,15 +78,14 @@ def test_retrieval_target_fields_and_immutability() -> None:
     client = object()
     target = RetrievalTarget(
         client=client,
-        collection_name="chunks",
-        output_fields=("text",),
+        collection_name="elements_demo",
+        output_fields=("name",),
         metric_type="IP",
     )
     assert target.client is client
-    assert target.collection_name == "chunks"
-    assert target.output_fields == ("text",)
+    assert target.collection_name == "elements_demo"
+    assert target.output_fields == ("name",)
     assert target.metric_type == "IP"
-    assert target.group_by_field is None
     with pytest.raises(dataclasses.FrozenInstanceError):
         target.collection_name = "other"  # type: ignore[misc]
 
@@ -130,34 +127,33 @@ def test_retrieve_encodes_and_passes_explicit_params(monkeypatch) -> None:
         "查询文本",
         _target(client),
         limit=7,
-        expr='knowledge_id == "kb"',
+        expr='model_id == "proj"',
     )
     assert result is sentinel
     assert embedder.texts == ["查询文本"]
     assert captured == {
         "client": client,
-        "collection_name": "chunks",
+        "collection_name": "elements_demo",
         "dense_vec": [0.1, 0.2],
         "sparse_vec": {1: 0.5},
         "limit": 7,
-        "expr": 'knowledge_id == "kb"',
-        "output_fields": ["text", "parent_id"],
+        "expr": 'model_id == "proj"',
+        "output_fields": ["name", "ref_code"],
         "metric_type": "IP",
         "fusion_strategy": "weighted",
         "dense_weight": 0.6,
         "sparse_weight": 0.4,
         "rrf_k": 30,
-        "group_by_field": "parent_id",
     }
 
 
 def test_retrieve_defaults_read_from_retrieval_config(monkeypatch) -> None:
-    """验证未传融合参数与分组字段时取 ``[retrieval]`` 配置并透传 None。
+    """验证未传融合参数时取 ``[retrieval]`` 配置，未传过滤表达式时透传 None。
 
     Args:
         monkeypatch: pytest 属性替换工具（替换共享检索力学）。
     Returns:
-        None；缺省值来源或分组字段默认值不符即失败。
+        None；缺省值来源不符即失败。
     """
     config = Config()
     captured: dict = {}
@@ -175,7 +171,7 @@ def test_retrieve_defaults_read_from_retrieval_config(monkeypatch) -> None:
 
     monkeypatch.setattr(retriever_module, "execute_hybrid_search", _fake_execute)
     service = RetrievalService(embedder=_FakeEmbedder())
-    result = service.retrieve("查询", _target(object(), None), limit=3)
+    result = service.retrieve("查询", _target(object()), limit=3)
     assert result == []
     assert service.fusion_strategy == config.FUSION_STRATEGY
     assert service.dense_weight == config.DENSE_WEIGHT
@@ -185,7 +181,6 @@ def test_retrieve_defaults_read_from_retrieval_config(monkeypatch) -> None:
     assert captured["dense_weight"] == config.DENSE_WEIGHT
     assert captured["sparse_weight"] == config.SPARSE_WEIGHT
     assert captured["rrf_k"] == config.RRF_K
-    assert captured["group_by_field"] is None
     assert captured["expr"] is None
 
 

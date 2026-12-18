@@ -4,9 +4,9 @@
 主要 Output：非法枚举值与非法数值触发 ``ValueError`` 的验证结果。
 
 覆盖口径：``fusion_strategy`` 拼错必须报错而不是静默回退 weighted（否则
-调参实验会得出错误结论）；``metric_type`` 枚举（IP/COSINE/L2）合法；
-索引调参时代已结束——固定 AUTOINDEX/SPARSE_INVERTED_INDEX 后相关配置
-属性不再存在。
+调参实验会得出错误结论）；索引调参时代与文档链路下线后，相关配置属性
+不再存在（调用方误用能立刻暴露）。稠密度量的枚举校验属于本体配置
+（见 ``test_ontology_config.py``）。
 """
 
 import pytest
@@ -44,11 +44,10 @@ def test_project_config_passes_validation() -> None:
     """
     config = Config()
     assert config.FUSION_STRATEGY in ("weighted", "rrf")
-    assert config.METRIC_TYPE in ("IP", "COSINE", "L2")
 
 
-def test_index_tuning_attributes_removed() -> None:
-    """验证索引调参时代的 Config 属性已被移除。
+def test_retired_attributes_removed() -> None:
+    """验证已下线的配置属性（索引调参项、文档链路、评估）不再存在于 ``Config``。
 
     Returns:
         None；断言失败说明旧属性残留（调用方可能误用）。
@@ -71,6 +70,20 @@ def test_index_tuning_attributes_removed() -> None:
         "IVF_STALE_FACTOR",
         "NPROBE_CACHE_SECONDS",
         "INDEX_MISMATCH_ACTION",
+        "METRIC_TYPE",
+        "PARENT_CHUNK_SIZE",
+        "CHILD_CHUNK_SIZE",
+        "PARENT_SPLIT_STRATEGY",
+        "RETRIEVAL_K",
+        "RECALL_RATIO",
+        "MILVUS_DATABASE_NAME",
+        "MILVUS_COLLECTION_NAME",
+        "MINIO_ENDPOINT",
+        "SYNC_ENABLED",
+        "ARK_ENDPOINT",
+        "LLM_MODEL",
+        "MAX_UPLOAD_MB",
+        "EVAL_MAX_RECORDS",
     ):
         assert not hasattr(config, gone), gone
 
@@ -87,42 +100,15 @@ def test_misspelled_fusion_strategy_raises(tmp_path) -> None:
         Config(path)
 
 
-def test_invalid_metric_type_raises(tmp_path) -> None:
-    """验证 metric_type 取值非法时报错（稠密索引度量来源）。
-
-    Returns:
-        None；断言失败说明非法度量被接受。
-    """
-    path = _write_config(tmp_path, "metric_type = DOT")
-    with pytest.raises(ValueError, match="metric_type"):
-        Config(path)
-
-
-def test_invalid_parent_split_strategy_raises(tmp_path) -> None:
-    """验证父块切分策略取值非法时报错。
-
-    Returns:
-        None；断言失败说明非法策略被接受。
-    """
-    path = _write_config(tmp_path, "parent_split_strategy = smantic")
-    with pytest.raises(ValueError, match="parent_split_strategy"):
-        Config(path)
-
-
 # ===========四、数值项 fail-fast==========
 def test_non_positive_numbers_raise(tmp_path) -> None:
-    """验证 retrieval_k / recall_ratio / rrf_k 等须为正数。
+    """验证 rrf_k 须为正数。
 
     Returns:
         None；断言失败说明非正数被接受。
     """
-    for line in (
-        "retrieval_k = 0",
-        "recall_ratio = 0",
-        "rrf_k = 0",
-    ):
-        with pytest.raises(ValueError):
-            Config(_write_config(tmp_path, line))
+    with pytest.raises(ValueError, match="rrf_k"):
+        Config(_write_config(tmp_path, "rrf_k = 0"))
 
 
 def test_zero_weights_raise(tmp_path) -> None:
@@ -135,18 +121,6 @@ def test_zero_weights_raise(tmp_path) -> None:
         Config(_write_config(tmp_path, "dense_weight = 0\nsparse_weight = 0"))
     with pytest.raises(ValueError, match="不可为负"):
         Config(_write_config(tmp_path, "sparse_weight = -0.5"))
-
-
-def test_overlap_not_smaller_than_chunk_size_raises(tmp_path) -> None:
-    """验证重叠长度 ≥ 分块大小时初始化即报错。
-
-    Returns:
-        None；断言失败说明非法切分参数要等到切分器才暴露。
-    """
-    with pytest.raises(ValueError, match="parent_overlap"):
-        Config(_write_config(tmp_path, "parent_chunk_size = 100\nparent_overlap = 100"))
-    with pytest.raises(ValueError, match="child_overlap"):
-        Config(_write_config(tmp_path, "child_chunk_size = 100\nchild_overlap = 300"))
 
 
 # ===========五、向量配置数值校验==========

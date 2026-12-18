@@ -3,7 +3,7 @@
 主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
 主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、主项目标识
 （``PROJECT_ID``）、入库元素类型集合（``INDEXED_ELEMENT_TYPES``）、
-Milvus database 名（``DATABASE_NAME``，本体知识库独立于文档库的 database）
+Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
 与元素集合前缀（``COLLECTION_PREFIX``，按项目派生独立集合名）、检索调参项的
 ``OntologyConfig`` 实例。
 
@@ -145,8 +145,7 @@ class OntologyConfig:
         )
 
         #   2. Milvus 本体集合配置
-        # DATABASE_NAME：本体知识库独立的 Milvus database 名（文档库在
-        # [milvus] database_name，两库隔离互不影响）；必填项，代码不内置默认。
+        # DATABASE_NAME：本体知识库独立的 Milvus database 名；必填项，代码不内置默认。
         self.DATABASE_NAME = self.cf.get("ontology", "database_name", fallback="")
         # COLLECTION_PREFIX：本体元素集合名前缀——集合按项目独立，实际集合
         # 名 = 前缀 + 项目 ID 规范化（命名规则单一来源 vector_store.schemas）。

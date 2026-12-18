@@ -1,17 +1,16 @@
 """验证检索过程 trace：阶段记录、日志/JSONL 输出与入口包装。
 
-主要 Input：进程内 trace 对象、检索服务替身与共享查询服务的调用。
+主要 Input：进程内 trace 对象、检索服务替身与共享检索服务的调用。
 主要 Output：trace 阶段字段、retrieval_trace 日志行、JSONL 文件内容与
 异常后上下文恢复的验证结果。
 
-隔离策略：检索力学、Milvus 就绪与检索器全部替换为替身；JSONL 路径指向
-``tmp_path``，不触碰真实日志目录与外部服务。
+隔离策略：检索力学与本体检索器替换为替身；JSONL 路径指向 ``tmp_path``，
+不触碰真实日志目录与外部服务。
 """
 
 import json
 from types import SimpleNamespace
 
-import retrieval.knowledge as knowledge_mod
 import retrieval.ontology as ontology_mod
 import retrieval.service as service_mod
 import retrieval.trace as trace_mod
@@ -52,7 +51,7 @@ def test_trace_writes_log_and_jsonl_and_restores_context(tmp_path, monkeypatch, 
     path = _trace_file(tmp_path, monkeypatch)
     caplog.set_level("INFO", logger="rag-servers")
     long_query = "查" * 300
-    trace = start_trace(long_query, "knowledge", knowledge_id="kb-1")
+    trace = start_trace(long_query, "ontology", project_id="proj-1")
     trace.add_stage("encode", elapsed_ms=1.5)
     assert current_trace() is trace
     finish_trace(trace)
@@ -61,9 +60,9 @@ def test_trace_writes_log_and_jsonl_and_restores_context(tmp_path, monkeypatch, 
     assert get_last_trace_id() == trace.trace_id
     payload = _read_last(path)
     assert payload["trace_id"] == trace.trace_id
-    assert payload["kind"] == "knowledge"
+    assert payload["kind"] == "ontology"
     assert len(payload["query"]) == 200
-    assert payload["filters"] == {"knowledge_id": "kb-1"}
+    assert payload["filters"] == {"project_id": "proj-1"}
     assert payload["stages"]["encode"]["elapsed_ms"] == 1.5
     assert any(
         record.getMessage().startswith("retrieval_trace ")
@@ -75,7 +74,7 @@ def test_trace_writes_log_and_jsonl_and_restores_context(tmp_path, monkeypatch, 
 def test_trace_records_failure_summary_but_still_writes(tmp_path, monkeypatch):
     """检索失败时 trace 记录异常摘要并照常落盘。"""
     path = _trace_file(tmp_path, monkeypatch)
-    trace = start_trace("q", "knowledge")
+    trace = start_trace("q", "ontology")
     trace.set_error(RuntimeError("检索失败"))
     finish_trace(trace)
     payload = _read_last(path)
@@ -89,49 +88,23 @@ def test_service_records_encode_and_search_stages(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(
         service_mod,
         "execute_hybrid_search",
-        lambda **kwargs: [{"id": "c1", "score": 0.9, "entity": {}}],
+        lambda **kwargs: [{"id": "e1", "score": 0.9, "entity": {}}],
     )
     service = RetrievalService(embedder=_FakeEmbedder())
     target = RetrievalTarget(
         client=object(),
-        collection_name="chunks",
-        output_fields=("text",),
+        collection_name="elements_demo",
+        output_fields=("name",),
         metric_type="IP",
     )
-    trace = start_trace("查询", "knowledge")
+    trace = start_trace("查询", "ontology")
     service.retrieve("查询", target, limit=3)
     finish_trace(trace)
     stages = trace.to_dict()["stages"]
     assert stages["encode"]["dense_dim"] == 2
     assert stages["encode"]["sparse_nonzero"] == 1
     assert stages["search"]["returned"] == 1
-    assert stages["search"]["hits"] == [{"id": "c1", "raw_score": 0.9}]
-
-
-def test_knowledge_final_stage_lists_kept_and_dropped(tmp_path, monkeypatch) -> None:
-    """文档库最终阶段记录保留、阈值淘汰与 top_k 淘汰的主键与分数。"""
-    _trace_file(tmp_path, monkeypatch)
-    parents = [
-        {
-            "parent_id": f"p{index}",
-            "fusion_score": score,
-            "content": "正文",
-            "metadata": {"title": "标题"},
-        }
-        for index, score in enumerate([1.0, 0.8, 0.2], start=1)
-    ]
-    trace = start_trace("查询", "knowledge")
-    records = knowledge_mod.rag_system._build_records(
-        parents, top_k=3, score_threshold=0.5
-    )
-    finish_trace(trace)
-    final = trace.to_dict()["stages"]["final"]
-    assert len(records) == 2
-    assert final["returned"] == 2
-    assert [item["parent_id"] for item in final["kept"]] == ["p1", "p2"]
-    assert [
-        item["parent_id"] for item in final["dropped_threshold"]
-    ] == ["p3"]
+    assert stages["search"]["hits"] == [{"id": "e1", "raw_score": 0.9}]
 
 
 def test_ontology_final_stage_lists_top_k_drops(tmp_path, monkeypatch) -> None:
@@ -151,24 +124,28 @@ def test_ontology_final_stage_lists_top_k_drops(tmp_path, monkeypatch) -> None:
     assert [item["element_id"] for item in final["dropped_top_k"]] == ["e2"]
 
 
-# ===========四、入口包装与响应头==========
-def test_search_knowledge_wraps_trace_and_restores_context(
+# ===========四、入口包装==========
+def test_search_ontology_wraps_trace_and_restores_context(
     tmp_path, monkeypatch
 ) -> None:
     """共享检索入口在执行期间暴露 trace，返回后恢复上下文并落盘。"""
     path = _trace_file(tmp_path, monkeypatch)
     seen = {}
-    monkeypatch.setattr(knowledge_mod, "_ensure_milvus", lambda: None)
 
-    def fake_retrieve(query, **kwargs):
-        """记录检索执行期间可见的 trace 并返回固定记录。"""
+    def fake_search(query, **kwargs):
+        """记录检索执行期间可见的 trace 并返回空结果。"""
         seen["trace"] = current_trace()
-        return [{"content": "x", "score": 0.9, "title": "t", "metadata": {}}]
+        return []
 
-    monkeypatch.setattr(knowledge_mod.rag_system, "retrieve", fake_retrieve)
-    result = knowledge_mod.search_knowledge("冷链要求")
-    assert set(result) == {"knowledge_id", "query", "count", "records"}
+    monkeypatch.setattr(
+        ontology_mod,
+        "_get_ontology_retriever",
+        lambda: SimpleNamespace(search=fake_search),
+    )
+    project_id = ontology_mod.ontology_config.PROJECT_ID
+    result = ontology_mod.search_ontology("库存风险金额", project_id=project_id)
+    assert set(result) == {"model_id", "query", "count", "elements"}
     assert seen["trace"] is not None
-    assert seen["trace"].kind == "knowledge"
+    assert seen["trace"].kind == "ontology"
     assert current_trace() is None
-    assert _read_last(path)["filters"]["knowledge_id"] == result["knowledge_id"]
+    assert _read_last(path)["filters"]["project_id"] == project_id

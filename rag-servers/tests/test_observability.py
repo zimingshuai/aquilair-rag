@@ -5,7 +5,7 @@
 就绪/未就绪信封。
 
 隔离策略：就绪检查通过替身函数替换，不建立真实 TCP 连接；其余请求使用
-管理应用的内存态，不触碰 Milvus/MinIO。
+管理应用的内存态，不触碰 Milvus。
 """
 
 import pytest
@@ -74,7 +74,7 @@ def test_readyz_returns_ready_when_all_checks_ok(client, monkeypatch) -> None:
     monkeypatch.setattr(
         health_mod,
         "run_readiness_checks",
-        lambda: {"milvus": "ok", "minio": "ok", "embedding": "ok"},
+        lambda: {"milvus": "ok", "embedding": "ok"},
     )
     response = client.get("/readyz")
     assert response.status_code == 200
@@ -86,7 +86,7 @@ def test_readyz_returns_503_when_dependency_down(client, monkeypatch) -> None:
     monkeypatch.setattr(
         health_mod,
         "run_readiness_checks",
-        lambda: {"milvus": "error", "minio": "ok", "embedding": "ok"},
+        lambda: {"milvus": "error", "embedding": "ok"},
     )
     response = client.get("/readyz")
     assert response.status_code == 503
@@ -100,5 +100,4 @@ def test_readiness_checks_report_unreachable_and_missing(monkeypatch) -> None:
     monkeypatch.setattr(health_mod, "_tcp_reachable", lambda host, port: False)
     monkeypatch.setattr(health_mod.config, "EMBEDDING_API_KEY", "")
     assert health_mod._check_milvus() == "error"
-    assert health_mod._check_minio() == "error"
     assert health_mod._check_embedding() == "missing"

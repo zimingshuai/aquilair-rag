@@ -8,7 +8,7 @@
 
 本模块合并原编排层（OntologyRetriever）与查询服务（HTTP 检索端点
 共用入口）：编码与混合检索委托 ``retrieval.service``，元素集合
-定位与客户端委托 ``vector_store.collections.OntologyStore``，精确查询委托
+定位与客户端委托 ``vector_store.ontology_store.OntologyStore``，精确查询委托
 ``vector_store.ontology_ledger.OntologyLedger``。语义检索面向单个项目，
 ``project_id`` 必须显式指定且在配置列表内（没有默认项目，不指定即报错）；
 精确列举与单元素查询保留「None = 全部配置项目」的管理面语义。仅接受配置
@@ -23,7 +23,7 @@ from retrieval.service import retrieval_service as retrieval_service_instance
 from retrieval.trace import current_trace, finish_trace, start_trace
 from retrieval.validation import normalize_element_types, validate_project_id
 from base.config import OntologyConfig
-from vector_store.collections import OntologyStore
+from vector_store.ontology_store import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
 from vector_store.ontology_ledger import OntologyLedger
@@ -153,7 +153,6 @@ class OntologyRetriever:
             collection_name=self.store.collection_name_for(project_id),
             output_fields=tuple(ONTOLOGY_OUTPUT_FIELDS),
             metric_type=self.config.METRIC_TYPE,
-            group_by_field=None,
         )
         hits = self.retrieval_service.retrieve(
             trimmed_query,

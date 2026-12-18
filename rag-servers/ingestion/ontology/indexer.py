@@ -36,7 +36,7 @@ from ingestion.ontology.elements import build_elements
 from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from ingestion.ontology.metadata_client import MetadataClient
 from ingestion.ontology.model import ModelIndex
-from vector_store.collections import OntologyStore
+from vector_store.ontology_store import OntologyStore
 from ingestion.ontology.validate import validate_model
 
 

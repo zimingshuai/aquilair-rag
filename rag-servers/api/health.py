@@ -1,9 +1,9 @@
 """健康检查与指标端点：存活、依赖就绪与 Prometheus 抓取。
 
 主要 Input：``GET /healthz``、``GET /readyz``、``GET /metrics`` 请求与当前
-配置的存储地址。
-主要 Output：统一信封的存活/就绪响应；``/readyz`` 报告 Milvus/MinIO 端口
-可达性与 Embedding 密钥配置；``/metrics`` 输出 Prometheus 文本指标。
+配置的 Milvus 地址。
+主要 Output：统一信封的存活/就绪响应；``/readyz`` 报告 Milvus 端口可达性
+与 Embedding 密钥配置；``/metrics`` 输出 Prometheus 文本指标。
 
 职责边界：就绪检查只做有界 TCP 连通性与配置存在性判断，不调用需要计费
 的向量接口，也不验证存储鉴权；重量级依赖检查由外部拨测补充。
@@ -18,11 +18,9 @@ from api.envelope import ok
 from base.config import Config
 from base.create_logger import logger
 from base.metrics import render_metrics
-from ingestion.minio_client import minio_client
-from vector_store.collections import vector_store
 
 
-# config：应用配置单例（就绪检查读取 Embedding 密钥是否已配置）。
+# config：应用配置单例（就绪检查读取 Milvus 地址与 Embedding 密钥是否已配置）。
 config = Config()
 # READINESS_TIMEOUT_SECONDS：TCP 连通性探测超时（秒）。
 READINESS_TIMEOUT_SECONDS = 1.5
@@ -47,45 +45,17 @@ def _tcp_reachable(host: str, port: int) -> bool:
         return False
 
 
-def _minio_host_port() -> tuple[str, int]:
-    """解析 MinIO endpoint 为 (host, port)。
-
-    Returns:
-        主机与端口二元组；未显式给出端口时使用 443（HTTPS）或 80。
-    """
-    endpoint = minio_client.endpoint
-    default_port = 443 if minio_client.secure else 80
-    if ":" in endpoint:
-        host, port = endpoint.rsplit(":", 1)
-        try:
-            return host, int(port)
-        except ValueError:
-            return endpoint, default_port
-    return endpoint, default_port
-
-
 def _check_milvus() -> str:
     """检查 Milvus 端口可达性。
 
     Returns:
         ``ok`` 或 ``error``。
     """
-    reachable = _tcp_reachable(vector_store.host, int(vector_store.port))
+    reachable = _tcp_reachable(config.MILVUS_HOST, int(config.MILVUS_PORT))
     if not reachable:
-        logger.warning("====就绪检查失败==: Milvus %s:%s 不可达", vector_store.host, vector_store.port)
-    return "ok" if reachable else "error"
-
-
-def _check_minio() -> str:
-    """检查 MinIO 端口可达性。
-
-    Returns:
-        ``ok`` 或 ``error``。
-    """
-    host, port = _minio_host_port()
-    reachable = _tcp_reachable(host, port)
-    if not reachable:
-        logger.warning("====就绪检查失败==: MinIO %s:%s 不可达", host, port)
+        logger.warning(
+            "====就绪检查失败==: Milvus %s:%s 不可达", config.MILVUS_HOST, config.MILVUS_PORT
+        )
     return "ok" if reachable else "error"
 
 
@@ -106,7 +76,6 @@ def run_readiness_checks() -> dict[str, str]:
     """
     return {
         "milvus": _check_milvus(),
-        "minio": _check_minio(),
         "embedding": _check_embedding(),
     }
 

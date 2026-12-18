@@ -10,13 +10,12 @@ import pytest
 from pymilvus import DataType
 from types import SimpleNamespace
 
+from vector_store.collection import DENSE_INDEX_TYPE, SPARSE_INDEX_TYPE
 from vector_store.schemas import SCALAR_INDEX_TYPE, build_ontology_fields
-from vector_store.collections import (
-    DENSE_INDEX_TYPE,
+from vector_store.ontology_store import (
     OntologyIndexMismatchError,
     OntologySchemaMismatchError,
     OntologyStore,
-    SPARSE_INDEX_TYPE,
 )
 from ontology_store_fakes import (
     DENSE_INDEX,
