@@ -20,6 +20,8 @@ from base.create_logger import logger
 from retrieval.hybrid_search import normalize_scores
 from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
+from retrieval.trace import current_trace, finish_trace, start_trace
+from retrieval.validation import normalize_element_types, validate_project_id
 from base.config import OntologyConfig
 from vector_store.collections import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
@@ -337,17 +339,39 @@ class OntologyRetriever:
             records 列表；``score_source`` 恒为 ``fusion_normalized``。
         """
         if not hits:
+            trace = current_trace()
+            if trace is not None:
+                trace.add_stage(
+                    "final",
+                    top_k=top_k,
+                    threshold=score_threshold,
+                    returned=0,
+                    kept=[],
+                    dropped_threshold=[],
+                    dropped_top_k=[],
+                )
             self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
             return []
         scores = normalize_scores([float(hit.get("score") or 0.0) for hit in hits])
         paired = sorted(zip(hits, scores), key=lambda pair: pair[1], reverse=True)
         records = []
+        trace = current_trace()
+        kept: list[dict] = []
+        dropped_threshold: list[dict] = []
+        dropped_top_k: list[dict] = []
         for hit, score in paired:
             if len(records) >= top_k:
-                break
+                dropped_top_k.append(
+                    {"element_id": hit.get("id"), "score": round(score, 4)}
+                )
+                continue
             # 逐条过滤（不 break）：低分候选跳过后仍继续看后续候选。
             if score_threshold is not None and score < score_threshold:
+                dropped_threshold.append(
+                    {"element_id": hit.get("id"), "score": round(score, 4)}
+                )
                 continue
+            kept.append({"element_id": hit.get("id"), "score": round(score, 4)})
             entity = hit.get("entity") or {}
             records.append(
                 {
@@ -362,6 +386,16 @@ class OntologyRetriever:
                     "score_source": SCORE_SOURCE_FUSION,
                     "payload": entity.get("payload") or {},
                 }
+            )
+        if trace is not None:
+            trace.add_stage(
+                "final",
+                top_k=top_k,
+                threshold=score_threshold,
+                returned=len(records),
+                kept=kept,
+                dropped_threshold=dropped_threshold,
+                dropped_top_k=dropped_top_k,
             )
         return records
 
@@ -388,47 +422,10 @@ def _get_ontology_retriever():
     return _ontology_retriever
 
 
-def _validate_element_type(element_type: str | None) -> None:
-    """校验单个元素类型参数是否在已入库类型内。
-
-    Args:
-        element_type: 元素类型；None 表示不做类型过滤。
-    Returns:
-        None。
-    Raises:
-        ValueError: 未入库（含拼错）时抛出，消息列出已入库可选类型。
-    """
-    if element_type is None:
-        return
-    if element_type not in ontology_config.INDEXED_ELEMENT_TYPES:
-        raise ValueError(
-            f"element_type={element_type!r} 未入库，可选："
-            f"{list(ontology_config.INDEXED_ELEMENT_TYPES)}"
-        )
-
-
-def _validate_project_id(project_id: str | None) -> None:
-    """校验项目过滤参数是否在已配置项目内。
-
-    Args:
-        project_id: 项目 ID；None 表示不指定项目（检索默认项目）。
-    Returns:
-        None。
-    Raises:
-        ValueError: 非法时抛出，消息列出已配置项目。
-    """
-    if project_id is None or project_id in ontology_config.PROJECT_IDS:
-        return
-    raise ValueError(
-        f"project_id={project_id!r} 不在本体配置项目内，"
-        f"可选：{ontology_config.PROJECT_IDS}"
-    )
-
-
 def search_ontology(
     query: str,
     top_k: int | None = None,
-    element_type: str | None = None,
+    element_type: str | list[str] | None = None,
     score_threshold: float = 0.0,
     include_disabled: bool = False,
     project_id: str | None = None,
@@ -438,7 +435,7 @@ def search_ontology(
     Args:
         query: 检索查询文本（去空白后送检索器）。
         top_k: 返回条数（钳制 1~MAX_TOP_K；None 取配置 ``RETRIEVAL_K``）。
-        element_type: 可选元素类型过滤（单值，须为已入库类型）。
+        element_type: 可选元素类型过滤（单值或列表，须为已入库类型）。
         score_threshold: 相关度阈值（钳制 0~1；0 视为不过滤）。
         include_disabled: 是否包含已停用元素。
         project_id: 可选目标项目（须在配置项目内）；None 检索默认项目。
@@ -451,22 +448,40 @@ def search_ontology(
     """
     if not query or not query.strip():
         raise ValueError("query 不能为空")
-    _validate_element_type(element_type)
-    _validate_project_id(project_id)
+    element_types = normalize_element_types(
+        element_type, ontology_config.INDEXED_ELEMENT_TYPES
+    )
+    validate_project_id(project_id, ontology_config.PROJECT_IDS)
     resolved_top_k = ontology_config.RETRIEVAL_K if top_k is None else int(top_k)
     final_top_k = min(max(resolved_top_k, 1), MAX_TOP_K)
     threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
-    records = _get_ontology_retriever().search(
-        query.strip(),
+    resolved_project_id = project_id or ontology_config.DEFAULT_PROJECT_ID
+    trace = start_trace(
+        query,
+        "ontology",
+        project_id=resolved_project_id,
         top_k=final_top_k,
-        element_types=[element_type] if element_type else None,
+        element_type=element_types,
         include_disabled=include_disabled,
-        score_threshold=threshold if threshold > 0 else None,
-        project_id=project_id,
+        score_threshold=threshold,
     )
-    return {
-        "model_id": project_id or ontology_config.DEFAULT_PROJECT_ID,
-        "query": query,
-        "count": len(records),
-        "elements": records,
-    }
+    try:
+        records = _get_ontology_retriever().search(
+            query.strip(),
+            top_k=final_top_k,
+            element_types=element_types,
+            include_disabled=include_disabled,
+            score_threshold=threshold if threshold > 0 else None,
+            project_id=project_id,
+        )
+        return {
+            "model_id": resolved_project_id,
+            "query": query,
+            "count": len(records),
+            "elements": records,
+        }
+    except Exception as exc:
+        trace.set_error(exc)
+        raise
+    finally:
+        finish_trace(trace)
