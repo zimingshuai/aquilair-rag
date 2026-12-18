@@ -174,7 +174,7 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 391 项通过；覆盖率门槛 75%（当前约 90%）。
+- 测试：`uv run pytest -q` 当前 393 项通过；覆盖率门槛 75%（当前约 90%）。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 巡检、pre-commit、Dockerfile / compose，CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus 端口可达 + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志。
 - 已知限制：
