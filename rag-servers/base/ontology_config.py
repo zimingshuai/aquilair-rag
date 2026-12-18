@@ -26,7 +26,7 @@ import re
 
 # DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
 # 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
-from base.config_constants import DEFAULT_CONFIG_PATH, VALID_METRIC_TYPES
+from base.config_constants import DEFAULT_CONFIG_PATH, DOTENV_PATH, VALID_METRIC_TYPES
 
 
 # ===========一、模块常量==========
@@ -263,6 +263,10 @@ class OntologyConfig:
 
 # ===========四、模块调试入口==========
 if __name__ == "__main__":
+    # 单独运行本入口时先加载 .env（服务进程由 base.config 加载），否则令牌会被误报为未配置。
+    from dotenv import load_dotenv
+
+    load_dotenv(DOTENV_PATH, override=False)
     # config：用于人工核对本段解析结果的本体配置实例。
     config = OntologyConfig()
     print("平台根地址:", config.PLATFORM_BASE_URL)
