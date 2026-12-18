@@ -1,0 +1,11 @@
+# 本地提交前快速门禁：只跑 ruff 静态检查；完整测试与覆盖率在 CI 执行。
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check (rag-servers)
+        entry: ruff check --config rag-servers/pyproject.toml rag-servers
+        language: python
+        additional_dependencies: ["ruff>=0.6"]
+        pass_filenames: false
+        files: ^rag-servers/.*\.py$

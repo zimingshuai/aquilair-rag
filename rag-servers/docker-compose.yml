@@ -1,0 +1,53 @@
+# rag-servers 本地/单机部署示例：API 与存储服务分离，Milvus/MinIO 按
+# References/RAG存储组件部署记录.md 部署并在 config.ini 中配置地址。
+services:
+  api:
+    build:
+      context: .
+      args:
+        UV_EXTRAS: "--extra semantic --extra eval"
+    env_file:
+      - .env
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./config.ini:/app/config.ini:ro
+      - ./logs:/app/logs
+      - ./nlp_bert_document-segmentation_chinese-base:/app/nlp_bert_document-segmentation_chinese-base:ro
+    restart: unless-stopped
+    command:
+      - uv
+      - run
+      - --no-sync
+      - uvicorn
+      - api.admin:admin_app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+      - --workers
+      - "1"
+
+  # 可选：30s 轮询同步入口。已知约束：轮询入口与 admin 触发式同步同时
+  # 处理同一 pending 文档时可能重复入库，生产建议只启用一种同步入口。
+  sync:
+    profiles: ["poller"]
+    build:
+      context: .
+      args:
+        UV_EXTRAS: "--extra semantic --extra eval"
+    env_file:
+      - .env
+    volumes:
+      - ./config.ini:/app/config.ini:ro
+      - ./logs:/app/logs
+      - ./nlp_bert_document-segmentation_chinese-base:/app/nlp_bert_document-segmentation_chinese-base:ro
+    restart: unless-stopped
+    command:
+      - uv
+      - run
+      - --no-sync
+      - python
+      - -m
+      - ingestion.sync_service
+      - --forever
