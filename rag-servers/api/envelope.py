@@ -48,7 +48,11 @@ def error(status_code: int, message: str) -> JSONResponse:
 
 
 # ===========二、Bearer 鉴权==========
-def auth_failure(authorization: str | None, admin_api_key: str) -> JSONResponse | None:
+def auth_failure(
+    authorization: str | None,
+    admin_api_key: str,
+    key_env: str = "RAG_ADMIN_API_KEY",
+) -> JSONResponse | None:
     """校验管理 Bearer 密钥；通过返回 ``None``，否则返回错误响应。
 
     服务端密钥为空时 fail-closed：全部请求 401，并在日志提示补配。密钥
@@ -56,7 +60,8 @@ def auth_failure(authorization: str | None, admin_api_key: str) -> JSONResponse 
 
     Args:
         authorization: 请求的 Authorization 头原文。
-        admin_api_key: 调用方模块持有的管理密钥（空串表示未配置）。
+        admin_api_key: 调用方模块持有的有效密钥（空串表示未配置）。
+        key_env: 服务端密钥为空时错误消息中提示的环境变量名。
     Returns:
         放行 ``None``；头格式非法或密钥不符/未配置返回 401 信封。
     """
@@ -68,9 +73,9 @@ def auth_failure(authorization: str | None, admin_api_key: str) -> JSONResponse 
         return error(401, 'Authorization 头必须为 "Bearer <ADMIN_API_KEY>" 格式')
     if not admin_api_key:
         logger.warning(
-            "====管理鉴权拒绝==: 服务端未配置 RAG_ADMIN_API_KEY（fail-closed）"
+            "====管理鉴权拒绝==: 服务端未配置 %s（fail-closed）", key_env
         )
-        return error(401, "服务端未配置 RAG_ADMIN_API_KEY，请在 .env 补配后重启")
+        return error(401, f"服务端未配置 {key_env}，请在 .env 补配后重启")
     if not hmac.compare_digest(token.encode("utf-8"), admin_api_key.encode("utf-8")):
         return error(401, "鉴权失败")
     return None

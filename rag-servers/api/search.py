@@ -13,7 +13,7 @@ count, records}`` 与本体 ``{model_id, query, count, elements}``；参数非�
 
 from collections.abc import Callable
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,7 @@ from api.envelope import error, ok
 from base.create_logger import logger
 from retrieval import knowledge as knowledge_query_service
 from retrieval import ontology as ontology_query_service
+from retrieval.trace import get_last_trace_id
 
 
 # ===========一、请求模型==========
@@ -77,20 +78,22 @@ class OntologySearchRequest(BaseModel):
 
 
 # ===========二、路由装配与端点==========
-def create_search_router(require_admin: Callable[[], None]) -> APIRouter:
-    """构建 HTTP 检索路由并统一挂载管理鉴权依赖。
+def create_search_router(require_search: Callable[[], None]) -> APIRouter:
+    """构建 HTTP 检索路由并统一挂载检索鉴权依赖。
 
     Args:
-        require_admin: 管理鉴权 FastAPI 依赖（来自 ``api.admin``）。
+        require_search: 检索鉴权 FastAPI 依赖（来自 ``api.admin``；优先校验
+            ``RAG_SEARCH_API_KEY``，未配置时兼容回退管理密钥）。
     Returns:
         已挂两个检索端点的路由器（由 ``create_admin_app`` 装配进应用）。
     """
     # router：全部端点统一携带鉴权依赖的管理路由器。
-    router = APIRouter(dependencies=[Depends(require_admin)])
+    router = APIRouter(dependencies=[Depends(require_search)])
 
     @router.post("/api/search/knowledge", response_model=None)
     def search_knowledge_endpoint(
         payload: KnowledgeSearchRequest,
+        response: Response,
     ) -> dict | JSONResponse:
         """文档库检索：调用共享检索服务并返回统一信封。
 
@@ -117,11 +120,15 @@ def create_search_router(require_admin: Callable[[], None]) -> APIRouter:
                 payload.doc_id,
             )
             return error(500, "文档库检索失败，请检查服务日志")
+        trace_id = get_last_trace_id()
+        if trace_id:
+            response.headers["X-Retrieval-Trace-ID"] = trace_id
         return ok(result)
 
     @router.post("/api/search/ontology", response_model=None)
     def search_ontology_endpoint(
         payload: OntologySearchRequest,
+        response: Response,
     ) -> dict | JSONResponse:
         """本体语义检索：调用共享检索服务并返回统一信封。
 
@@ -149,6 +156,9 @@ def create_search_router(require_admin: Callable[[], None]) -> APIRouter:
                 payload.element_type,
             )
             return error(500, "本体检索失败，请检查服务日志")
+        trace_id = get_last_trace_id()
+        if trace_id:
+            response.headers["X-Retrieval-Trace-ID"] = trace_id
         return ok(result)
 
     return router

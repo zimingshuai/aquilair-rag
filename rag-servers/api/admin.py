@@ -48,8 +48,6 @@
 
 import asyncio
 import os
-import shutil
-import tempfile
 import threading
 from contextlib import asynccontextmanager
 
@@ -75,11 +73,15 @@ from api.envelope import (
     error,
     ok,
 )
+from api.health import create_health_router
+from api.middleware import RequestContextMiddleware, SearchRateLimitMiddleware
 from api.ontology import create_ontology_router
 from api.search import create_search_router
 from api.system import create_system_router
+from api.uploads import UploadTooLargeError, save_upload_to_temp
 from base.config import Config
-from base.create_logger import logger
+from base.create_logger import bind_request_id, get_request_id, logger
+from base.metrics import observe_job
 from ingestion.sync_service import sync_service
 from vector_store.collections import vector_store
 from rag_evaluate import EvalRequest, get_evaluation, start_evaluation
@@ -93,6 +95,8 @@ from ingestion.minio_client import minio_client
 config = Config()
 # ADMIN_API_KEY：管理 Bearer 密钥快照；为空时进入 fail-closed 状态。
 ADMIN_API_KEY = config.ADMIN_API_KEY
+# SEARCH_API_KEY：检索端点只读 Bearer 密钥快照；为空时回退 ADMIN_API_KEY。
+SEARCH_API_KEY = config.SEARCH_API_KEY
 # REINDEX_ETAG：reindex 端点写入 document.etag 的哨兵值。真实指纹是
 # MinIO ETag（md5 十六进制）或 "size:last_modified" 组合，不会与它相同；
 # 同步链路发现「指纹不符」即对该文档走清库重建（§5.4），从而以零改动
@@ -152,6 +156,28 @@ def _require_admin(
         raise AdminAuthError(failure)
 
 
+def _require_search(
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """FastAPI 依赖：校验检索端点只读密钥，失败抛 ``AdminAuthError``。
+
+    有效密钥在调用时读取本模块全局变量：``SEARCH_API_KEY`` 非空时只用它，
+    为空时兼容回退 ``ADMIN_API_KEY``（既有部署无需立刻改调用方）。
+
+    Args:
+        authorization: 请求的 Authorization 头原文。
+    Returns:
+        None（放行）。
+    Raises:
+        AdminAuthError: 头格式非法或密钥不符/未配置时抛出。
+    """
+    effective_key = SEARCH_API_KEY or ADMIN_API_KEY
+    key_env = "RAG_SEARCH_API_KEY" if SEARCH_API_KEY else "RAG_ADMIN_API_KEY"
+    failure = auth_failure(authorization, effective_key, key_env)
+    if failure is not None:
+        raise AdminAuthError(failure)
+
+
 def _find_document(kb_id: str, doc_id: str) -> dict | None:
     """按知识库定位单个文档账本记录。
 
@@ -181,13 +207,17 @@ def _trigger_sync(knowledge_id: str) -> bool:
     """
     if not _SYNC_LOCK.acquire(blocking=False):
         return False
+    request_id = get_request_id()
 
     def _run() -> None:
         """执行同步并在结束时释放互斥锁。"""
+        bind_request_id(request_id)
         try:
             counters = sync_service.sync_once(knowledge_id)
+            observe_job("sync", "success")
             logger.info("====触发式同步完成==: %s -> %s", knowledge_id, counters)
         except Exception:
+            observe_job("sync", "error")
             logger.exception("====触发式同步失败==: %s", knowledge_id)
         finally:
             _SYNC_LOCK.release()
@@ -197,8 +227,7 @@ def _trigger_sync(knowledge_id: str) -> bool:
 
 
 # ===========四、路由定义==========
-# router：公开路由（健康检查）；secure_router：/api/* 管理路由，统一鉴权。
-router = APIRouter()
+# secure_router：/api/* 管理路由，统一鉴权；公开健康检查路由在 api.health。
 secure_router = APIRouter(dependencies=[Depends(_require_admin)])
 
 
@@ -261,24 +290,25 @@ def upload_document(
     # suffix：保留扩展名——临时文件与账本 file_type 都依赖它选加载器。
     suffix = os.path.splitext(filename)[1]
 
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
-        file.file.seek(0)
-        shutil.copyfileobj(file.file, tmp)
-    finally:
-        tmp.close()
+        tmp_path = save_upload_to_temp(
+            file.file, suffix, config.MAX_UPLOAD_MB * 1024 * 1024
+        )
+    except UploadTooLargeError as exc:
+        logger.warning("====上传超限拒绝==: %s/%s，原因: %s", kb_id, filename, exc)
+        return error(413, str(exc))
     try:
         #   1. 先落对象存储（源头事实）；失败则账本不产生任何痕迹
-        minio_client.put_object(tmp.name, object_key)
+        minio_client.put_object(tmp_path, object_key)
     except Exception:
         logger.exception("====文档对象上传失败==: %s", object_key)
         return error(500, "对象上传失败，请检查 MinIO 可用性")
     finally:
         try:
-            os.remove(tmp.name)
+            os.remove(tmp_path)
         except OSError as cleanup_exc:
             logger.warning(
-                "====上传临时文件清理失败==: %s，原因: %s", tmp.name, cleanup_exc
+                "====上传临时文件清理失败==: %s，原因: %s", tmp_path, cleanup_exc
             )
 
     try:
@@ -467,12 +497,6 @@ def get_evaluation_status(report_id: str) -> dict | JSONResponse:
     return ok(job)
 
 
-@router.get("/healthz")
-def healthz() -> dict:
-    """管理服务健康检查：进程存活即 200（公开，免鉴权）。"""
-    return ok({"status": "ok"})
-
-
 # ===========五、应用装配==========
 def _validation_error_handler(
     request: Request, exc: RequestValidationError
@@ -536,13 +560,18 @@ def create_admin_app() -> FastAPI:
         description="供应链知识库内部管理接口（设计文档 §8.2/§8.3）",
         lifespan=_lifespan,
     )
-    application.include_router(router)
+    application.add_middleware(
+        SearchRateLimitMiddleware,
+        limit_per_minute=config.SEARCH_RATE_LIMIT_PER_MINUTE,
+    )
+    application.add_middleware(RequestContextMiddleware)
+    application.include_router(create_health_router(_require_admin))
     application.include_router(secure_router)
     # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
     application.include_router(create_ontology_router(_require_admin))
     # 系统总览与检索路由：与本体路由并列，共用同一管理鉴权依赖。
     application.include_router(create_system_router(_require_admin))
-    application.include_router(create_search_router(_require_admin))
+    application.include_router(create_search_router(_require_search))
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     return application
