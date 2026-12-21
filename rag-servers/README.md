@@ -38,7 +38,7 @@ rag-servers/
 │   ├── ontology_config.py      # [ontology] 段配置实现
 │   ├── api_keys.py             # 按调用方 API Key 配置解析与鉴权上下文
 │   ├── metrics.py              # Prometheus 指标（HTTP 请求与耗时、后台作业计数）
-│   └── create_logger.py        # 日志（日志行带请求标识）
+│   └── create_logger.py        # 日志（按日期目录分文件 app/access/audit，带请求标识）
 ├── ingestion/                  # ① 数据入库：本体平台工作区模型 → 检索单元 → Milvus
 │   └── ontology/
 │       ├── metadata_client.py  #   本体平台工作区模型接口客户端（按项目 ID 拉取）
@@ -64,7 +64,7 @@ rag-servers/
 │   ├── hybrid_search.py        # 混合检索请求构造、融合器与分数归一化
 │   ├── ontology.py             # 本体检索编排与共享查询服务（search_ontology）
 │   ├── validation.py           # 本体检索参数校验（元素类型、项目 ID）
-│   └── trace.py                # 检索过程 trace（各阶段耗时、候选与淘汰名单）
+│   └── trace.py                # 检索过程 trace（阶段耗时、候选/淘汰名单、分路召回明细）
 └── api/                        # ④ 服务接口
     ├── admin.py                # 应用装配、管理鉴权依赖与启动入口
     ├── envelope.py             # 统一信封与管理 Bearer 鉴权判定
@@ -119,7 +119,8 @@ rag-servers/
 | --- | --- |
 | `fusion_strategy` | `rrf`（默认，倒数排名融合）或 `weighted`（加权分数融合） |
 | `dense_weight` / `sparse_weight` / `rrf_k` | 仅对应策略生效；默认 1.0 / 0.7 / 60 |
-| `trace_file` | 检索过程 trace 的 JSONL 追加文件（相对项目根）；留空只写应用日志 |
+| `trace_file` | 检索过程 trace JSONL 的基文件（相对项目根；实际按日写入其目录下 `YYYY-MM-DD/<文件名>`）；留空只写应用日志摘要 |
+| `trace_path_details` | 是否采集分路（稠密/稀疏）召回明细写入 trace；默认 `true`（额外两路单路检索，约 +10~20ms） |
 
 ### 4) 服务与凭据（`[app]` 段与 `.env`）
 
@@ -131,6 +132,30 @@ rag-servers/
 | 限流缺省值 | `config.ini` → `[app] search_rate_limit_per_minute` | 每个 Key 每分钟请求上限；0 = 关闭 |
 | 向量密钥回退 | `.env` → `RAG_ARK_API_KEY` | `RAG_EMBEDDING_API_KEY` 留空时使用 |
 | 本体平台令牌 | `.env` → `RAG_METADATA_API_TOKEN` | 同步本体时使用 |
+
+### 5) 日志布局与观测（`base/create_logger.py`，`[logger]` 段）
+
+服务同时输出终端与文件：终端 stdout 实时显示业务与审计日志（默认 INFO+，`console_level` 可调；access 只落文件）；文件按**本地日期目录 + 类别**分文件，避免全部堆在单一文件里：
+
+| 参数 | 改哪里 | 说明 |
+| --- | --- | --- |
+| 日志根目录 | `config.ini` → `[logger] log_dir` | 默认 `logs`；实际路径 `<log_dir>/YYYY-MM-DD/` |
+| 终端级别 | `config.ini` → `[logger] console_level` | `DEBUG/INFO/WARNING/ERROR/CRITICAL`，默认 `INFO`；终端只显示 app + audit |
+| 文件级别 | `config.ini` → `[logger] file_level` | 默认 `DEBUG`（app.log / access.log / audit.log 共用） |
+| 日期目录保留 | `config.ini` → `[logger] retention_days` | 默认 `14` 天；`0` = 永久保留；清理只针对 `YYYY-MM-DD` 目录 |
+| trace 文件 | `config.ini` → `[retrieval] trace_file` | 基文件；实际写 `<其目录>/YYYY-MM-DD/retrieval_trace.jsonl` |
+
+每日目录内容：
+
+```
+logs/2026-12-21/
+├── app.log               # 业务与系统日志（DEBUG+，事件名用 ==== 定界，带 [request_id]）
+├── access.log            # HTTP 访问日志（每请求一行，含 request_id / route / status / duration_ms）
+├── audit.log             # /api 写操作审计日志（不记请求体与密钥）
+└── retrieval_trace.jsonl # 检索过程 trace（每次检索一行 JSON，含分路召回明细）
+```
+
+旧版单文件 `logs/app.log` 与 `logs/retrieval_trace.jsonl` 已停用（不再写入，历史文件可手工归档/删除）。
 
 ## /v1 查询接口（`api/v1*.py`，供 MCP 封装方对接）
 
@@ -157,24 +182,24 @@ rag-servers/
 
 ### 检索过程 trace（`retrieval/trace.py`）
 
-每次检索生成 16 位 `trace_id`，输出一行 `retrieval_trace {json}` 应用日志，并按 `[retrieval] trace_file` 追加 JSONL。响应体以 `trace_ids` 返回本次检索的 trace 标识。
+每次检索生成 16 位 `trace_id`，结束时向应用日志写一行摘要（`====检索完成==: trace_id=...`），并按 `[retrieval] trace_file` 追加一行 JSONL 到 `logs/YYYY-MM-DD/retrieval_trace.jsonl`（按本地日期分目录，日期目录随 `[logger] retention_days` 清理）。响应体以 `trace_ids` 返回本次检索的 trace 标识。
 
 | 字段 | 含义 |
 | --- | --- |
 | `trace_id` / `request_id` / `kind` | 检索 trace 标识、HTTP 请求标识（非 HTTP 调用为 `-`）、固定为 `ontology` |
 | `query` / `filters` | 查询文本（截断 200 字符）与入口参数（项目、top_k、阈值等） |
 | `stages.encode` | 查询编码耗时、稠密向量维度、稀疏非零项数 |
-| `stages.search` | 混合检索耗时、集合名、召回上限、融合命中的 `{id, raw_score}` |
+| `stages.search` | 混合检索耗时、集合名、召回上限、融合命中的 `{id, raw_score}`；`paths` 为分路召回明细（dense / sparse 各自按排名排列的 `{id, score}`，`trace_path_details=true` 时采集），`paths_elapsed_ms` 为分路采集耗时，`paths_error` 为采集失败摘要（失败不影响混合检索结果，记警告日志） |
 | `stages.final` | 归一化后保留与被 top_k 淘汰的元素主键与分数 |
 | `error` / `total_ms` | 检索失败时的异常摘要 / 全链路耗时 |
 
-trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvus 混合检索只返回融合结果，稠密 / 稀疏两路各自的召回明细不可得（详见 `../References/检索链路可溯源性评估.md`）。
+trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvus `hybrid_search` 只返回融合结果，分路明细由 `collect_path_hits` 额外执行两路单路 `search` 采集（默认开启，实测附加约 14ms P50）；后续加入 BM25 第三路时在 `collect_path_hits` 的 `path_specs` 扩展即可同步进入 trace 与评估报告。
 
 ## 当前状态
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 394 项通过；覆盖率门槛 75%（当前约 90%）。
+- 测试：`uv run pytest -q` 当前 407 项通过；覆盖率门槛 75%（当前约 90%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 6 项指标/数据集单测，见 `../eval/README.md`。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 巡检、pre-commit、Dockerfile / compose，CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus 端口可达 + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志。
 - 已知限制：
