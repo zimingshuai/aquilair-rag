@@ -6,7 +6,7 @@
 
 FakeStack 以 client/store/ledger/embedder/builder 五个角色注入
 ``OntologyIndexer``：各角色方法互异（fetch_workspace_model /
-ensure_collection / delete_stale / insert / get_model / replace_model /
+ensure_collection / delete_stale / upsert / get_model / replace_model /
 mark_failed / encode / ``__call__``），共享一份调用日志供序列断言。
 全部为进程内替身，不连接真实 Milvus / 向量服务 / 本体平台；
 地址与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
@@ -33,7 +33,7 @@ EXPECTED_INGEST_SEQUENCE = [
     "ensure_collection",
     "encode",
     "encode",
-    "insert",
+    "upsert",
     "delete_stale",
     "replace_model",
 ]
@@ -56,7 +56,7 @@ class FakeStack:
         client_error=None,
         ensure_error=None,
         delete_error=None,
-        insert_error=None,
+        upsert_error=None,
         get_error=None,
         replace_error=None,
         mark_error=None,
@@ -77,7 +77,7 @@ class FakeStack:
             client_error: fetch 预设异常。
             ensure_error: ensure_collection 预设异常。
             delete_error: delete_stale（清理旧行）预设异常。
-            insert_error: insert 预设异常。
+            upsert_error: upsert 预设异常。
             get_error: get_model 预设异常。
             replace_error: replace_model 预设异常。
             mark_error: mark_failed 预设异常（记录参数之后抛出）。
@@ -108,7 +108,7 @@ class FakeStack:
         self.client_error = client_error
         self.ensure_error = ensure_error
         self.delete_error = delete_error
-        self.insert_error = insert_error
+        self.upsert_error = upsert_error
         self.get_error = get_error
         self.replace_error = replace_error
         self.mark_error = mark_error
@@ -129,9 +129,9 @@ class FakeStack:
         self.ensured_project_ids = []  # ensure_collection 收到的项目 ID（按序）
         self.deleted_ids = []  # delete_stale 收到的项目 ID
         self.deleted_keep_ids = []  # delete_stale 最近一次保留的主键列表
-        self.inserted_project_ids = []  # insert 收到的项目 ID（按序）
-        self.inserted_rows = None  # 最近一次 insert 的行列表
-        self.inserted_batches = []  # 每轮 insert 的行列表副本（按序累积）
+        self.upserted_project_ids = []  # upsert 收到的项目 ID（按序）
+        self.upserted_rows = None  # 最近一次 upsert 的行列表
+        self.upserted_batches = []  # 每轮 upsert 的行列表副本（按序累积）
         self.replaced = []  # 账本替换模型行调用记录（每项为 model_row 副本）
         self.failed_args = []  # (model_id, platform_url, error_msg) 失败标记记录
         self.batches = []  # 每批送编码的文本列表
@@ -171,15 +171,15 @@ class FakeStack:
         if self.delete_error is not None:
             raise self.delete_error
 
-    def insert(self, project_id, rows):
-        """store 角色：写入该项目集合（记录项目 ID 与行副本）后按预设抛错。"""
-        self.call_log.append("insert")
-        self.inserted_project_ids.append(project_id)
-        self.inserted_rows = [dict(row) for row in rows]
-        # inserted_batches：每轮写入行的副本按序累积（多项目断言各项目行）。
-        self.inserted_batches.append([dict(row) for row in rows])
-        if self.insert_error is not None:
-            raise self.insert_error
+    def upsert(self, project_id, rows):
+        """store 角色：upsert 该项目集合（记录项目 ID 与行副本）后按预设抛错。"""
+        self.call_log.append("upsert")
+        self.upserted_project_ids.append(project_id)
+        self.upserted_rows = [dict(row) for row in rows]
+        # upserted_batches：每轮写入行的副本按序累积（多项目断言各项目行）。
+        self.upserted_batches.append([dict(row) for row in rows])
+        if self.upsert_error is not None:
+            raise self.upsert_error
         return len(rows)
 
     def get_model(self, model_id):

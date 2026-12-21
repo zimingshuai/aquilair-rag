@@ -7,7 +7,7 @@
 
 职责边界：本模块只保留数据源差异（集合名、字段规格、标量索引字段与
 日志契约）；``vector_store/collection.py`` 的 ``VectorCollection`` 是
-insert/delete/count/drop 的唯一实现。本体连接 ``[ontology]`` 独立
+upsert/delete/count/drop 的唯一实现。本体连接 ``[ontology]`` 独立
 database，不与其它库复用客户端。
 """
 
@@ -219,8 +219,8 @@ class OntologyStore:
         )
         return True
 
-    def insert(self, project_id: str, rows: list[dict]) -> int:
-        """批量写入本体元素行到指定项目的集合。
+    def upsert(self, project_id: str, rows: list[dict]) -> int:
+        """批量 upsert 本体元素行到指定项目的集合（同主键覆盖，不堆积物理重复版本）。
 
         Args:
             project_id: 本体项目 ID（定位该项目独立的元素集合）。
@@ -233,7 +233,7 @@ class OntologyStore:
         if not rows:
             return 0
         collection = self._collection_for(project_id)
-        written = collection.insert(rows)
+        written = collection.upsert(rows)
         self.logger.info(
             "====本体元素写入完成==: %s 条（集合 %s）",
             len(rows),

@@ -303,7 +303,7 @@ def ensure_collection(
 
 # ===========六、通用集合操作类==========
 class VectorCollection:
-    """Milvus 集合的统一行级操作封装（insert/delete/count/drop 唯一实现）。
+    """Milvus 集合的统一行级操作封装（upsert/delete/count/drop 唯一实现）。
 
     Input:
         client: 已连接的 ``MilvusClient`` 实例或测试替身。
@@ -358,17 +358,19 @@ class VectorCollection:
         """
         return bool(self._client.has_collection(self.collection_name))
 
-    def insert(self, rows: list[dict]) -> int:
-        """批量写入行并返回写入条数（空输入不调用客户端）。
+    def upsert(self, rows: list[dict]) -> int:
+        """批量 upsert 行（同主键覆盖，不堆积物理重复版本）并返回写入条数。
 
         Args:
-            rows: 待写入的字典行列表。
+            rows: 待写入的字典行列表（须含集合全部字段，同主键旧行被覆盖）。
         Returns:
-            写入行数；空列表返回 0。
+            写入行数；空列表返回 0 且不调用客户端。
+        Raises:
+            Exception: Milvus upsert 失败时透传客户端异常。
         """
         if not rows:
             return 0
-        self._client.insert(collection_name=self.collection_name, data=rows)
+        self._client.upsert(collection_name=self.collection_name, data=rows)
         return len(rows)
 
     def delete(self, expression: str) -> None:

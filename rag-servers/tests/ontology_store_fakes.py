@@ -116,7 +116,7 @@ class FakeMilvusClient:
         预设返回行。
     Return:
         以 ``created_collections`` / ``created_indexes`` / ``loaded`` /
-        ``inserted`` / ``deleted`` / ``queried`` 调用轨迹供断言。
+        ``upserted`` / ``deleted`` / ``queried`` 调用轨迹供断言。
     """
 
     def __init__(
@@ -146,7 +146,7 @@ class FakeMilvusClient:
         self.created_collections: list[dict] = []
         self.created_indexes: list[dict] = []
         self.loaded: list[str] = []
-        self.inserted: list[list[dict]] = []
+        self.upserted: list[list[dict]] = []
         self.deleted: list[str] = []
         self.dropped: list[str] = []
         self.query_rows = list(query_rows or [])
@@ -277,8 +277,8 @@ class FakeMilvusClient:
         """
         self.loaded.append(collection_name)
 
-    def insert(self, collection_name: str, data: list[dict]) -> dict:
-        """记录写入的行集合。
+    def upsert(self, collection_name: str, data: list[dict]) -> dict:
+        """记录 upsert 的行集合（不提供 ``insert``，调用旧写入方法会直接报错）。
 
         Args:
             collection_name: 集合名。
@@ -286,7 +286,7 @@ class FakeMilvusClient:
         Returns:
             MilvusClient 形状的写入结果（``ids`` 为主键列表）。
         """
-        self.inserted.append(list(data))
+        self.upserted.append(list(data))
         return {"ids": [row.get("id") for row in data]}
 
     def delete(self, collection_name: str, filter: str) -> dict:
