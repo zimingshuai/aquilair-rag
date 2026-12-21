@@ -1,4 +1,4 @@
-"""验证评估集 v1 的 schema、引用码与类别计数契约（不调用 LLM/检索服务）。"""
+"""验证评估集 v2 的 schema、引用码与类别计数契约（不调用 LLM/检索服务）。"""
 
 import json
 import sys
@@ -11,17 +11,24 @@ sys.path.insert(0, str(EVAL_DIR / "scripts"))
 from generate_dataset import CATEGORY_ORDER, load_corpus, validate_record
 
 
-def test_dataset_v1_valid_against_corpus() -> None:
-    """逐条校验 131 条记录的字段、ref_code、过滤条件与去重约束。"""
+def test_dataset_v2_valid_against_corpus_and_meta() -> None:
+    """逐条校验 v2 评估集记录的字段、ref_code、过滤条件、去重约束与 meta 计数一致。"""
     corpus = load_corpus(EVAL_DIR / "datasets" / "corpus.v1.json")
+    meta = json.loads(
+        (EVAL_DIR / "datasets" / "ontology_queries.v2.meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
     records = [
         json.loads(line)
-        for line in (EVAL_DIR / "datasets" / "ontology_queries.v1.jsonl")
+        for line in (EVAL_DIR / "datasets" / "ontology_queries.v2.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
         if line.strip()
     ]
-    assert len(records) == 131
+    assert meta["dataset_version"] == "v2"
+    assert len(records) == meta["counts"]["total"]
+    assert len(records) >= 100
     ids = [record["id"] for record in records]
     assert len(ids) == len(set(ids))
     for record in records:

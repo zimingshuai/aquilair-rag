@@ -2,8 +2,8 @@
 
 主要 Input：语料快照 ``eval/datasets/corpus.v1.json``、``eval/config.ini`` 的
 ``[llm]`` 配置与 ``eval/.env``（或环境变量）中的 ``EVAL_LLM_API_KEY``。
-主要 Output：``eval/datasets/ontology_queries.v1.jsonl``（评估集）与
-``eval/datasets/ontology_queries.v1.meta.json``（生成元信息）。
+主要 Output：``eval/datasets/ontology_queries.v2.jsonl``（评估集）与
+``eval/datasets/ontology_queries.v2.meta.json``（生成元信息）。
 
 设计：
 - 自然语言类查询（name / semantic / detail / filtered / disabled / multi）
@@ -36,8 +36,8 @@ from pathlib import Path
 EVAL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = EVAL_DIR / "config.ini"
 DEFAULT_CORPUS = EVAL_DIR / "datasets" / "corpus.v1.json"
-DEFAULT_OUTPUT = EVAL_DIR / "datasets" / "ontology_queries.v1.jsonl"
-DEFAULT_META = EVAL_DIR / "datasets" / "ontology_queries.v1.meta.json"
+DEFAULT_OUTPUT = EVAL_DIR / "datasets" / "ontology_queries.v2.jsonl"
+DEFAULT_META = EVAL_DIR / "datasets" / "ontology_queries.v2.meta.json"
 DEFAULT_ENV = EVAL_DIR / ".env"
 # PROMPT_VERSION：提示词版本（写入 meta，便于评估集迭代追溯）。
 PROMPT_VERSION = "v1"
@@ -183,13 +183,17 @@ class LLMClient:
         self.calls = 0
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> str:
-        """调用对话接口并返回助手正文文本（失败按次数重试）。"""
+        """按单轮 system + user 提示调用对话接口并返回助手正文文本。"""
+        return self.chat_messages([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ])
+
+    def chat_messages(self, messages: list[dict]) -> str:
+        """按给定消息列表调用对话接口并返回助手正文文本（失败按次数重试）。"""
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
@@ -314,6 +318,8 @@ SYSTEM_PROMPT = (
     "你是本体知识库检索评测集的出题助手。你只能根据给定的候选元素出题，"
     "不得虚构任何 ref_code。只输出严格 JSON 数组，不要输出 markdown 代码块"
     "或任何解释文字。查询使用简体中文，具体、自然，像真实业务用户会问的问题。"
+    "semantic 类别的 query 严禁逐字包含目标元素的完整 name（出现即判不合格），"
+    "必须改用业务场景、同义描述或部分关键词来指代。"
 )
 
 CATEGORY_INSTRUCTIONS = {
@@ -325,8 +331,9 @@ CATEGORY_INSTRUCTIONS = {
     ),
     "semantic": (
         "类别 semantic：为每个目标元素各生成 1 条自然语言业务问法，模拟业务同学"
-        "不知道元素名称时描述业务需求的提问（可结合描述、场景与近义词）。不要"
-        "直接复述完整元素名称，不要出现任何 refCode 或 code。输出 JSON 数组，每项"
+        "不知道元素名称时描述业务需求的提问（可结合描述、场景与近义词）。query 中"
+        "绝对不能逐字出现该元素的完整 name（校验会拒绝），请只用业务场景、同义描述"
+        "或部分关键词指代；也不要出现任何 refCode 或 code。输出 JSON 数组，每项"
         " {\"ref_code\": 原样引用码, \"query\": 查询}，覆盖全部目标元素。"
     ),
     "detail": (
@@ -349,8 +356,8 @@ CATEGORY_INSTRUCTIONS = {
     "multi": (
         "类别 multi：每个分组给出一组相关元素与主题。为每个分组生成 1 条自然语言"
         "业务查询，表达该主题需求，理想情况下应能一并召回组内这些相关元素；不要"
-        "出现 refCode。输出 JSON 数组，每项 {\"group_id\": 分组标识, \"query\": 查询}，"
-        "覆盖全部分组。"
+        "出现 refCode，也不要罗列两个及以上元素的完整名称（用主题与业务场景描述）。"
+        "输出 JSON 数组，每项 {\"group_id\": 分组标识, \"query\": 查询}，覆盖全部分组。"
     ),
 }
 
@@ -375,8 +382,12 @@ def call_batch(
         f"目标列表（JSON）：\n{json.dumps(target_payload, ensure_ascii=False, separators=(',', ':'))}"
     )
     last_error: Exception | None = None
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
     for attempt in range(3):
-        content = client.chat_json(SYSTEM_PROMPT, user_prompt)
+        content = client.chat_messages(messages)
         try:
             items = parse_json_array(content)
             results: dict[str, str] = {}
@@ -399,6 +410,17 @@ def call_batch(
             return results
         except Exception as exc:  # noqa: BLE001
             last_error = exc
+            # 把上一轮输出与校验失败原因回灌给模型，要求修正后重新完整输出。
+            messages = messages + [
+                {"role": "assistant", "content": content[:6000]},
+                {
+                    "role": "user",
+                    "content": (
+                        f"上一次输出未通过校验：{exc}。请重新输出完整的 JSON 数组"
+                        "（覆盖全部目标并修正问题项），不要输出任何解释文字。"
+                    ),
+                },
+            ]
             time.sleep(1.0)
     raise RuntimeError(
         f"类别 {category} LLM 生成校验失败（已重试 3 次）：{last_error}"
@@ -446,7 +468,9 @@ def generate_natural_language(
         if category == "semantic":
             target = target_map[ref_code]
             if target["name"] in query and len(target["name"]) >= 4:
-                raise ValueError("semantic 查询不得直接复述完整名称")
+                raise ValueError(
+                    f"{ref_code} 的 semantic 查询复述了完整名称：{query}"
+                )
         if category == "detail":
             target = target_map[ref_code]
             if query.strip() == target["name"]:
@@ -672,14 +696,18 @@ def build_multi_records(
     group_map = {group["group_id"]: group for group in groups}
 
     def validate_group(group_id: str, query: str) -> None:
-        """多期望 query 不得泄露 refCode 或完整元素名称。"""
+        """多期望 query 不得泄露 refCode，也不得罗列两个及以上完整元素名称。"""
         for element in project["by_ref"].values():
             if element["ref_code"] in query:
                 raise ValueError("query 泄露 refCode")
-        for ref_code in group_map[group_id]["ref_codes"]:
-            name = project["by_ref"][ref_code]["name"]
-            if len(name) >= 6 and name in query:
-                raise ValueError("multi 查询不应直接复述完整名称")
+        named = [
+            project["by_ref"][ref_code]["name"]
+            for ref_code in group_map[group_id]["ref_codes"]
+            if len(project["by_ref"][ref_code]["name"]) >= 6
+            and project["by_ref"][ref_code]["name"] in query
+        ]
+        if len(named) >= 2:
+            raise ValueError(f"{group_id} 的 multi 查询罗列了多个完整元素名称：{named}")
 
     answers = call_batch(
         client,
@@ -812,7 +840,7 @@ def write_outputs(records: list[dict], meta: dict, output: Path, meta_out: Path)
 
 def main() -> None:
     """解析参数、加载语料与 LLM 配置、生成并校验评估集。"""
-    parser = argparse.ArgumentParser(description="LLM 生成本体检索评估集 v1")
+    parser = argparse.ArgumentParser(description="LLM 生成本体检索评估集 v2")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
     parser.add_argument("--out", default=str(DEFAULT_OUTPUT))
@@ -845,7 +873,7 @@ def main() -> None:
     counts_by_category = Counter(record["category"] for record in records)
     counts_by_project = Counter(record["project_id"] for record in records)
     meta = {
-        "dataset_version": "v1",
+        "dataset_version": "v2",
         "generated_at": datetime.now(UTC).isoformat(),
         "generator": {
             "model": client.model,

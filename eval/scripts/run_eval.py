@@ -1,6 +1,6 @@
 """运行本体检索评估集：调用检索 HTTP 接口、计算确定性指标并输出报告。
 
-主要 Input：评估集 JSONL（``eval/datasets/ontology_queries.v1.jsonl``）、
+主要 Input：评估集 JSONL（``eval/datasets/ontology_queries.v2.jsonl``）、
 ``eval/config.ini`` 与 ``eval/.env``（或环境变量）中的 ``EVAL_SERVICE_API_KEY``、
 服务端按日写入的 trace JSONL（用于读取分路召回明细）。
 主要 Output：终端 Markdown 报告 + ``eval/reports/`` 下的 JSON / Markdown 报告；
@@ -32,7 +32,7 @@ from metrics import (
 )
 
 DEFAULT_CONFIG = EVAL_DIR / "config.ini"
-DEFAULT_DATASET = EVAL_DIR / "datasets" / "ontology_queries.v1.jsonl"
+DEFAULT_DATASET = EVAL_DIR / "datasets" / "ontology_queries.v2.jsonl"
 DEFAULT_CORPUS = EVAL_DIR / "datasets" / "corpus.v1.json"
 DEFAULT_REPORTS_DIR = EVAL_DIR / "reports"
 DEFAULT_ENV = EVAL_DIR / ".env"

@@ -1,15 +1,15 @@
 {
-  "dataset_version": "v1",
-  "generated_at": "2026-12-21T05:27:10.700985+00:00",
+  "dataset_version": "v2",
+  "generated_at": "2026-12-21T06:21:46.663941+00:00",
   "generator": {
-    "model": "doubao-seed-2-2-turbo-261215",
+    "model": "deepseek-v4-1-flash-261214",
     "temperature": 0.3,
     "seed": 20261221,
     "prompt_version": "v1",
     "llm_calls": 14,
     "llm_usage": {
-      "prompt_tokens": 13388,
-      "completion_tokens": 4671
+      "prompt_tokens": 12990,
+      "completion_tokens": 3781
     }
   },
   "corpus": {
