@@ -140,6 +140,7 @@ rag-servers/
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
 | 日志根目录 | `config.ini` → `[logger] log_dir` | 默认 `logs`；实际路径 `<log_dir>/YYYY-MM-DD/` |
+| 日志根目录覆盖 | 环境变量 `RAG_LOG_DIR`（或 `.env`） | 非空时覆盖 `[logger] log_dir`，检索 trace JSONL 一并迁到该目录（只保留文件名）；用于评估/临时服务与生产日志隔离；相对路径按项目根解析 |
 | 终端级别 | `config.ini` → `[logger] console_level` | `DEBUG/INFO/WARNING/ERROR/CRITICAL`，默认 `INFO`；终端只显示 app + audit |
 | 文件级别 | `config.ini` → `[logger] file_level` | 默认 `DEBUG`（app.log / access.log / audit.log 共用） |
 | 日期目录保留 | `config.ini` → `[logger] retention_days` | 默认 `14` 天；`0` = 永久保留；清理只针对 `YYYY-MM-DD` 目录 |
