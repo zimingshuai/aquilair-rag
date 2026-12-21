@@ -35,9 +35,8 @@ from pathlib import Path
 # ===========一、路径与生成配额==========
 EVAL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = EVAL_DIR / "config.ini"
-DEFAULT_CORPUS = EVAL_DIR / "datasets" / "corpus.v1.json"
-DEFAULT_OUTPUT = EVAL_DIR / "datasets" / "ontology_queries.v2.jsonl"
-DEFAULT_META = EVAL_DIR / "datasets" / "ontology_queries.v2.meta.json"
+DEFAULT_DATASETS_DIR = EVAL_DIR / "datasets"
+DEFAULT_CORPUS = DEFAULT_DATASETS_DIR / "corpus.v1.json"
 DEFAULT_ENV = EVAL_DIR / ".env"
 # PROMPT_VERSION：提示词版本（写入 meta，便于评估集迭代追溯）。
 PROMPT_VERSION = "v1"
@@ -843,8 +842,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="LLM 生成本体检索评估集 v2")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
-    parser.add_argument("--out", default=str(DEFAULT_OUTPUT))
-    parser.add_argument("--meta-out", default=str(DEFAULT_META))
+    parser.add_argument(
+        "--version", default="v2",
+        help="评估集版本号（决定默认输出文件名与 meta.dataset_version）",
+    )
+    parser.add_argument("--out", default=None, help="评估集 JSONL 输出路径（缺省按版本号命名）")
+    parser.add_argument("--meta-out", default=None, help="meta JSON 输出路径（缺省按版本号命名）")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument(
         "--validate-only", action="store_true",
@@ -854,7 +857,16 @@ def main() -> None:
     config_path = Path(args.config)
     load_dotenv(DEFAULT_ENV)
     corpus = load_corpus(Path(args.corpus))
-    out_path = Path(args.out)
+    out_path = (
+        Path(args.out)
+        if args.out
+        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.jsonl"
+    )
+    meta_out_path = (
+        Path(args.meta_out)
+        if args.meta_out
+        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.meta.json"
+    )
     if args.validate_only:
         records = [
             json.loads(line)
@@ -873,7 +885,7 @@ def main() -> None:
     counts_by_category = Counter(record["category"] for record in records)
     counts_by_project = Counter(record["project_id"] for record in records)
     meta = {
-        "dataset_version": "v2",
+        "dataset_version": args.version,
         "generated_at": datetime.now(UTC).isoformat(),
         "generator": {
             "model": client.model,
@@ -913,7 +925,7 @@ def main() -> None:
             },
         },
     }
-    write_outputs(records, meta, out_path, Path(args.meta_out))
+    write_outputs(records, meta, out_path, meta_out_path)
     print(
         f"生成完成：{len(records)} 条，类别分布 {dict(counts_by_category)}，"
         f"项目分布 {dict(counts_by_project)}，LLM 调用 {client.calls} 次"
