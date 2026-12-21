@@ -42,6 +42,9 @@ EMBEDDING_API_KEY_ENV = "RAG_EMBEDDING_API_KEY"
 ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 # API_KEYS_ENV：按调用方 API Key 配置（JSON 数组，/v1 查询接口鉴权）。
 API_KEYS_ENV = "RAG_API_KEYS"
+# LOG_DIR_ENV：日志根目录覆盖（非敏感；非空时覆盖 [logger] log_dir，检索 trace
+# JSONL 一并迁到该目录，用于评估/临时服务与生产日志隔离）。
+LOG_DIR_ENV = "RAG_LOG_DIR"
 
 # ===========一 A、枚举合法取值==========
 # VALID_FUSION_STRATEGIES：[retrieval] fusion_strategy 合法取值。
@@ -80,7 +83,12 @@ class Config:
         #   1. 日志配置
         # LOG_DIR：日志根目录的绝对路径；运行期按本地日期在其下建
         # YYYY-MM-DD/ 子目录存放 app.log / access.log / audit.log。
-        log_dir = self.cf.get("logger", "log_dir", fallback="logs").strip()
+        # log_dir_override：环境变量 RAG_LOG_DIR 非空时覆盖 [logger] log_dir
+        # （相对路径仍按项目根解析）；未设置或为空白时取配置值。
+        log_dir_override = os.getenv(LOG_DIR_ENV, "").strip()
+        log_dir = log_dir_override or self.cf.get(
+            "logger", "log_dir", fallback="logs"
+        ).strip()
         self.LOG_DIR = os.path.join(PROJECT_ROOT, log_dir)
         # CONSOLE_LEVEL / FILE_LEVEL：终端输出级别与文件输出级别（大写）。
         self.CONSOLE_LEVEL = (
@@ -151,11 +159,17 @@ class Config:
         )
         # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 基文件（绝对路径）；
         # 实际写入 <其所在目录>/YYYY-MM-DD/<其文件名>；留空时只写应用日志
-        # 中的检索摘要行。
+        # 中的检索摘要行。日志根目录被 RAG_LOG_DIR 覆盖时，trace JSONL 一并
+        # 迁到该目录（只保留配置的文件名）。
         trace_file = self.cf.get("retrieval", "trace_file", fallback="").strip()
-        self.RETRIEVAL_TRACE_FILE = (
-            os.path.join(PROJECT_ROOT, trace_file) if trace_file else ""
-        )
+        if not trace_file:
+            self.RETRIEVAL_TRACE_FILE = ""
+        elif log_dir_override:
+            self.RETRIEVAL_TRACE_FILE = os.path.join(
+                self.LOG_DIR, os.path.basename(trace_file)
+            )
+        else:
+            self.RETRIEVAL_TRACE_FILE = os.path.join(PROJECT_ROOT, trace_file)
         # TRACE_PATH_DETAILS：是否采集分路（稠密/稀疏）召回明细写入 trace；
         # 开启时额外执行两路单路检索（少量附加延迟）。
         raw_path_details = (
