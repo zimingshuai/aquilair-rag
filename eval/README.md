@@ -14,10 +14,12 @@ eval/
 ├── README.md                        # 本文件：评估集设计、运行方式、基线、可观测性怎么看
 ├── METRICS.md                       # 指标说明与判读指南（每个指标的含义/算法/怎么算/好坏怎么判）
 ├── datasets/
-│   ├── corpus.v1.json               # 语料快照（115 个元素：ref_code/类型/名称/描述/关键详情）
+│   ├── corpus.v1.json               # 语料快照 v1（评估集 v2 绑定的历史快照，115 个元素）
+│   ├── corpus.v2.json               # 语料快照 v2（export_corpus.py 从 Milvus 只读导出，内容与 v1 一致）
 │   ├── ontology_queries.v2.jsonl    # 评估集 v2（131 条查询）
 │   └── ontology_queries.v2.meta.json# 生成元信息（模型/用量/类别统计/schema 说明）
 ├── scripts/
+│   ├── export_corpus.py             # 从 Milvus 同步后的元素集合只读导出语料快照（需 rag-servers .venv）
 │   ├── generate_dataset.py          # 用 LLM 生成评估集（自然语言类）+ 确定性构造（边界类）
 │   ├── run_eval.py                  # 调用检索接口、计算指标、输出 Markdown + JSON 报告
 │   ├── metrics.py                   # 指标纯函数（无第三方依赖，可单测）
@@ -40,7 +42,7 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 - **自然语言类**用火山方舟 `deepseek-v4-1-flash-261214`（temperature 0.3、关闭深度思考、固定抽样种子 20261221）按目标元素生成；校验不通过的输出会连同失败原因回灌给模型重试（最多 3 次），仍失败直接报错退出，不静默少生成。
 - **编码类与边界类**按规则确定性构造：随机码/编码不能交给 LLM 改写，禁止项用例必须可控。
 - 每条记录都可离线复验：`generate_dataset.py --validate-only`（ref_code 存在于对应项目、期望元素满足 `filters`、非 isolation/constraint 必须有期望、同类 query 不重复、query 不泄露 refCode）。
-- 语料快照 `corpus.v1.json` 导出自 Milvus `aquilair_data_rag` 两个项目元素集合（账本修订号 31 / 0，115 个元素，其中 5 个停用）。
+- 语料快照由 `export_corpus.py` 从 **Milvus 同步后的元素集合**只读导出（见下文「语料快照导出」）；评估集 v2 绑定 `corpus.v1.json`，当前 `corpus.v2.json` 内容与 v1 完全一致（115 元素，其中 5 个停用，账本修订号 31 / 0）。
 
 ### 记录格式（JSONL，一行一条）
 
@@ -81,7 +83,24 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 # 仓库根目录执行；会调用付费 LLM 接口
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --validate-only
+# 用新语料快照生成下一版评估集（--version 决定输出文件名与 meta.dataset_version）
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --corpus eval\datasets\corpus.v2.json --version v3
 ```
+
+### 语料快照导出（`export_corpus.py`）
+
+语料快照必须来自 **Milvus 同步后的元素集合**，而不是直接调本体平台接口：评估对比的就是“实际入库并被检索的数据”，平台模型与索引不同步时从平台导出会造成评估假象。
+
+```powershell
+# 只读导出 corpus.v<版本>.json（默认 v2）；文件已存在时需加 --force 才会覆盖
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\export_corpus.py --version v2
+```
+
+- 读取 `rag-servers/config.ini` 的 `[milvus] host/port` 与 `[ontology] database_name / project_ids / collection_prefix / ledger_collection_name`；集合名复用服务侧 `vector_store.schemas.project_collection_name`（单一来源，不另写一份规则）。
+- 只读：`filter=""` + `offset` 分页（默认每页 500）+ `consistency_level="Strong"`；不取向量字段，不写 Milvus。
+- 输出字段与 `corpus.v1.json` 完全一致：`meta{corpus_version, exported_at, source, projects, element_count}` + `projects[项目ID]{collection, ledger{status, revision, element_count, synced_at}, elements[{ref_code, element_type, name, enabled, code, description, details}]}`（按类型 + 引用码排序）。
+- 需用 `rag-servers/.venv` 运行（依赖 pymilvus）；其余脚本仍是纯标准库。
+- 旧快照保留：`corpus.v1.json` 继续给历史评估集 v2 用；新快照用于后续评估集版本（生成时用 `--corpus` 指定）。
 
 ## 指标（详见 [METRICS.md](METRICS.md)）
 
