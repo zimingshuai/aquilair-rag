@@ -2,21 +2,27 @@
 
 独立于 `rag-servers` 运行时的离线评估目录（只依赖 Python 3.12 标准库，不向服务引入任何依赖，也不进入服务进程）。通过 HTTP 黑盒调用 `POST /v1/retrieval/search`，并用服务端按日写入的 trace JSONL 补齐分路召回明细。
 
+- 指标逐个含义、算法与判读方法见 [METRICS.md](METRICS.md)
+- 单次检索「到底发生了什么」怎么看见 [可观测性：怎么看、怎么用](#可观测性怎么看怎么用)
+
 ## 目录
 
 ```
 eval/
 ├── config.ini                       # 评估配置：服务地址、top_k、trace 目录、LLM 模型参数（不含密钥）
 ├── .env.example                     # 环境变量模板；真实值写 eval/.env（已 gitignore）
+├── README.md                        # 本文件：评估集设计、运行方式、基线、可观测性怎么看
+├── METRICS.md                       # 指标说明与判读指南（每个指标的含义/算法/怎么算/好坏怎么判）
 ├── datasets/
 │   ├── corpus.v1.json               # 语料快照（115 个元素：ref_code/类型/名称/描述/关键详情）
-│   ├── ontology_queries.v1.jsonl    # 评估集 v1（131 条查询）
-│   └── ontology_queries.v1.meta.json# 生成元信息（模型/用量/类别统计/schema 说明）
+│   ├── ontology_queries.v2.jsonl    # 评估集 v2（131 条查询）
+│   └── ontology_queries.v2.meta.json# 生成元信息（模型/用量/类别统计/schema 说明）
 ├── scripts/
 │   ├── generate_dataset.py          # 用 LLM 生成评估集（自然语言类）+ 确定性构造（边界类）
 │   ├── run_eval.py                  # 调用检索接口、计算指标、输出 Markdown + JSON 报告
-│   └── metrics.py                   # 指标纯函数（无第三方依赖，可单测）
-├── tests/test_metrics.py            # 指标口径单测
+│   ├── metrics.py                   # 指标纯函数（无第三方依赖，可单测）
+│   └── show_trace.py                # 只读查看某次/最近 N 次检索 trace（含各分路名次标注）
+├── tests/                           # 指标口径、评估集契约、trace 查看工具的单测
 └── reports/                         # 评估报告输出目录（gitignore）
 ```
 
@@ -27,66 +33,69 @@ EVAL_LLM_API_KEY=<火山方舟对话模型 API Key，仅生成评估集用>
 EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEYS 时填 RAG_ADMIN_API_KEY>
 ```
 
-## 评估集设计（v1，131 条）
+## 评估集设计（v2，131 条）
 
-评估集由两类方式构造：自然语言类用 LLM（`doubao-seed-2-2-turbo-261215`，temperature 0.3，固定抽样种子 20261221，关闭深度思考）生成；精确编码类与边界类按规则确定性构造，避免随机码被 LLM 改写并保证约束类用例可控。
+### 生成方式
 
-每条记录格式（JSONL，一行一条）：
+- **自然语言类**用火山方舟 `deepseek-v4-1-flash-261214`（temperature 0.3、关闭深度思考、固定抽样种子 20261221）按目标元素生成；校验不通过的输出会连同失败原因回灌给模型重试（最多 3 次），仍失败直接报错退出，不静默少生成。
+- **编码类与边界类**按规则确定性构造：随机码/编码不能交给 LLM 改写，禁止项用例必须可控。
+- 每条记录都可离线复验：`generate_dataset.py --validate-only`（ref_code 存在于对应项目、期望元素满足 `filters`、非 isolation/constraint 必须有期望、同类 query 不重复、query 不泄露 refCode）。
+- 语料快照 `corpus.v1.json` 导出自 Milvus `aquilair_data_rag` 两个项目元素集合（账本修订号 31 / 0，115 个元素，其中 5 个停用）。
+
+### 记录格式（JSONL，一行一条）
 
 ```json
-{"id":"q001","project_id":"<项目ID>","category":"semantic","query":"...",
- "expected_ref_codes":["RULE_..."],"acceptable_ref_codes":[],
+{"id":"q078","project_id":"01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f","category":"multi",
+ "query":"新品上市时，如何基于参考品首月实销和每周销量占比拆分预测销售需求，并计算参考品上市实际均店销量？",
+ "expected_ref_codes":["FUNC_CD1C3C1DDC8B463B","FUNC_084A60B46A8B4AAC","ACT_6E61A7E64CE94975","RULE_79C04626501E4DDD"],
+ "acceptable_ref_codes":["ACT_502B690D1BE54BE5","ACT_EB6D25A545BB4DAF","FUNC_A99A392ADA3F48C5","RULE_29E6502F572E408A"],
  "filters":{"element_types":null,"include_disabled":false},
- "forbidden_ref_codes":[],"notes":"target=RULE_..."}
+ "forbidden_ref_codes":[],"notes":"topic=参考品"}
 ```
 
-- `expected_ref_codes`：必须命中的元素（权重 2）；多条表示一个查询应召回多个相关元素
-- `acceptable_ref_codes`：可接受的相关元素（权重 1，常见于同名跨类型或同主题相关项）
+- `expected_ref_codes`：必须命中的元素（多条 = 一个查询应召回多个相关元素）
+- `acceptable_ref_codes`：可接受的相关元素（同名跨类型、同主题其它元素；NDCG 里权重低于 expected）
 - `filters`：请求 `/v1/retrieval/search` 时透传的过滤条件
-- `forbidden_ref_codes`：不得出现在返回结果中的元素（跨项目隔离、类型过滤、停用排除校验）
+- `forbidden_ref_codes`：不得出现在返回结果里的元素（跨项目隔离、类型过滤、停用排除的校验）
 
-| 类别 | 数量 | 生成方式 | 考察点 |
-| --- | --- | --- | --- |
-| `name` 业务名称直问 | 24 | LLM | 带完整业务名称的问法（名称含同名时全部列为 expected） |
-| `semantic` 自然语言语义问法 | 31 | LLM | 不复述完整名称，口语化描述业务需求 |
-| `detail` 定义细节问法 | 22 | LLM | 公式/输出属性/步骤/入口函数/参数/策略等细节 |
-| `multi` 多期望查询 | 7 | 关键词聚类 + LLM 写 query | 一个查询期望召回 2~4 个相关元素（Recall/NDCG） |
-| `refcode` 完整引用码 | 13 | 确定性 | query = refCode |
-| `code` 编码/入口名/引用码子串 | 13 | 确定性 | 元素 code、函数入口名、refCode 末 8 位（为 BM25 词法路预留） |
-| `filtered` 类型过滤 | 6 | LLM + 过滤条件 | `filters.element_types` 生效且过滤范围内命中 |
-| `disabled` 含停用元素 | 3 | LLM + `include_disabled=true` | 停用元素可被显式检索 |
-| `isolation` 跨项目隔离 | 8 | 确定性 | 用另一项目的元素名称/refCode 查本项目，`forbidden` 不得被召回 |
-| `constraint` 边界约束 | 4 | 确定性 | 过滤类型/停用排除的禁止项不得出现在结果中 |
+### 类别、示例数据与设计意图
 
-项目分布：项目 `01a19ac6-…`（105 元素，100 启用/5 停用）101 条；项目 `01a1b05c-…`（10 元素）30 条。生成与校验细节：
+| 类别 | 数量 | 生成方式 | 示例数据（评估集 v2 真实记录，已省略 project_id） | 考察点与为什么这样设计 |
+| --- | --- | --- | --- | --- |
+| `name` 名称直问 | 24 | LLM | query=`【无计算规则方案】计算批次库存供应优先级 的触发规则是什么？`；expected=`[RULE_18245BA0739E4C83]` | 用户直接报业务名称。考察名称/同义表述能否稳定命中；同名元素（rule/action/function 同名）全部列入 expected，避免把“同名歧义”算成错误 |
+| `semantic` 自然语言语义问法 | 31 | LLM | query=`从物料在仓库存出发，跨采购计划和供需分配两跳做一对多汇总，这个决策规则怎么配？`；expected=`[RULE_0BE126975FFD43EFA6142114]` | 用户不知道元素名称、只描述业务需求。考察向量语义检索的主战场；校验时禁止逐字包含元素完整名称，保证它和 `name` 类不重叠 |
+| `detail` 定义细节问法 | 22 | LLM | query=`创建上市风险项动作需要传入哪些参数？它执行的是哪种数据操作？`；expected=`[ACT_502B690D1BE54BE5]` | 问的是元素定义内部细节（参数、步骤、公式、入口函数、策略、数值）。用来检验 `search_text` 模板是否把数字/布尔/键名/引用带进了编码文本——这类问题只有定义细节进了向量才查得到 |
+| `multi` 多期望查询 | 7 | 关键词聚类 + LLM 写 query | query=`新品上市时，如何基于参考品首月实销和每周销量占比拆分预测销售需求，并计算参考品上市实际均店销量？`；expected=4 个（2 函数 + 1 动作 + 1 规则）；acceptable=4 个同主题元素 | 一个业务问题需要多条规则/动作/函数。考察 Recall@K / FullRecall@K / NDCG 能否把一组相关元素一起送上来；单期望查询测不出这个问题 |
+| `refcode` 完整引用码 | 13 | 确定性 | query=`ACT_1BD33C955C8D436D`；expected=`[ACT_1BD33C955C8D436D]` | 用户拿着平台给的引用码来查。向量检索对随机码不敏感，这个类别专门把“精确编码查询”单独量出来，是后续 BM25 词法路的核心验收指标 |
+| `code` 编码/入口名/引用码子串 | 13 | 确定性 | query=`action_19015c13`；expected=`[ACT_B2B9620033D040C3]`（元素 code / 函数入口名 / refCode 末 8 位，要求项目内唯一） | 用户只记得部分编码或函数入口名。覆盖面比完整 refCode 更贴近实际排查场景，同样为 BM25/字符 n-gram 方案预留 |
+| `filtered` 类型过滤 | 6 | LLM 写 query + 确定性过滤条件 | query=`如何按采购周期编号批量模拟下发采购计划？多个周期编号怎么拼接传入？`；expected=`[ACT_FB4CFDF037B14F6C]`；filters=`{"element_types":["action"]}` | 调用方会带 `filters.element_types`。考察过滤条件生效且过滤范围内仍能命中（过滤后候选变少，排序更容易出错） |
+| `disabled` 含停用元素 | 3 | LLM 写 query + `include_disabled=true` | query=`如何根据历史销量重新计算并更新参考品的季节系数？`；expected=`[ACT_A8F6AEFC5B2D4BCF]`；filters=`{"include_disabled":true}` | 默认检索会过滤停用元素。考察显式打开开关后能否召回停用元素 |
+| `isolation` 跨项目隔离 | 8 | 确定性 | query=`FUNC_B6BED2F32B474BB3`（另一项目的元素）；project=项目 1；expected=`[]`；forbidden=`[FUNC_B6BED2F32B474BB3]` | 每个项目一个独立集合。用别的项目的元素名/refCode 查本项目，绝不能召回它——验证物理隔离没有被破坏 |
+| `constraint` 过滤/停用边界 | 4 | 确定性 | query=`【待处理】计算.采购订单.最晚发货日期`（一个 rule）；filters=`{"element_types":["action","function"]}`；expected=`[]`；forbidden=`[RULE_17C6D16FC78444BC]` | 边界正确性：被类型过滤掉的元素、默认排除的停用元素不得出现在结果里。这不是“质量”而是“正确性”，任何非 0 都先修服务 |
 
-- 每条记录用 `generate_dataset.py --validate-only` 可离线复验：ref_code 存在于对应项目、期望元素满足 `filters`、非 isolation/constraint 记录必须有期望、同类 query 不重复、query 不泄露 refCode。
-- LLM 结果解析失败/缺项/违规时自动重试（最多 3 次），仍失败则报错退出，不静默少生成。
-- 语料快照 `corpus.v1.json` 导出自 Milvus `aquilair_data_rag` 两个项目元素集合（账本修订号 31 / 0，115 元素）。
+项目分布：项目 `01a19ac6-…`（105 元素，100 启用 / 5 停用）101 条；项目 `01a1b05c-…`（10 元素）30 条。
 
-重新生成评估集（会调用付费 LLM 接口）：
+### 重新生成与校验
 
 ```powershell
-# 在仓库根目录执行
+# 仓库根目录执行；会调用付费 LLM 接口
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --validate-only
 ```
 
-## 指标定义
+## 指标（详见 [METRICS.md](METRICS.md)）
 
-按用户关注维度对应的确定性指标（无需 LLM 裁判；相关集合 = `expected ∪ acceptable`，NDCG 对 expected 给增益 2、acceptable 给增益 1）：
+| 维度 | 指标 |
+| --- | --- |
+| ① 排名相关性 | MRR@10、NDCG@K、MAP@K、Hit@1 / Accuracy@1 |
+| ② 上下文检索 | Hit@K、Recall@K、FullRecall@K |
+| ③ 平衡性 | Precision@K、噪声率@K、平均返回条数、平均上下文 payload 字节、每相关命中 payload 字节（本体元素不可切分，检索范围旋钮是 top_k / 过滤 / 阈值） |
+| ④ 准确率与召回率 | Precision@K、Recall@K、Accuracy@1 |
+| 分路召回 | 各分路 Hit@1 / Hit@K / Recall@K / MRR@10 / 独占命中率@K |
+| 边界与稳定性 | forbidden 泄漏率、过滤违规数、跨项目违规数、错误率、空结果率 |
+| 延迟 | 客户端总延迟 / 服务端总耗时 / 编码 / 混合检索 / 分路采集的均值与 P50、P95、P99 |
 
-| 维度 | 指标 | 含义 |
-| --- | --- | --- |
-| ① 排名相关性 | **MRR@10**、**NDCG@K**、**MAP@K**、**Hit@1 / Accuracy@1** | 相关结果是否排在前面（首位正确率、名次折扣增益） |
-| ② 上下文检索 | **Recall@K**、**Hit@K**、**FullRecall@K** | 是否抓全相关上下文（多期望时全命中率） |
-| ③ 平衡性 | **Precision@K**、**噪声率@K（1-Precision）**、**平均返回条数**、**平均上下文 payload 字节**、**每相关命中 payload 字节** | 返回结果中相关占比与上下文成本；本体元素每元素一个完整单元、不切分（无 chunk size 可调），检索范围旋钮是 `top_k` / `recall_ratio` / 过滤 / 阈值，因此用精度、噪声占比和 payload 体积衡量平衡性 |
-| ④ 准确率与召回率 | **Precision@K**（准确率）、**Recall@K**（召回率）、**Accuracy@1** | 精度与召回 |
-| 额外：分路召回 | 各路 **Hit@1 / Hit@K / Recall@K / MRR@10 / 独占命中率@K** | 从 trace 读取 dense / sparse 单路明细，判断各路贡献与独占命中 |
-| 额外：边界约束 | `forbidden` 泄漏率（应 0）、过滤违规数（应 0）、跨项目违规数（应 0）、错误率、空结果率 | 项目隔离、类型过滤、停用排除的正确性 |
-| 额外：延迟与阶段 | 客户端总延迟 / trace 总耗时 / 编码 / 混合检索 / 分路采集的 P50、P95、P99、均值 | 检索性能与观测开销 |
-
-> `top_k=5` 时 Precision@5 的分母固定为 5；单期望查询天然有 4/5 无关名额，因此 Precision@5 低是 top_k 设置的直接反映，改 `top_k` 或加阈值时观察 Precision/噪声率与 Recall/Hit 的权衡。
+判读原则：**没有绝对阈值**——和基线报告比（`--baseline` 打印 delta，变化 > 0.01 标为退化），并分类别横向看；`Precision@5` 在单期望查询下理论上限就是 0.2，它反映的是 `top_k` 设得比期望结果多多少，而不是“准确率差”。
 
 ## 运行评估
 
@@ -94,50 +103,122 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 
 ```powershell
 cd D:\documents\elitesland-workspace\aquilair-rag
-# 1) 指标口径单测（无需服务）
+# 1) 单测（无需服务）
 .\rag-servers\.venv\Scripts\python.exe -m pytest -q eval\tests
 # 2) 完整评估（131 条，真实 embedding 调用，约 1~2 分钟）
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py
 # 3) 与基线报告对比（打印 delta 与退化指标）
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --baseline eval\reports\report-<时间>.json
-# 4) 冒烟（只跑前 N 条）与只读 trace 对照
+# 4) 冒烟（只跑前 N 条）/ 不读 trace
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --limit 5 --no-trace
 ```
 
-- 报告输出到 `eval/reports/report-<时间>.json` 与 `.md`（目录已 gitignore），终端同时打印 Markdown 摘要。
+- 报告输出到 `eval/reports/report-<时间>.json` 与 `.md`（目录已 gitignore），终端同时打印 Markdown 摘要；`details` 里逐条记录了返回的 top 引用码与命中情况。
 - runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `../rag-servers/logs`）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
 - 有查询请求失败（网络/HTTP 错误）时 runner 以退出码 1 结束并打印警告。
 
-## 基线结果（2026-12-21，评估集 v1，131 条，top_k=5，模板版 search_text）
+## 基线结果（2026-12-21，评估集 v2，131 条，top_k=5，模板版 search_text）
 
 | 指标 | 数值 |
 | --- | --- |
-| Hit@1 / Accuracy@1 | 0.8403 |
+| Hit@1 / Accuracy@1 | 0.8319 |
 | Hit@K (@5) | 0.9328 |
-| Precision@K (@5) | 0.2303 |
-| Recall@K (@5) | 0.9111 |
-| FullRecall@K (@5) | 0.9076 |
-| MRR@10 | 0.8824 |
-| NDCG@K (@5) | 0.8825 |
-| MAP@K (@5) | 0.8655 |
-| 噪声率@K | 0.7697 |
-| 平均上下文 payload 字节 | 9888.2 |
-| 每相关命中 payload 字节 | 8589.0 |
+| Precision@K (@5) | 0.2286 |
+| Recall@K (@5) | 0.9083 |
+| FullRecall@K (@5) | 0.8908 |
+| MRR@10 | 0.8782 |
+| NDCG@K (@5) | 0.8778 |
+| MAP@K (@5) | 0.8582 |
+| 噪声率@K | 0.7714 |
+| 平均上下文 payload 字节 | 9885.3 |
+| 每相关命中 payload 字节 | 8649.7 |
 
-分类别：`name` Hit@1 0.917 / Hit@5 1.000；`semantic` 0.935 / 1.000；`detail` 0.955 / 1.000；`multi` 1.000 / 1.000（Recall@5 0.632，因 acceptable 扩大相关集合）；`refcode` 0.385 / 0.615；`code` 0.538 / 0.769；`filtered`、`disabled` 均为 1.000 / 1.000。
+分类别（Hit@1 / Hit@5）：`name` 0.958 / 1.000、`semantic` 0.935 / 1.000、`detail` 0.955 / 1.000、`multi` 0.857 / 1.000（Recall@5 0.585、**FullRecall@5 0.286**）、`filtered` 1.000 / 1.000、`disabled` 0.667 / 1.000、**`refcode` 0.385 / 0.615、`code` 0.538 / 0.769**。
 
-分路：dense Hit@1 0.849 / Hit@5 0.933 / Recall@5 0.914 / 独占命中率 0.050；sparse Hit@1 0.807 / Hit@5 0.908 / Recall@5 0.881 / 独占命中率 0.025。
+分路：dense Hit@1 0.857 / Hit@5 0.933 / Recall@5 0.912 / 独占命中率 0.059；sparse Hit@1 0.781 / Hit@5 0.899 / Recall@5 0.867 / 独占命中率 0.025。
 
-边界：错误 0、空结果 0、forbidden 泄漏 0/12、过滤违规 0、跨项目违规 0。延迟（客户端）：P50 380.3ms / P95 646.4ms / P99 943.2ms；其中编码 P50 339.2ms、混合检索 P50 15.1ms、分路明细采集 P50 14.0ms。
+边界：错误 0、空结果 0、forbidden 泄漏 0/12、过滤违规 0、跨项目违规 0。延迟（客户端）：P50 313.7ms / P95 443.5ms / P99 541.6ms；其中编码 P50 271.0ms、混合检索 P50 12.6ms、分路明细采集 P50 13.3ms。
 
-**基线解读**：自然语言/名称/细节类命中率高（Hit@5 基本 1.0）；完整引用码（refcode）与编码子串（code）明显偏弱（Hit@1 0.385 / 0.538），这是后续加入 BM25 三路召回最直接的收益切入点。
+**基线解读**：自然语言/名称/细节类命中率高（Hit@5 基本 1.0）；完整引用码与编码子串明显偏弱（Hit@1 0.385 / 0.538），这是后续加入 BM25 三路召回最直接的收益切入点。`multi` 每条期望 4 个元素：Hit@5=1.0 说明至少命中一条，但 FullRecall@5 只有 0.286，说明四条全到齐的情况少——上下文完整性不足，调大 `top_k` / `recall_ratio` 或做多查询扩展时应重点看这个指标。
 
-## 与可观测性的衔接
+## 可观测性：怎么看、怎么用
 
-- 服务端每次检索写一行 JSONL trace：`rag-servers/logs/YYYY-MM-DD/retrieval_trace.jsonl`（按本地日期分目录，保留天数由 `[logger] retention_days` 清理）。
-- trace 的 `stages.search` 在原有 `elapsed_ms / collection / limit / returned / hits` 之外新增：
-  - `paths`：`{"dense": [{"id","score"}, ...], "sparse": [...]}`，各路自有排名与原始分（`trace_path_details=true` 时采集，默认开启）；
-  - `paths_elapsed_ms`：分路明细采集耗时（实测 P50 约 14ms）；
-  - `paths_error`：分路明细采集失败时的错误摘要（失败不影响混合检索结果本身，会记警告日志）。
-- 评估 runner 正是用 `stages.search.paths` 计算分路 Hit/Recall/MRR/独占命中率；后续加入 BM25 路后扩展 `collect_path_hits` 的 `path_specs` 即可自动出现在 trace 与评估报告里。
-- 终端实时观测（stdout，默认 INFO+：业务与审计日志）与持久文件见 `rag-servers/README.md` 的「日志布局」；旧版单文件 `rag-servers/logs/app.log` 与 `logs/retrieval_trace.jsonl` 为历史遗留，不再写入，可手工归档/删除。
+一次检索的观测信息分布在三个地方，分工不同：
+
+| 位置 | 能看到什么 | 怎么用 |
+| --- | --- | --- |
+| **终端（服务进程 stdout）** | 业务与审计日志，默认 INFO+，事件名用 `====…==` 定界；每条检索有两行：`====本体检索完成==: query=…，召回 15 → 返回 5 条` 和 `====检索完成==: trace_id=…，kind=ontology，耗时 … ms` | 实时盯运行状态；拿到 `trace_id` 去查完整 trace |
+| **日志文件** `rag-servers/logs/YYYY-MM-DD/` | `app.log`（业务/系统全量 DEBUG+）、`access.log`（每请求一行，含 request_id/route/status/耗时）、`audit.log`（`/api` 写操作）、`retrieval_trace.jsonl`（每次检索一行结构化 trace，**含分路召回明细**） | 事后排查、离线分析、评估报告的输入 |
+| **HTTP 响应** `/v1/retrieval/search` | 响应体 `request_id`、`trace_ids`、`results[].score / score_source / citation / metadata`（`ref_code`、`element_type`、`enabled`、`model_id`），响应头 `X-Request-ID` | 调用方关联日志与结果；**响应体里没有分路召回明细**（避免把内部过程和体积塞进对外契约），要看分路必须用 `trace_ids` 去 trace 文件查 |
+
+### 看某一次检索的完整过程（含各路召回）
+
+```powershell
+cd D:\documents\elitesland-workspace\aquilair-rag
+# 从响应体或终端日志里拿到 trace_id 后：
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --trace-id <trace_id>
+# 没有 trace_id 时看最近 3 条（或 --last 10 / --date 2026-12-21）：
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --last 3
+# 原始 JSON：
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --trace-id <trace_id> --json
+```
+
+`show_trace.py` 是只读工具，输出形如：
+
+```
+trace_id=… request_id=… kind=ontology started_at=… total_ms=…
+query  : 物料在仓库存的库存金额怎么计算
+filters: {"project_id": "…", "top_k": 5}
+[encode] elapsed_ms=… dense_dim=1024 sparse_nonzero=…
+[search] collection=elements_… limit=15 returned=15 elapsed_ms=… paths_elapsed_ms=… paths_error=None
+  融合命中（raw_score 为融合分；右侧标注该元素在各分路的名次，- 表示该路未召回）：
+    1. 01a19ac6-…:rule:RULE_64AD…  raw_score=0.0327  dense#1 sparse#2
+    2. …
+  dense 分路明细（score 为该路原始相似度）：
+    1. …  score=0.6937
+  sparse 分路明细（score 为该路原始相似度）：
+    1. …  score=0.5123
+[final] top_k=5 threshold=None returned=5 dropped_threshold=0 dropped_top_k=10
+```
+
+不想用脚本也可以直接 `Select-String <trace_id> rag-servers\logs\<日期>\retrieval_trace.jsonl`。
+
+### trace 里每段是什么意思
+
+| 字段 | 含义 |
+| --- | --- |
+| `query` / `filters` | 查询文本（截断 200 字符）与入口参数（项目、top_k、阈值、元素类型过滤等） |
+| `stages.encode` | 查询编码耗时、稠密维度、稀疏非零项数；失败时带 `error` |
+| `stages.search` | 集合名、召回上限 `limit`（= top_k × recall_ratio）、融合命中的 `{id, raw_score}`；`paths` 为分路召回明细（dense / sparse 各自按名次排的 `{id, score}`），`paths_elapsed_ms` 为采集耗时，`paths_error` 为采集失败摘要 |
+| `stages.final` | 归一化后保留、阈值淘汰、top_k 淘汰的元素主键与分数 |
+| `error` / `total_ms` | 整次检索失败摘要 / 全链路耗时 |
+
+分路明细由 `collect_path_hits` 额外执行两路单路 `search` 采集（`[retrieval] trace_path_details=true`，默认开启，实测附加约 14ms P50）；采集失败只记 `paths_error` + 警告日志，不影响混合检索返回。
+
+### 日志目录与保留
+
+- `logs/YYYY-MM-DD/` 按**本地日期 + 类别**分文件：`app.log`、`access.log`、`audit.log`、`retrieval_trace.jsonl`；跨天自动切换，过期日期目录按 `[logger] retention_days`（默认 14，`0`=永久）自动清理。
+- 终端只显示业务与审计日志（`[logger] console_level`，默认 INFO）；access 只落文件，避免刷屏。
+- 旧版单文件 `logs/app.log`、`logs/retrieval_trace.jsonl` 不再写入，历史文件可手工归档/删除。
+- HTTP 级指标（请求数、状态码、耗时直方图、后台作业）在 `GET /metrics`（管理鉴权）；检索质量与分路分析看 trace + 评估报告。
+
+> 服务进程需要**重启**才会加载新的日志布局与分路 trace 代码；未重启时评估 runner 读不到 `paths`，报告里分路指标会显示不可用。
+
+## 是否需要 LLM Judge
+
+**当前不需要，主指标全部是确定性计算**：
+
+- 本服务只做检索、不生成答案，评估对象是「返回的元素列表」，可以直接用 refCode 标注算 Hit/Recall/Precision/MRR/NDCG/MAP，结果可复现、零成本、可做门禁。
+- RAGAS / DeepEval 那些依赖答案的指标（Faithfulness、Answer Relevancy、Answer Correctness）属于下游智能体的答案评估，应放在调用方侧，不进本服务运行时。
+
+**如果以后要引入 LLM Judge，只建议两个离线、限定的用途**（不是发布门禁）：
+
+1. **评估集质检**：让裁判判断生成的 query 是否“像真实业务问题、是否有歧义、能否从给定元素回答”，用于筛选/修订评估集，一次性离线跑，结果写回数据集版本。
+2. **无标准答案的开放查询**：当出现 refCode 无法穷举期望的查询（例如下游自由提问）时，对 top-K 候选做“相关性分级（0/1/2）”再算 NDCG，作为参考指标。
+
+真要接的话遵守三条：离线脚本里跑（不进服务）、按 `(query, element)` 缓存结果、永远和确定性指标并列展示而不是单独作为门禁。
+
+## 与服务代码的衔接
+
+- 后续加入 BM25 第三路时，在 `retrieval/hybrid_search.py` 的 `collect_path_hits` 的 `path_specs` 里加一路即可，trace 与评估报告会自动多出 `bm25` 分路列。
+- 检索侧任何改动（search_text、融合参数、阈值、过滤、召回量）都建议先跑 `run_eval.py --baseline <上次报告>`，重点看 `Hit@K` 不退化、`refcode`/`code` 是否提升、Precision/噪声率与上下文体积的权衡。

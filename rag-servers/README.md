@@ -195,6 +195,8 @@ logs/2026-12-21/
 
 trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvus `hybrid_search` 只返回融合结果，分路明细由 `collect_path_hits` 额外执行两路单路 `search` 采集（默认开启，实测附加约 14ms P50）；后续加入 BM25 第三路时在 `collect_path_hits` 的 `path_specs` 扩展即可同步进入 trace 与评估报告。
 
+**怎么看**：终端会打印摘要行 `====检索完成==: trace_id=…`；响应体只带 `trace_ids` / `request_id`（响应头 `X-Request-ID`），**分路明细不在响应体里**。用 trace_id 到 `logs/YYYY-MM-DD/retrieval_trace.jsonl` 查，或用只读工具 `python ../eval/scripts/show_trace.py --trace-id <id>`（`--last N` 看最近几条，会标出每条融合命中在各分路的名次）；评估报告（`../eval/README.md`）按 trace 自动汇总分路指标。
+
 ## 当前状态
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
