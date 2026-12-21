@@ -23,7 +23,8 @@ eval/
 │   ├── generate_dataset.py          # 用 LLM 生成评估集（自然语言类）+ 确定性构造（边界类）
 │   ├── run_eval.py                  # 调用检索接口、计算指标、输出 Markdown + JSON 报告
 │   ├── metrics.py                   # 指标纯函数（无第三方依赖，可单测）
-│   └── show_trace.py                # 只读查看某次/最近 N 次检索 trace（含各分路名次标注）
+│   ├── show_trace.py                # 只读查看某次/最近 N 次检索 trace（含各分路名次标注）
+│   └── start_eval_service.ps1       # 起评估实例（端口 9609 + RAG_LOG_DIR 日志隔离）
 ├── tests/                           # 指标口径、评估集契约、trace 查看工具的单测
 └── reports/                         # 评估报告输出目录（gitignore）
 ```
@@ -118,13 +119,18 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 
 ## 运行评估
 
-先确保检索服务已用最新代码启动（默认 8001；`eval/config.ini` 的 `base_url` 可改）：
+评估默认指向**评估实例**（端口 9609，日志隔离到 `eval/reports/logs`），8001 生产服务的日志不会被评估查询污染。评估实例只需起一次，保持运行即可。
 
 ```powershell
+# 终端 A（一次性，保持运行）：起评估实例（9609 + 独立日志目录）
+cd D:\documents\elitesland-workspace\aquilair-rag
+.\eval\scripts\start_eval_service.ps1          # 可选参数：-Port 9609 -LogDir <绝对路径>
+
+# 终端 B：跑评估
 cd D:\documents\elitesland-workspace\aquilair-rag
 # 1) 单测（无需服务）
 .\rag-servers\.venv\Scripts\python.exe -m pytest -q eval\tests
-# 2) 完整评估（131 条，真实 embedding 调用，约 1~2 分钟）
+# 2) 完整评估（131 条，真实 embedding 调用，约 1~2 分钟；默认即指向 9609）
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py
 # 3) 与基线报告对比（打印 delta 与退化指标）
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --baseline eval\reports\report-<时间>.json
@@ -132,24 +138,11 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --limit 5 --no-trace
 ```
 
+- `start_eval_service.ps1`：先设置环境变量 `RAG_LOG_DIR`（必须在进程启动前设置），再用 `rag-servers\.venv` 起 `uvicorn api.admin:admin_app --port 9609`；评估实例与生产共用同一个 Milvus 与向量服务，只做检索/条目读取，不调 `/api/ontology/sync` 就不会写库。脚本以 UTF-8 BOM 保存，Windows PowerShell 5.1 与 PowerShell 7 都能正确解析其中的中文。
 - 报告输出到 `eval/reports/report-<时间>.json` 与 `.md`（目录已 gitignore），终端同时打印 Markdown 摘要；`details` 里逐条记录了返回的 top 引用码与命中情况。
-- runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `../rag-servers/logs`，可用 `--trace-dir` 覆盖）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
+- runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `reports/logs`，即评估实例的日志目录；`--trace-dir` 可覆盖，相对路径按当前目录解析）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
 - 有查询请求失败（网络/HTTP 错误）时 runner 以退出码 1 结束并打印警告。
-
-### 隔离评估日志（可选，避免污染生产日志）
-
-直接对 8001 生产服务跑评估时，评估产生的 trace 会写进生产当日日志。想让评估日志独立，可以起一个临时服务并用环境变量 `RAG_LOG_DIR` 覆盖日志根目录（trace JSONL 一并迁过去），再让 runner 指过去：
-
-```powershell
-# 终端 A：临时服务（独立端口 + 独立日志目录；RAG_LOG_DIR 必须在启动前设置）
-$env:RAG_LOG_DIR = "D:\documents\elitesland-workspace\aquilair-rag\eval\reports\logs"
-cd D:\documents\elitesland-workspace\aquilair-rag\rag-servers
-.\.venv\Scripts\python.exe -m uvicorn api.admin:admin_app --host 127.0.0.1 --port 8002
-
-# 终端 B：评估指向临时服务与它的日志目录
-cd D:\documents\elitesland-workspace\aquilair-rag
-.\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --base-url http://127.0.0.1:8002 --trace-dir eval\reports\logs
-```
+- 要评估 8001 生产服务：`--base-url http://127.0.0.1:8001 --trace-dir ../rag-servers/logs`（注意评估产生的 trace 会写进生产当日日志）。
 
 ## 基线结果（2026-12-21，评估集 v2，131 条，top_k=5，模板版 search_text）
 
@@ -189,10 +182,12 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 
 ```powershell
 cd D:\documents\elitesland-workspace\aquilair-rag
-# 从响应体或终端日志里拿到 trace_id 后：
+# 默认读生产日志 rag-servers\logs；从响应体或终端日志里拿到 trace_id 后：
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --trace-id <trace_id>
 # 没有 trace_id 时看最近 3 条（或 --last 10 / --date 2026-12-21）：
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --last 3
+# 看评估实例（9609）的 trace：把日志目录指到 eval\reports\logs
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --trace-dir eval\reports\logs --last 3
 # 原始 JSON：
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\show_trace.py --trace-id <trace_id> --json
 ```
