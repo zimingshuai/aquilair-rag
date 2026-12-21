@@ -14,7 +14,7 @@ from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
-from retrieval.hybrid_search import execute_hybrid_search
+from retrieval.hybrid_search import collect_path_hits, execute_hybrid_search
 from retrieval.trace import current_trace
 from vector_store.embedding_client import embedding_client
 
@@ -57,6 +57,8 @@ class RetrievalService:
         dense_weight: 稠密向量融合权重；缺省取 ``[retrieval]`` 配置。
         sparse_weight: 稀疏向量融合权重；缺省取 ``[retrieval]`` 配置。
         rrf_k: RRF 平滑常数；缺省取 ``[retrieval]`` 配置。
+        trace_path_details: 是否采集分路召回明细写入 trace；缺省取
+            ``[retrieval] trace_path_details``。
     Return:
         提供 ``retrieve(...)``：编码查询并执行混合检索，返回融合排序命中。
     """
@@ -68,6 +70,7 @@ class RetrievalService:
         dense_weight: float | None = None,
         sparse_weight: float | None = None,
         rrf_k: int | None = None,
+        trace_path_details: bool | None = None,
     ) -> None:
         """装配编码客户端与融合参数（缺省值取自全局 ``[retrieval]`` 配置）。
 
@@ -77,6 +80,8 @@ class RetrievalService:
             dense_weight: 稠密向量权重；None 时取配置 ``DENSE_WEIGHT``。
             sparse_weight: 稀疏向量权重；None 时取配置 ``SPARSE_WEIGHT``。
             rrf_k: RRF 平滑常数；None 时取配置 ``RRF_K``。
+            trace_path_details: 是否采集分路召回明细；None 时取配置
+                ``TRACE_PATH_DETAILS``。
         Returns:
             None。
         """
@@ -96,6 +101,12 @@ class RetrievalService:
             sparse_weight if sparse_weight is not None else conf.SPARSE_WEIGHT
         )
         self.rrf_k = rrf_k if rrf_k is not None else conf.RRF_K
+        # trace_path_details：是否在 trace 中记录稠密/稀疏分路召回明细。
+        self.trace_path_details = (
+            trace_path_details
+            if trace_path_details is not None
+            else conf.TRACE_PATH_DETAILS
+        )
 
     def retrieve(
         self,
@@ -157,18 +168,38 @@ class RetrievalService:
             sparse_weight=self.sparse_weight,
             rrf_k=self.rrf_k,
         )
-        if trace is not None:
-            trace.add_stage(
-                "search",
-                elapsed_ms=round((time.perf_counter() - search_started) * 1000, 3),
-                collection=target.collection_name,
-                limit=limit,
-                returned=len(hits),
-                hits=[
-                    {"id": hit.get("id"), "raw_score": hit.get("score")}
-                    for hit in hits
-                ],
+        search_stage = {
+            "elapsed_ms": round((time.perf_counter() - search_started) * 1000, 3),
+            "collection": target.collection_name,
+            "limit": limit,
+            "returned": len(hits),
+            "hits": [
+                {"id": hit.get("id"), "raw_score": hit.get("score")}
+                for hit in hits
+            ],
+        }
+        if trace is not None and self.trace_path_details:
+            path_started = time.perf_counter()
+            try:
+                search_stage["paths"] = collect_path_hits(
+                    client=target.client,
+                    collection_name=target.collection_name,
+                    dense_vec=dense_vectors[0],
+                    sparse_vec=sparse_vectors[0],
+                    limit=limit,
+                    expr=expr,
+                    metric_type=target.metric_type,
+                )
+            except Exception as exc:
+                # 分路明细是观测补充：采集失败不影响已完成的混合检索结果，
+                # 失败原因写入 trace 的 paths_error 并记警告日志（不静默）。
+                search_stage["paths_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                self.logger.warning("====分路召回明细采集失败==: %s", exc)
+            search_stage["paths_elapsed_ms"] = round(
+                (time.perf_counter() - path_started) * 1000, 3
             )
+        if trace is not None:
+            trace.add_stage("search", **search_stage)
         return hits
 
 

@@ -1,7 +1,8 @@
 """ASGI 中间件：请求标识、访问/审计日志与 HTTP 指标。
 
 主要 Input：进入管理应用的 ASGI HTTP 请求。
-主要 Output：响应头 ``X-Request-ID``、访问与审计日志行、Prometheus HTTP 指标。
+主要 Output：响应头 ``X-Request-ID``、访问与审计日志行（按分类分别写入
+访问/审计日志文件）、Prometheus HTTP 指标。
 """
 
 import re
@@ -9,6 +10,8 @@ import time
 import uuid
 
 from base.create_logger import (
+    LOG_CATEGORY_ACCESS,
+    LOG_CATEGORY_AUDIT,
     bind_request_id,
     logger,
     reset_request_id,
@@ -101,6 +104,7 @@ class RequestContextMiddleware:
                 status,
                 duration * 1000,
                 client_host,
+                extra={"log_category": LOG_CATEGORY_ACCESS},
             )
             # 写操作审计日志：只记录管理接口的写请求，不记录请求体与密钥。
             if method in MUTATING_METHODS and str(scope.get("path", "")).startswith(
@@ -113,5 +117,6 @@ class RequestContextMiddleware:
                     status,
                     duration * 1000,
                     client_host,
+                    extra={"log_category": LOG_CATEGORY_AUDIT},
                 )
             reset_request_id(token)

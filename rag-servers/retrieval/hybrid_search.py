@@ -141,6 +141,57 @@ def execute_hybrid_search(
     return hits
 
 
+def collect_path_hits(
+    client,
+    collection_name: str,
+    dense_vec: list[float],
+    sparse_vec: dict[int, float],
+    limit: int,
+    expr: str | None,
+    metric_type: str,
+) -> dict[str, list[dict]]:
+    """分别执行稠密/稀疏单路检索，返回各路召回明细（供 trace 观测）。
+
+    混合检索（``hybrid_search``）只返回融合结果；分路明细由两路独立的
+    ``search`` 获取，用于分析各路召回贡献与调参归因。只取主键与原始分数，
+    不请求输出字段以减小开销。
+
+    Args:
+        client: 已连接的 MilvusClient 实例或测试替身。
+        collection_name: 目标集合名。
+        dense_vec: 查询的稠密向量。
+        sparse_vec: ``{词元索引: 权重}`` 格式的查询稀疏向量。
+        limit: 每路召回数量上限（与融合检索的 limit 一致）。
+        expr: 可选的 Milvus 标量过滤表达式（两路共用以保证口径一致）。
+        metric_type: 稠密向量度量方式。
+    Returns:
+        ``{"dense": [...], "sparse": [...]}``，每个元素为按路内排名排序的
+        ``{"id": 主键, "score": 原始分数}``。
+    Raises:
+        Exception: Milvus 单路检索失败时透传客户端异常。
+    """
+    # path_specs：路径名、查询向量、向量字段与检索参数（稀疏固定 IP）。
+    path_specs = (
+        ("dense", [dense_vec], "dense_vector", {"metric_type": metric_type}),
+        ("sparse", [sparse_vec], "sparse_vector", {"metric_type": SPARSE_METRIC_TYPE}),
+    )
+    paths: dict[str, list[dict]] = {}
+    for path_name, data, anns_field, search_params in path_specs:
+        raw_results = client.search(
+            collection_name=collection_name,
+            data=data,
+            anns_field=anns_field,
+            search_params=search_params,
+            limit=limit,
+            filter=expr or "",
+        )
+        paths[path_name] = [
+            {"id": hit["id"], "score": hit["distance"]}
+            for hit in (raw_results[0] if raw_results else [])
+        ]
+    return paths
+
+
 # ===========三、模块调试入口==========
 if __name__ == "__main__":
     # 归一化样例：正分压到 0~1（最高分记 1.0）、负分截零、全零与空列表返回全 0。

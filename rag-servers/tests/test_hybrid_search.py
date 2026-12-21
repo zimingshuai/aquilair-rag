@@ -12,6 +12,7 @@ from pymilvus import RRFRanker, WeightedRanker
 from vector_store.collection import SPARSE_METRIC_TYPE
 
 from retrieval.hybrid_search import (
+    collect_path_hits,
     execute_hybrid_search,
     make_fusion_ranker,
     normalize_scores,
@@ -105,3 +106,73 @@ def test_fusion_ranker_and_score_normalization() -> None:
     assert normalize_scores([2.0, -1.0, 1.0]) == [1.0, 0.0, 0.5]
     assert normalize_scores([0.0, 0.0]) == [0.0, 0.0]
     assert normalize_scores([]) == []
+
+
+# ===========三、分路召回明细==========
+class _PathFakeClient:
+    """MilvusClient 替身：记录单路 search 入参并按字段返回预设命中。"""
+
+    def __init__(self) -> None:
+        """初始化调用记录。"""
+        self.calls: list[dict] = []
+
+    def search(self, **kwargs):
+        """记录单路检索参数并返回固定命中。"""
+        self.calls.append(kwargs)
+        anns_field = kwargs["anns_field"]
+        scores = {"dense_vector": [0.8, 0.6], "sparse_vector": [0.5, 0.4]}
+        return [
+            [
+                {"id": f"{anns_field}-hit-{index}", "distance": score}
+                for index, score in enumerate(scores[anns_field], 1)
+            ]
+        ]
+
+
+def test_collect_path_hits_searches_both_paths_and_parses_scores() -> None:
+    """分路明细对稠密/稀疏各发一次单路检索，带同一过滤与上限并解析主键分数。"""
+    client = _PathFakeClient()
+    paths = collect_path_hits(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1, 0.2],
+        sparse_vec={1: 0.5},
+        limit=9,
+        expr='model_id == "proj-a"',
+        metric_type="IP",
+    )
+    assert [call["anns_field"] for call in client.calls] == [
+        "dense_vector",
+        "sparse_vector",
+    ]
+    assert client.calls[0]["search_params"] == {"metric_type": "IP"}
+    assert client.calls[1]["search_params"] == {"metric_type": SPARSE_METRIC_TYPE}
+    assert all(call["limit"] == 9 for call in client.calls)
+    assert all(call["filter"] == 'model_id == "proj-a"' for call in client.calls)
+    assert all(call["data"] == [[0.1, 0.2]] for call in client.calls[:1])
+    assert all(call["data"] == [{1: 0.5}] for call in client.calls[1:])
+    assert paths == {
+        "dense": [
+            {"id": "dense_vector-hit-1", "score": 0.8},
+            {"id": "dense_vector-hit-2", "score": 0.6},
+        ],
+        "sparse": [
+            {"id": "sparse_vector-hit-1", "score": 0.5},
+            {"id": "sparse_vector-hit-2", "score": 0.4},
+        ],
+    }
+
+
+def test_collect_path_hits_passes_empty_filter_when_none() -> None:
+    """无过滤表达式时单路检索传空串（Milvus filter 不接受 None）。"""
+    client = _PathFakeClient()
+    collect_path_hits(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1],
+        sparse_vec={1: 0.5},
+        limit=3,
+        expr=None,
+        metric_type="IP",
+    )
+    assert [call["filter"] for call in client.calls] == ["", ""]
