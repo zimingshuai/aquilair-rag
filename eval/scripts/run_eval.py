@@ -451,7 +451,7 @@ def main() -> None:
     parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
     parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
     parser.add_argument("--base-url", default=None, help="覆盖 config [service] base_url")
-    parser.add_argument("--trace-dir", default=None, help="覆盖 config [service] trace_dir")
+    parser.add_argument("--trace-dir", default=None, help="覆盖 config [service] trace_dir（相对路径按当前目录解析）")
     parser.add_argument("--api-key", default=None, help="覆盖 EVAL_SERVICE_API_KEY")
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None, help="只跑前 N 条（冒烟用）")
@@ -468,8 +468,15 @@ def main() -> None:
     include_payload = config.getboolean("service", "include_payload", fallback=True)
     timeout = config.getfloat("service", "timeout_seconds", fallback=60)
     interval_ms = config.getfloat("service", "request_interval_ms", fallback=0)
-    trace_dir_value = args.trace_dir or config.get("service", "trace_dir", fallback="../rag-servers/logs")
-    trace_dir = (EVAL_DIR / trace_dir_value).resolve()
+    # trace_dir：命令行显式传入时按当前工作目录解析（符合直觉）；缺省取配置值，
+    # 配置里的相对路径按 eval 目录解析。
+    if args.trace_dir:
+        trace_dir = Path(args.trace_dir).expanduser().resolve()
+    else:
+        trace_dir = (
+            EVAL_DIR
+            / config.get("service", "trace_dir", fallback="../rag-servers/logs")
+        ).resolve()
     api_key = args.api_key or os.environ.get("EVAL_SERVICE_API_KEY", "")
     if not api_key:
         raise SystemExit("未配置 EVAL_SERVICE_API_KEY（写入 eval/.env 或设置环境变量）")

@@ -133,8 +133,23 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 ```
 
 - 报告输出到 `eval/reports/report-<时间>.json` 与 `.md`（目录已 gitignore），终端同时打印 Markdown 摘要；`details` 里逐条记录了返回的 top 引用码与命中情况。
-- runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `../rag-servers/logs`）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
+- runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `../rag-servers/logs`，可用 `--trace-dir` 覆盖）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
 - 有查询请求失败（网络/HTTP 错误）时 runner 以退出码 1 结束并打印警告。
+
+### 隔离评估日志（可选，避免污染生产日志）
+
+直接对 8001 生产服务跑评估时，评估产生的 trace 会写进生产当日日志。想让评估日志独立，可以起一个临时服务并用环境变量 `RAG_LOG_DIR` 覆盖日志根目录（trace JSONL 一并迁过去），再让 runner 指过去：
+
+```powershell
+# 终端 A：临时服务（独立端口 + 独立日志目录；RAG_LOG_DIR 必须在启动前设置）
+$env:RAG_LOG_DIR = "D:\documents\elitesland-workspace\aquilair-rag\eval\reports\logs"
+cd D:\documents\elitesland-workspace\aquilair-rag\rag-servers
+.\.venv\Scripts\python.exe -m uvicorn api.admin:admin_app --host 127.0.0.1 --port 8002
+
+# 终端 B：评估指向临时服务与它的日志目录
+cd D:\documents\elitesland-workspace\aquilair-rag
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\run_eval.py --base-url http://127.0.0.1:8002 --trace-dir eval\reports\logs
+```
 
 ## 基线结果（2026-12-21，评估集 v2，131 条，top_k=5，模板版 search_text）
 
