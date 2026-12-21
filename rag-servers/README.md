@@ -101,7 +101,7 @@ rag-servers/
 | 编码批大小 / 平台接口超时 | `config.ini` → `[ontology] encode_batch_size / timeout_seconds` | 默认 64 / 30 |
 | 字符串长度上限 | `vector_store/schemas.py` → `*_MAX_LENGTH` 常量 | 按 UTF-8 字节计（Milvus VARCHAR 口径） |
 
-> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测 → 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先写新行再清理旧行）→ 写账本。单项目失败只在该项目账本标记失败并继续其它项目。
+> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测 → 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再清理旧行）→ 写账本。单项目失败只在该项目账本标记失败并继续其它项目。
 
 ### 2) 向量模型（`vector_store/embedding_client.py`）
 
@@ -174,13 +174,13 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 393 项通过；覆盖率门槛 75%（当前约 90%）。
+- 测试：`uv run pytest -q` 当前 394 项通过；覆盖率门槛 75%（当前约 90%）。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 巡检、pre-commit、Dockerfile / compose，CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus 端口可达 + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志。
 - 已知限制：
   - 本体同步的后台线程与互斥锁在进程内，服务固定单 worker；多副本部署前需引入共享锁。
   - 调用方 API Key 与限流状态都在单个进程内（增改 Key 需重启生效）。
-  - 元素写入与账本写入不是原子操作（Milvus 没有事务）；靠先写新后删旧、失败标记与幂等覆盖保证一致。
+  - 元素写入与账本写入不是原子操作（Milvus 没有事务）；靠 upsert 覆盖同主键 + 先写新后删旧、失败标记保证一致。
   - 没有针对真实 Milvus 的自动化集成测试，涉及集合结构或检索参数的改动需在真实服务上验证一次。
 
 ## 快速开始
