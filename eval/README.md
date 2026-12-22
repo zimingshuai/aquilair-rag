@@ -21,6 +21,7 @@ eval/
 ├── scripts/
 │   ├── export_corpus.py             # 从 Milvus 同步后的元素集合只读导出语料快照（需 rag-servers .venv）
 │   ├── generate_dataset.py          # 用 LLM 生成评估集（自然语言类）+ 确定性构造（边界类）
+│   ├── eval_project.py              # 按项目一键评估：导出快照 → 生成单项目评估集 → 跑评估出报告
 │   ├── run_eval.py                  # 调用检索接口、计算指标、输出 Markdown + JSON 报告
 │   ├── metrics.py                   # 指标纯函数（无第三方依赖，可单测）
 │   ├── show_trace.py                # 只读查看某次/最近 N 次检索 trace（含各分路名次标注）
@@ -44,6 +45,7 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 - **编码类与边界类**按规则确定性构造：随机码/编码不能交给 LLM 改写，禁止项用例必须可控。
 - 每条记录都可离线复验：`generate_dataset.py --validate-only`（ref_code 存在于对应项目、期望元素满足 `filters`、非 isolation/constraint 必须有期望、同类 query 不重复、query 不泄露 refCode）。
 - 语料快照由 `export_corpus.py` 从 **Milvus 同步后的元素集合**只读导出（见下文「语料快照导出」）；评估集 v2 绑定 `corpus.v1.json`，当前 `corpus.v2.json` 内容与 v1 完全一致（115 元素，其中 5 个停用，账本修订号 31 / 0）。
+- 目标项目可由 `generate_dataset.py --project-id` 任意指定（可重复，缺省为语料快照全部项目）；每个项目按元素数选配额档：`>= 40` 元素用大项目档（合计 101 条），否则用小项目档（合计 30 条）。只有当前一个项目时跳过 isolation 类别。
 
 ### 记录格式（JSONL，一行一条）
 
@@ -86,6 +88,8 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --validate-only
 # 用新语料快照生成下一版评估集（--version 决定输出文件名与 meta.dataset_version）
 .\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --corpus eval\datasets\corpus.v2.json --version v3
+# 只生成指定项目（可重复；--corpus 需包含全部配置项目以提供 isolation 的 forbidden 来源）
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\generate_dataset.py --corpus eval\datasets\corpus.v2.json --version v3 --project-id 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
 ```
 
 ### 语料快照导出（`export_corpus.py`）
@@ -102,6 +106,34 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 - 输出字段与 `corpus.v1.json` 完全一致：`meta{corpus_version, exported_at, source, projects, element_count}` + `projects[项目ID]{collection, ledger{status, revision, element_count, synced_at}, elements[{ref_code, element_type, name, enabled, code, description, details}]}`（按类型 + 引用码排序）。
 - 需用 `rag-servers/.venv` 运行（依赖 pymilvus）；其余脚本仍是纯标准库。
 - 旧快照保留：`corpus.v1.json` 继续给历史评估集 v2 用；新快照用于后续评估集版本（生成时用 `--corpus` 指定）。
+
+### 一键评估（按项目，`eval_project.py`）
+
+多项目改动或新项目入库后，可用一条命令按项目重跑完整评估：
+
+```powershell
+.\rag-servers\.venv\Scripts\python.exe eval\scripts\eval_project.py --project-id 01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f
+```
+
+自动完成 4 步（任一步失败立即非零退出）：
+
+1. 解析版本号：未传 `--version` 时扫描 `eval/datasets/corpus.v<数字>.json` 与 `ontology_queries.v<数字>.jsonl`，取最大 N 并自动用 `v{N+1}`（当前仓库已有 v2 → 缺省 v3）；目标任一文件已存在且未加 `--force` 时在建文件之前报错退出。
+2. 导出语料快照：从 Milvus 只读导出 `eval/datasets/corpus.v<版本>.json`，包含**全部配置项目**（跨项目 isolation 的 forbidden 来源需要其它项目），即使本次只评估一个项目。
+3. 生成评估集：调用 LLM 生成 `eval/datasets/ontology_queries.v<版本>.jsonl` 与 `.meta.json`，记录只含 `--project-id` 指定的项目（可重复传多个）；配额按每个项目元素数选档：`>= 40` 元素用大项目档（合计 101 条），否则用小项目档（合计 30 条）；语料只有当前一个项目时跳过 isolation 类别。
+4. 跑评估：以子进程调用 `run_eval.py`，沿用 `eval/config.ini` 的评估服务默认配置（评估实例 9609），报告输出到 `eval/reports/report-<时间>.md` 与 `.json`。
+
+参数说明：
+
+- `--project-id`（必填，可重复）：目标项目 ID，必须在 `rag-servers/config.ini` 的 `[ontology] project_ids` 内。
+- `--version`：语料快照 / 评估集 / meta 的版本号；缺省自动取下一版本 `vN+1`。
+- `--seed`：抽样随机种子；缺省沿用 `generate_dataset.DEFAULT_SEED`。
+- `--service-config` / `--eval-config`：服务配置与评估配置路径；缺省分别为 `rag-servers/config.ini` 与 `eval/config.ini`。
+- `--force`：允许覆盖已存在的目标语料快照 / 评估集 / meta 文件。
+- `--base-url` / `--trace-dir` / `--no-trace` / `--limit` / `--out-dir`：透传给 `run_eval.py`（不传时由 `run_eval.py` 读 `eval/config.ini` 默认值；如评估 9601 生产服务用 `--base-url http://127.0.0.1:9601 --trace-dir ../rag-servers/logs`）。
+
+运行要求：使用 `rag-servers/.venv` 的 python（`export_corpus` 需要 pymilvus）、`eval/.env` 中配置 `EVAL_SERVICE_API_KEY` 与 `EVAL_LLM_API_KEY`、评估服务 9609 已启动（或用 `--base-url` 指向 9601）。
+
+新项目流程：先调用 `POST /api/ontology/projects` 注册并同步该项目（新项目 ID 会写入 `rag-servers/config.ini` 的 `project_ids`），再执行 `eval_project.py --project-id <新项目ID>`。
 
 ## 指标（详见 [METRICS.md](METRICS.md)）
 
@@ -151,6 +183,7 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 - **在服务器上直接跑（推荐）**：把 `eval/` 目录（`datasets/` + `scripts/`）与 `eval/.env`（至少 `EVAL_SERVICE_API_KEY`；只有换题/重生成评估集才需要 `EVAL_LLM_API_KEY`）放到服务器，用 Python 3.10+ 执行（只用标准库，不依赖 rag-servers 的虚拟环境；`export_corpus.py` 例外，需要 pymilvus）：
   `python eval/scripts/run_eval.py --base-url http://127.0.0.1:9601 --trace-dir <服务日志根目录>`
   `--trace-dir` 指向服务写 trace 的日志根目录（能读到 `YYYY-MM-DD/retrieval_trace.jsonl` 才有分路指标；读不到时只缺分路指标，也可加 `--no-trace`）。注意这会把评估请求的 trace 写进生产当日日志。
+  按项目一键重评估（`eval_project.py`）同样适用于物理机：需具备 rag-servers 虚拟环境（pymilvus）、可读的 `rag-servers/config.ini` 与可连的 Milvus 及评估服务。
 - **隔离评估流量**：在服务器上另起一个同代码的评估实例（独立端口如 9609 + 独立 `RAG_LOG_DIR`，参考 `start_eval_service.ps1`），把 `eval/config.ini` 的 `base_url` 指向它（默认即 `http://127.0.0.1:9609`）、`trace_dir` 指向其日志目录；之后无参数 `run_eval.py` 即可，不污染 9601 生产日志。
 - **从远端机器评估**：`--base-url http://<服务器IP>:9601 --no-trace`（需要服务端口可达 + 服务 API Key；没有 trace 就没有分路指标与延迟阶段拆分）。
 - 容器部署（`Dockerfile` / `docker-compose.yml`）只包含服务本身、不含 `eval/`；可在宿主机跑评估脚本，或用镜像里的 Python 临时执行。

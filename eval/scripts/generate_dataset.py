@@ -42,28 +42,51 @@ DEFAULT_ENV = EVAL_DIR / ".env"
 PROMPT_VERSION = "v1"
 # DEFAULT_SEED：抽样随机种子（固定种子保证元素抽样可复现）。
 DEFAULT_SEED = 20261221
-# PROJECT_1 / PROJECT_2：评估集对应的两个本体项目（按语料快照项目顺序）。
-# 按项目分别设置配额：项目 1 元素多（105），项目 2 元素少（10）。
-TARGET_QUOTAS = {
-    "name": (20, 4),
-    "semantic": (25, 6),
-    "detail": (18, 4),
-    "multi": (5, 2),
-    "refcode": (10, 3),
-    "code": (10, 3),
-    "filtered": (4, 2),
-    "disabled": (3, 0),
-    "isolation": (4, 4),
-    "constraint": (2, 2),
+# LARGE_PROFILE_MIN_ELEMENTS：项目元素数达到该阈值使用大项目配额档，否则用小项目档。
+LARGE_PROFILE_MIN_ELEMENTS = 40
+# LARGE_TARGET_QUOTAS：大项目档各分类目标条数（原 v2 项目 1 口径，合计 101）。
+LARGE_TARGET_QUOTAS = {
+    "name": 20,
+    "semantic": 25,
+    "detail": 18,
+    "multi": 5,
+    "refcode": 10,
+    "code": 10,
+    "filtered": 4,
+    "disabled": 3,
+    "isolation": 4,
+    "constraint": 2,
 }
-# TYPE_QUOTAS：LLM 生成类按元素类型的抽样配额（项目 1, 项目 2）。
-TYPE_QUOTAS = {
-    "name": ((12, 5, 3), (2, 1, 1)),
-    "semantic": ((15, 6, 4), (4, 1, 1)),
-    "detail": ((11, 4, 3), (2, 1, 1)),
-    "refcode": ((6, 2, 2), (2, 0, 1)),
-    "code": ((5, 3, 2), (2, 0, 1)),
-    "filtered": ((2, 1, 1), (1, 0, 1)),
+# SMALL_TARGET_QUOTAS：小项目档各分类目标条数（原 v2 项目 2 口径，合计 30）。
+SMALL_TARGET_QUOTAS = {
+    "name": 4,
+    "semantic": 6,
+    "detail": 4,
+    "multi": 2,
+    "refcode": 3,
+    "code": 3,
+    "filtered": 2,
+    "disabled": 0,
+    "isolation": 4,
+    "constraint": 2,
+}
+# LARGE_TYPE_QUOTAS：大项目档按 (rule, action, function) 的元素类型抽样配额。
+LARGE_TYPE_QUOTAS = {
+    "name": (12, 5, 3),
+    "semantic": (15, 6, 4),
+    "detail": (11, 4, 3),
+    "refcode": (6, 2, 2),
+    "code": (5, 3, 2),
+    "filtered": (2, 1, 1),
+}
+# SMALL_TYPE_QUOTAS：小项目档按 (rule, action, function) 的元素类型抽样配额。
+SMALL_TYPE_QUOTAS = {
+    "name": (2, 1, 1),
+    "semantic": (4, 1, 1),
+    "detail": (2, 1, 1),
+    "refcode": (2, 0, 1),
+    "code": (2, 0, 1),
+    "filtered": (1, 0, 1),
 }
 # MULTI_KEYWORDS：多期望查询的分组主题关键词（按名称/描述聚类）。
 MULTI_KEYWORDS = (
@@ -116,6 +139,19 @@ def load_corpus(path: Path) -> dict:
                     element["name"], []
                 ).append(element["ref_code"])
     return {"raw": data, "projects": projects}
+
+
+def select_profile(project: dict) -> tuple[dict, dict]:
+    """按项目元素数选择配额档位（>=40 元素用大项目档，否则用小项目档）。
+
+    Args:
+        project: ``load_corpus`` 后的单个项目字典（含 ``elements`` 列表）。
+    Returns:
+        ``(target_quotas, type_quotas)`` 二元组：各分类目标条数配额与按元素类型抽样配额。
+    """
+    if len(project["elements"]) >= LARGE_PROFILE_MIN_ELEMENTS:
+        return LARGE_TARGET_QUOTAS, LARGE_TYPE_QUOTAS
+    return SMALL_TARGET_QUOTAS, SMALL_TYPE_QUOTAS
 
 
 def sample_elements(
@@ -433,7 +469,20 @@ def generate_natural_language(
     category: str,
     targets: list[dict],
 ) -> list[dict]:
-    """为指定类别批量生成自然语言查询记录（带过滤/可接受集合处理）。"""
+    """为指定类别批量生成自然语言查询记录（带过滤/可接受集合处理）。
+
+    Args:
+        client: LLM 对话客户端。
+        corpus: ``load_corpus`` 返回的语料索引。
+        project_id: 目标项目 ID。
+        category: 查询类别（name/semantic/detail/filtered/disabled）。
+        targets: 抽样得到的目标元素列表；为空时直接返回空列表、不调用 LLM。
+    Returns:
+        该批目标对应的评估集记录列表。
+    """
+    #   1. 空目标保护：无样本时不调用 LLM
+    if not targets:
+        return []
     project = corpus["projects"][project_id]
     element_types = None
     include_disabled = False
@@ -739,67 +788,117 @@ def build_multi_records(
 
 
 # ===========七、主流程==========
+def resolve_project_ids(
+    corpus: dict, project_ids: list[str] | None = None
+) -> list[str]:
+    """规整并校验待生成项目列表（缺省为语料快照全部项目，去重保序）。
+
+    Args:
+        corpus: ``load_corpus`` 返回的语料索引（含 ``projects`` 映射）。
+        project_ids: 显式指定的项目 ID 列表；None 表示语料快照全部项目。
+    Returns:
+        按传入顺序去重保序的项目 ID 列表；None 时按语料快照项目键顺序。
+    Raises:
+        ValueError: 列表为空、含空字符串、或包含语料快照中不存在的项目 ID。
+    """
+    available = list(corpus["projects"].keys())
+    if project_ids is None:
+        return available
+    if not project_ids:
+        raise ValueError("project_ids 不能为空列表")
+    selected: list[str] = []
+    for raw_project_id in project_ids:
+        project_id = raw_project_id.strip()
+        if not project_id:
+            raise ValueError("项目 ID 不能为空字符串")
+        if project_id not in available:
+            raise ValueError(f"未知项目：{project_id}；可选项目：{available}")
+        if project_id not in selected:
+            selected.append(project_id)
+    return selected
+
+
 def build_dataset(
-    corpus: dict, client: LLMClient, seed: int
+    corpus: dict,
+    client: LLMClient,
+    seed: int,
+    project_ids: list[str] | None = None,
 ) -> list[dict]:
-    """按既定配额构造全部评估集记录（自然语言类调 LLM，确定性类规则生成）。"""
+    """按项目规模配额构造评估集记录（自然语言类调 LLM，确定性类规则生成）。
+
+    Args:
+        corpus: ``load_corpus`` 返回的语料索引。
+        client: LLM 对话客户端。
+        seed: 抽样随机种子。
+        project_ids: 目标项目 ID 列表；None 表示语料快照全部项目。指定时按传入
+            顺序去重保序生成，缺省时按语料快照项目键顺序。
+    Returns:
+        已编号、校验并按 ``CATEGORY_ORDER`` 排序的评估集记录列表。
+    Raises:
+        ValueError: 项目列表非法、单条记录校验失败或同类 query 重复。
+    """
     rng = random.Random(seed)
-    project_ids = list(corpus["projects"].keys())
-    if len(project_ids) != 2:
-        raise RuntimeError(f"语料快照应包含 2 个项目，实际 {len(project_ids)}")
-    p1, p2 = project_ids
+    selected_projects = resolve_project_ids(corpus, project_ids)
+    all_project_ids = list(corpus["projects"].keys())
     all_records: list[dict] = []
-    for project_index, project_id in enumerate(project_ids):
+    for project_id in selected_projects:
         project = corpus["projects"][project_id]
-        #   1. 各类别随机抽样目标（固定种子，可复现）
+        target_quotas, type_quotas = select_profile(project)
+        #   1. 各类别随机抽样目标（固定种子，可复现；按项目规模选配额档）
         for category in ("name", "semantic", "detail"):
-            quota = TARGET_QUOTAS[category][project_index]
-            targets = sample_by_type(project, TYPE_QUOTAS[category][project_index], rng)
-            targets = targets[:quota]
+            quota = target_quotas[category]
+            targets = sample_by_type(project, type_quotas[category], rng)[:quota]
             all_records.extend(
                 generate_natural_language(client, corpus, project_id, category, targets)
             )
         #   2. 多期望查询（关键词聚类 + LLM 写 query）
-        groups = build_multi_groups(project, TARGET_QUOTAS["multi"][project_index], rng)
+        groups = build_multi_groups(project, target_quotas["multi"], rng)
         all_records.extend(build_multi_records(client, project_id, project, groups))
         #   3. 完整 refCode 与编码类查询（确定性）
         refcode_targets = sample_by_type(
-            project, TYPE_QUOTAS["refcode"][project_index], rng
-        )[: TARGET_QUOTAS["refcode"][project_index]]
+            project, type_quotas["refcode"], rng
+        )[: target_quotas["refcode"]]
         all_records.extend(build_refcode_records(project_id, project, refcode_targets))
         code_targets = sample_by_type(
-            project, TYPE_QUOTAS["code"][project_index], rng
-        )[: TARGET_QUOTAS["code"][project_index]]
+            project, type_quotas["code"], rng
+        )[: target_quotas["code"]]
         all_records.extend(build_code_records(project_id, project, code_targets))
-        #   4. 过滤条件与停用元素查询（LLM 写 query）
+        #   4. 过滤条件与停用元素查询（LLM 写 query；无样本时不调用 LLM）
         filtered_targets = sample_by_type(
-            project, TYPE_QUOTAS["filtered"][project_index], rng
-        )[: TARGET_QUOTAS["filtered"][project_index]]
-        all_records.extend(
-            generate_natural_language(client, corpus, project_id, "filtered", filtered_targets)
-        )
-        disabled_quota = TARGET_QUOTAS["disabled"][project_index]
+            project, type_quotas["filtered"], rng
+        )[: target_quotas["filtered"]]
+        if filtered_targets:
+            all_records.extend(
+                generate_natural_language(
+                    client, corpus, project_id, "filtered", filtered_targets
+                )
+            )
+        disabled_quota = target_quotas["disabled"]
         if disabled_quota:
             disabled_pool = [
                 element for element in project["elements"] if not element["enabled"]
             ]
             disabled_targets = sample_elements(disabled_pool, disabled_quota, rng)
+            if disabled_targets:
+                all_records.extend(
+                    generate_natural_language(
+                        client, corpus, project_id, "disabled", disabled_targets
+                    )
+                )
+        #   5. 跨项目隔离（另一项目为 forbidden 来源；语料只有当前项目时跳过）与边界约束
+        other_project_ids = [
+            other_id for other_id in all_project_ids if other_id != project_id
+        ]
+        if other_project_ids:
             all_records.extend(
-                generate_natural_language(
-                    client, corpus, project_id, "disabled", disabled_targets
+                build_isolation_records(
+                    corpus, project_id, other_project_ids[0],
+                    target_quotas["isolation"], rng,
                 )
             )
-        #   5. 跨项目隔离与边界约束（确定性）
-        other_project_id = p2 if project_id == p1 else p1
-        all_records.extend(
-            build_isolation_records(
-                corpus, project_id, other_project_id,
-                TARGET_QUOTAS["isolation"][project_index], rng,
-            )
-        )
         all_records.extend(
             build_constraint_records(
-                project_id, project, TARGET_QUOTAS["constraint"][project_index], rng
+                project_id, project, target_quotas["constraint"], rng
             )
         )
     #   6. 编号、校验、按类别稳定排序
@@ -826,77 +925,46 @@ def build_dataset(
     return all_records
 
 
-def write_outputs(records: list[dict], meta: dict, output: Path, meta_out: Path) -> None:
-    """写出 JSONL 评估集与 meta JSON。"""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("w", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    meta_out.write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+def build_meta(
+    records: list[dict],
+    corpus: dict,
+    client: LLMClient,
+    seed: int,
+    dataset_version: str,
+    corpus_file: str,
+    target_projects: list[str] | None = None,
+) -> dict:
+    """组装评估集生成元信息（模型、用量、语料来源、计数、schema 与目标项目）。
 
-
-def main() -> None:
-    """解析参数、加载语料与 LLM 配置、生成并校验评估集。"""
-    parser = argparse.ArgumentParser(description="LLM 生成本体检索评估集 v2")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
-    parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
-    parser.add_argument(
-        "--version", default="v2",
-        help="评估集版本号（决定默认输出文件名与 meta.dataset_version）",
-    )
-    parser.add_argument("--out", default=None, help="评估集 JSONL 输出路径（缺省按版本号命名）")
-    parser.add_argument("--meta-out", default=None, help="meta JSON 输出路径（缺省按版本号命名）")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument(
-        "--validate-only", action="store_true",
-        help="不调用 LLM，仅校验已有评估集文件",
-    )
-    args = parser.parse_args()
-    config_path = Path(args.config)
-    load_dotenv(DEFAULT_ENV)
-    corpus = load_corpus(Path(args.corpus))
-    out_path = (
-        Path(args.out)
-        if args.out
-        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.jsonl"
-    )
-    meta_out_path = (
-        Path(args.meta_out)
-        if args.meta_out
-        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.meta.json"
-    )
-    if args.validate_only:
-        records = [
-            json.loads(line)
-            for line in out_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        for record in records:
-            validate_record(record, corpus)
-        print(f"校验通过：{len(records)} 条记录")
-        return
-    config = configparser.ConfigParser()
-    config.read(config_path, encoding="utf-8")
-    client = LLMClient(config, os.environ.get("EVAL_LLM_API_KEY", ""))
-    print(f"开始生成评估集（LLM 模型：{client.model}）...")
-    records = build_dataset(corpus, client, args.seed)
+    Args:
+        records: 生成的评估集记录列表。
+        corpus: ``load_corpus`` 返回的语料索引。
+        client: LLM 客户端（读取 ``model`` / ``temperature`` / ``calls`` / ``usage``）。
+        seed: 抽样随机种子。
+        dataset_version: 评估集版本号（如 ``v3``）。
+        corpus_file: 语料快照文件名（写入 ``meta.corpus.file``）。
+        target_projects: 本次评估集覆盖的项目 ID 列表；None 时取语料全部项目。
+    Returns:
+        可直接写入 meta JSON 的字典。
+    """
     counts_by_category = Counter(record["category"] for record in records)
     counts_by_project = Counter(record["project_id"] for record in records)
-    meta = {
-        "dataset_version": args.version,
+    if target_projects is None:
+        target_projects = list(corpus["projects"].keys())
+    return {
+        "dataset_version": dataset_version,
+        "target_projects": list(target_projects),
         "generated_at": datetime.now(UTC).isoformat(),
         "generator": {
             "model": client.model,
             "temperature": client.temperature,
-            "seed": args.seed,
+            "seed": seed,
             "prompt_version": PROMPT_VERSION,
             "llm_calls": client.calls,
             "llm_usage": dict(client.usage),
         },
         "corpus": {
-            "file": Path(args.corpus).name,
+            "file": corpus_file,
             "exported_at": corpus["raw"].get("meta", {}).get("exported_at"),
             "element_count": corpus["raw"].get("meta", {}).get("element_count"),
             "projects": list(corpus["projects"].keys()),
@@ -925,10 +993,94 @@ def main() -> None:
             },
         },
     }
+
+
+def write_outputs(records: list[dict], meta: dict, output: Path, meta_out: Path) -> None:
+    """写出 JSONL 评估集与 meta JSON。
+
+    Args:
+        records: 评估集记录列表。
+        meta: ``build_meta`` 返回的元信息字典。
+        output: 评估集 JSONL 输出路径。
+        meta_out: meta JSON 输出路径。
+    Returns:
+        None。
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    meta_out.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def main() -> None:
+    """解析参数、加载语料与 LLM 配置、生成并校验评估集。"""
+    parser = argparse.ArgumentParser(description="LLM 生成本体检索评估集 v2")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
+    parser.add_argument(
+        "--version", default="v2",
+        help="评估集版本号（决定默认输出文件名与 meta.dataset_version）",
+    )
+    parser.add_argument("--out", default=None, help="评估集 JSONL 输出路径（缺省按版本号命名）")
+    parser.add_argument("--meta-out", default=None, help="meta JSON 输出路径（缺省按版本号命名）")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--project-id", action="append", default=None,
+        help="目标项目 ID（可重复）；缺省为语料快照全部项目",
+    )
+    parser.add_argument(
+        "--validate-only", action="store_true",
+        help="不调用 LLM，仅校验已有评估集文件",
+    )
+    args = parser.parse_args()
+    config_path = Path(args.config)
+    load_dotenv(DEFAULT_ENV)
+    corpus = load_corpus(Path(args.corpus))
+    out_path = (
+        Path(args.out)
+        if args.out
+        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.jsonl"
+    )
+    meta_out_path = (
+        Path(args.meta_out)
+        if args.meta_out
+        else DEFAULT_DATASETS_DIR / f"ontology_queries.{args.version}.meta.json"
+    )
+    if args.validate_only:
+        records = [
+            json.loads(line)
+            for line in out_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        for record in records:
+            validate_record(record, corpus)
+        print(f"校验通过：{len(records)} 条记录")
+        return
+    try:
+        selected_projects = resolve_project_ids(corpus, args.project_id)
+    except ValueError as exc:
+        raise SystemExit(f"生成评估集失败：{exc}") from None
+    config = configparser.ConfigParser()
+    config.read(config_path, encoding="utf-8")
+    client = LLMClient(config, os.environ.get("EVAL_LLM_API_KEY", ""))
+    print(f"开始生成评估集（LLM 模型：{client.model}）...")
+    try:
+        records = build_dataset(corpus, client, args.seed, project_ids=selected_projects)
+    except ValueError as exc:
+        raise SystemExit(f"生成评估集失败：{exc}") from None
+    meta = build_meta(
+        records, corpus, client, args.seed, args.version,
+        Path(args.corpus).name, selected_projects,
+    )
     write_outputs(records, meta, out_path, meta_out_path)
+    counts_by_category = meta["counts"]["by_category"]
+    counts_by_project = meta["counts"]["by_project"]
     print(
-        f"生成完成：{len(records)} 条，类别分布 {dict(counts_by_category)}，"
-        f"项目分布 {dict(counts_by_project)}，LLM 调用 {client.calls} 次"
+        f"生成完成：{len(records)} 条，类别分布 {counts_by_category}，"
+        f"项目分布 {counts_by_project}，LLM 调用 {client.calls} 次"
     )
 
 
