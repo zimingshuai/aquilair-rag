@@ -4,10 +4,10 @@
 主要 Output：本体元素集合的字段描述列表、输出字段白名单、定义字段
 清单、字段长度常量与按项目独立的集合名（``project_collection_name``）。
 
-本模块是本体元素集合（elements，13 字段）结构与集合命名的单一事实源：
-字段描述、混合检索输出字段、定义字段清单、字段长度常量与集合命名均
-定义于此，供存储层、账本、元素生成与检索编排模块共用；元素类型全集
-``ELEMENT_TYPES`` 是平台协议常量，定义在 ``ingestion/ontology/model.py``，
+本模块是本体元素集合（elements，14 字段）结构与集合命名的单一事实源：
+字段描述、混合检索输出字段、定义字段清单、字段长度常量、BM25 函数定义与
+集合命名均定义于此，供存储层、账本、元素生成与检索编排模块共用；元素类型
+全集 ``ELEMENT_TYPES`` 是平台协议常量，定义在 ``ingestion/ontology/model.py``，
 本模块引入后一并对外提供。集合按本体项目物理隔离：每个项目一个独立
 集合（同名/同引用码的元素绝不互相混入检索结果），集合名 = 前缀 +
 项目 ID 规范化。
@@ -15,10 +15,14 @@
 
 import re
 
-from pymilvus import DataType
+from pymilvus import DataType, Function, FunctionType
 
 from ingestion.ontology.model import ELEMENT_TYPES as ELEMENT_TYPES
-from vector_store.collection import DENSE_DIM, SCALAR_INDEX_TYPE as SCALAR_INDEX_TYPE
+from vector_store.collection import (
+    BM25_METRIC_TYPE,
+    DENSE_DIM,
+    SCALAR_INDEX_TYPE as SCALAR_INDEX_TYPE,
+)
 
 
 # ===========一、本体集合字段长度常量==========
@@ -38,6 +42,16 @@ MODEL_ID_MAX_LENGTH = 64
 SEARCH_TEXT_MAX_LENGTH = 32768
 # HASH_MAX_LENGTH：载荷哈希 content_hash 的长度上限（十六进制摘要文本）。
 HASH_MAX_LENGTH = 64
+# BM25_TEXT_FIELD：BM25 函数的输入文本字段（复用送编码的 search_text，不另存一份）。
+BM25_TEXT_FIELD = "search_text"
+# BM25_SPARSE_FIELD：BM25 函数的输出稀疏向量字段名（检索第三路用）。
+BM25_SPARSE_FIELD = "bm25_sparse"
+# BM25_ANALYZER：search_text 的分词器类型（chinese：中文分词，英文/编码按非字母数字切分）。
+BM25_ANALYZER = "chinese"
+# BM25_INDEX_TYPE：BM25 稀疏字段的索引类型（Milvus 事实约束）。
+BM25_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
+# BM25_FUNCTION_NAME：BM25 函数名（建表时写入集合）。
+BM25_FUNCTION_NAME = "bm25_search_text"
 
 
 # ===========二、本体集合命名==========
@@ -90,7 +104,7 @@ ONTOLOGY_OUTPUT_FIELDS = [
     "content_hash",
 ]
 # DEFINITION_FIELDS：业务定义字段名元组（build_ontology_fields 中除
-# id / dense_vector / sparse_vector / timestamp 之外的字段，顺序与
+# id / dense_vector / sparse_vector / bm25_sparse / timestamp 之外的字段，顺序与
 # 一、节各长度常量注释顺序一致），供存储层校验现存集合字段是否与
 # 定义一致时使用。
 DEFINITION_FIELDS = (
@@ -107,15 +121,18 @@ DEFINITION_FIELDS = (
 
 
 # ===========四、本体字段描述构造==========
-def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
+def build_ontology_fields(bm25: bool = True) -> list[tuple[str, DataType, dict]]:
     """给出本体元数据集合的字段描述（供 MilvusClient schema 构造）。
 
     返回 ``(字段名, 类型, add_field 附加参数)`` 三元组列表，由
     ``vector_store/ontology_store.py`` 经 ``client.create_schema()`` 与
     ``schema.add_field(...)`` 逐个构造，字段名/类型/长度保持契约不变。
 
+    Args:
+        bm25: 是否包含 BM25 第三路字段（search_text 开启分词器 + ``bm25_sparse``
+            输出字段）；False 时返回不含 BM25 的 13 字段定义（与未迁移的旧集合兼容）。
     Returns:
-        字段描述列表（13 个，顺序即建表顺序）。各字段含义：
+        字段描述列表（bm25=True 时 14 个，否则 13 个，顺序即建表顺序）。各字段含义：
         - ``id``：元素主键 ``<项目ID>:<元素类型>:<引用码>``；
         - ``dense_vector``：检索文本的稠密向量（维度 ``DENSE_DIM``）；
         - ``sparse_vector``：检索文本的稀疏向量；
@@ -125,12 +142,18 @@ def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
         - ``enabled``：是否启用；
         - ``model_id``：所属本体项目 ID；
         - ``parent_id``：父元素主键（入库三类元素恒等于自身 id）；
-        - ``search_text``：送编码的检索文本；
+        - ``search_text``：送编码的检索文本（BM25 开启时同时开分词器，作为函数输入）；
         - ``payload``：结构化载荷（元素定义 + 派生关联信息，JSON）；
-        - ``content_hash``：载荷哈希（变更检测）；
-        - ``timestamp``：写入时间戳（Unix 秒）。
+        - ``content_hash``：载荷哈希（变更检测);
+        - ``timestamp``：写入时间戳（Unix 秒）；
+        - ``bm25_sparse``：BM25 函数输出字段（仅 bm25=True；由 search_text 分词生成）。
     """
-    return [
+    # search_text_kwargs：BM25 开启时附加分词器参数（关闭时保持普通 VARCHAR）。
+    search_text_kwargs: dict = {"max_length": SEARCH_TEXT_MAX_LENGTH}
+    if bm25:
+        search_text_kwargs["enable_analyzer"] = True
+        search_text_kwargs["analyzer_params"] = {"type": BM25_ANALYZER}
+    fields = [
         ("id", DataType.VARCHAR, {"is_primary": True, "max_length": ID_MAX_LENGTH}),
         ("dense_vector", DataType.FLOAT_VECTOR, {"dim": DENSE_DIM}),
         ("sparse_vector", DataType.SPARSE_FLOAT_VECTOR, {}),
@@ -140,8 +163,32 @@ def build_ontology_fields() -> list[tuple[str, DataType, dict]]:
         ("enabled", DataType.BOOL, {}),
         ("model_id", DataType.VARCHAR, {"max_length": MODEL_ID_MAX_LENGTH}),
         ("parent_id", DataType.VARCHAR, {"max_length": ID_MAX_LENGTH}),
-        ("search_text", DataType.VARCHAR, {"max_length": SEARCH_TEXT_MAX_LENGTH}),
+        (BM25_TEXT_FIELD, DataType.VARCHAR, search_text_kwargs),
         ("payload", DataType.JSON, {}),
         ("content_hash", DataType.VARCHAR, {"max_length": HASH_MAX_LENGTH}),
         ("timestamp", DataType.INT64, {}),
     ]
+    if bm25:
+        fields.append((BM25_SPARSE_FIELD, DataType.SPARSE_FLOAT_VECTOR, {}))
+    return fields
+
+
+# ===========五、BM25 函数与索引==========
+def build_ontology_functions() -> tuple[Function, ...]:
+    """给出本体元素集合的函数定义（BM25：search_text → bm25_sparse）。
+
+    Returns:
+        函数定义元组（建表时经 ``schema.add_function`` 写入集合）。
+    """
+    return (
+        Function(
+            name=BM25_FUNCTION_NAME,
+            function_type=FunctionType.BM25,
+            input_field_names=[BM25_TEXT_FIELD],
+            output_field_names=[BM25_SPARSE_FIELD],
+        ),
+    )
+
+
+# ONTOLOGY_BM25_INDEXES：BM25 稀疏字段的索引三元组（字段名、索引类型、度量）。
+ONTOLOGY_BM25_INDEXES = ((BM25_SPARSE_FIELD, BM25_INDEX_TYPE, BM25_METRIC_TYPE),)

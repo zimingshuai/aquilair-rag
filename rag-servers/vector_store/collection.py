@@ -27,6 +27,8 @@ DENSE_INDEX_TYPE = "AUTOINDEX"
 SPARSE_INDEX_TYPE = "SPARSE_INVERTED_INDEX"
 # SPARSE_METRIC_TYPE：稀疏向量度量固定 IP（Milvus 稀疏仅支持内积）。
 SPARSE_METRIC_TYPE = "IP"
+# BM25_METRIC_TYPE：BM25 函数字段（稀疏）的度量固定 BM25。
+BM25_METRIC_TYPE = "BM25"
 # SCALAR_INDEX_TYPE：标量过滤字段的倒排索引类型。
 SCALAR_INDEX_TYPE = "INVERTED"
 
@@ -50,6 +52,9 @@ class CollectionSpec:
         metric_type: 稠密向量索引的度量方式（IP / COSINE / L2）。
         scalar_index_fields: 需要建倒排索引的标量字段名元组。
         consistency_level: 可选集合级一致性级别；None 表示不传、用 Milvus 默认。
+        functions: 建表时附加的函数定义元组（如 BM25：输入文本字段 → 输出稀疏字段）。
+        extra_vector_indexes: 额外向量索引三元组（字段名、索引类型、度量），
+            如 BM25 稀疏字段的 ``SPARSE_INVERTED_INDEX / BM25``。
     Return:
         作为 ``build_schema`` / ``build_index_params`` / 校验与
         ``ensure_collection`` 的只读规格对象。
@@ -60,6 +65,8 @@ class CollectionSpec:
     metric_type: str
     scalar_index_fields: tuple[str, ...]
     consistency_level: str | None = None
+    functions: tuple[Any, ...] = ()
+    extra_vector_indexes: tuple[tuple[str, str, str], ...] = ()
 
 
 # ===========三、Schema 与索引参数构造==========
@@ -83,6 +90,9 @@ def build_schema(client: Any, spec: CollectionSpec) -> CollectionSchema:
     # 逐字段构造：字段名/类型/附加参数全部来自调用方规格。
     for field_name, dtype, field_kwargs in spec.fields:
         schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+    # 函数定义（如 BM25）：输入字段必须已在上面声明，输出字段也在字段列表里。
+    for function in spec.functions:
+        schema.add_function(function)
     return schema
 
 
@@ -108,6 +118,11 @@ def build_index_params(spec: CollectionSpec) -> IndexParams:
     )
     for field_name in spec.scalar_index_fields:
         index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
+    # 规格声明的额外向量索引（如 BM25 稀疏字段）：索引类型与度量由规格给出。
+    for field_name, index_type, metric_type in spec.extra_vector_indexes:
+        index_params.add_index(
+            field_name=field_name, index_type=index_type, metric_type=metric_type
+        )
     return index_params
 
 
@@ -231,7 +246,23 @@ def check_indexes(
         raise CollectionIndexMismatchError(
             f"Milvus 集合 {collection_name} 缺少 sparse_vector 索引；请删除集合重建"
         )
-    #   4. 标量索引：缺失时逐个幂等补建（只影响过滤性能，不拒绝服务）。
+    #   4. 规格声明的额外向量索引（如 BM25 稀疏字段）：必须存在且类型/度量一致。
+    for field_name, index_type, metric_type in spec.extra_vector_indexes:
+        extra_info = _describe_field_index(client, collection_name, field_name)
+        if extra_info is None:
+            raise CollectionIndexMismatchError(
+                f"Milvus 集合 {collection_name} 缺少 {field_name} 索引；请删除集合重建"
+            )
+        if (
+            extra_info.get("index_type") != index_type
+            or extra_info.get("metric_type") != metric_type
+        ):
+            raise CollectionIndexMismatchError(
+                f"Milvus 集合 {collection_name} 的 {field_name} 索引与定义不一致："
+                f"现存 {extra_info.get('index_type')}/{extra_info.get('metric_type')}，"
+                f"定义 {index_type}/{metric_type}；请删除集合重建"
+            )
+    #   5. 标量索引：缺失时逐个幂等补建（只影响过滤性能，不拒绝服务）。
     for field_name in spec.scalar_index_fields:
         if _describe_field_index(client, collection_name, field_name) is not None:
             continue

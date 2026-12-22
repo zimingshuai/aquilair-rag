@@ -98,3 +98,24 @@ def test_log_dir_env_override_keeps_empty_trace_file(tmp_path, monkeypatch) -> N
     config = Config(_write_config(tmp_path, "", ""))
     assert config.LOG_DIR == str(tmp_path / "isolated")
     assert config.RETRIEVAL_TRACE_FILE == ""
+
+
+# ===========三、BM25 第三路配置==========
+def test_bm25_defaults_and_values(tmp_path) -> None:
+    """bm25_enabled 默认关闭、权重默认 1.0；显式配置按值生效。"""
+    config = Config(_write_config(tmp_path, "", ""))
+    assert config.BM25_ENABLED is False
+    assert config.BM25_WEIGHT == 1.0
+    config = Config(
+        _write_config(tmp_path, "", "bm25_enabled = true\nbm25_weight = 0.5")
+    )
+    assert config.BM25_ENABLED is True
+    assert config.BM25_WEIGHT == 0.5
+
+
+def test_invalid_bm25_values_raise(tmp_path) -> None:
+    """非布尔 bm25_enabled 与负权重在配置校验期抛错并点名字段。"""
+    with pytest.raises(ValueError, match="bm25_enabled"):
+        Config(_write_config(tmp_path, "", "bm25_enabled = maybe"))
+    with pytest.raises(ValueError, match="bm25_weight"):
+        Config(_write_config(tmp_path, "", "bm25_weight = -1"))

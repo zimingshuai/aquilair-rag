@@ -27,7 +27,7 @@ from vector_store.ontology_store import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
 from vector_store.ontology_ledger import OntologyLedger
-from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
+from vector_store.schemas import BM25_SPARSE_FIELD, ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、编排常量==========
@@ -153,6 +153,7 @@ class OntologyRetriever:
             collection_name=self.store.collection_name_for(project_id),
             output_fields=tuple(ONTOLOGY_OUTPUT_FIELDS),
             metric_type=self.config.METRIC_TYPE,
+            bm25_field=BM25_SPARSE_FIELD,
         )
         hits = self.retrieval_service.retrieve(
             trimmed_query,

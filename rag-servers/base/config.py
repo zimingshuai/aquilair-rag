@@ -179,6 +179,15 @@ class Config:
         )
         self.TRACE_PATH_DETAILS = raw_path_details in ("true", "1", "yes", "on")
         self._raw_trace_path_details = raw_path_details
+        # BM25_ENABLED：是否在混合检索里追加 BM25 第三路（要求元素集合已含
+        # bm25_sparse 函数字段，否则检索会失败）；默认关闭，集合迁移后开启。
+        raw_bm25_enabled = (
+            self.cf.get("retrieval", "bm25_enabled", fallback="false").strip().lower()
+        )
+        self.BM25_ENABLED = raw_bm25_enabled in ("true", "1", "yes", "on")
+        self._raw_bm25_enabled = raw_bm25_enabled
+        # BM25_WEIGHT：BM25 第三路融合权重（仅 weighted 融合生效）。
+        self.BM25_WEIGHT = self.cf.getfloat("retrieval", "bm25_weight", fallback=1.0)
 
         #   5. 应用配置
         # APP_HOST：服务监听地址（api/admin.py 启动参数读取）。
@@ -232,6 +241,15 @@ class Config:
             violations.append(
                 f"[retrieval] trace_path_details={self._raw_trace_path_details!r} 非法，"
                 f"可选：{VALID_BOOLEAN_TEXTS}"
+            )
+        if self._raw_bm25_enabled not in VALID_BOOLEAN_TEXTS:
+            violations.append(
+                f"[retrieval] bm25_enabled={self._raw_bm25_enabled!r} 非法，"
+                f"可选：{VALID_BOOLEAN_TEXTS}"
+            )
+        if self.BM25_WEIGHT < 0:
+            violations.append(
+                f"[retrieval] bm25_weight={self.BM25_WEIGHT} 不可为负"
             )
         if self.FUSION_STRATEGY not in VALID_FUSION_STRATEGIES:
             violations.append(
