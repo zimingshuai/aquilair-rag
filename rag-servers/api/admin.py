@@ -168,7 +168,7 @@ admin_app = create_admin_app()
 
 if __name__ == "__main__":
     # 调试入口：uvicorn 启动；监听地址来自 config.ini [app] host，
-    # 管理端口来自 [app] admin_port（默认 8001）。
+    # 管理端口来自 [app] admin_port（默认 9601）。
     import uvicorn
 
     uvicorn.run("api.admin:admin_app", host=config.APP_HOST, port=config.ADMIN_PORT)

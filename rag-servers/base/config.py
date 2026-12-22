@@ -193,7 +193,7 @@ class Config:
         # APP_HOST：服务监听地址（api/admin.py 启动参数读取）。
         self.APP_HOST = self.cf.get("app", "host", fallback="0.0.0.0")
         # ADMIN_PORT：内部管理服务监听端口（api/admin.py，独立部署暴露）。
-        self.ADMIN_PORT = self.cf.getint("app", "admin_port", fallback=8001)
+        self.ADMIN_PORT = self.cf.getint("app", "admin_port", fallback=9601)
         # ADMIN_API_KEY：内部管理接口 Bearer 密钥（环境变量优先于配置文件；
         # 为空时 api 层 fail-closed，拒绝所有 /api/* 请求并提示补配）。
         self.ADMIN_API_KEY = os.getenv(

@@ -2,7 +2,7 @@
 
 **本体知识库检索服务**：把本体管理平台工作区模型里的**规则、动作、函数**（业务定义复杂、数量多）同步进 Milvus，供智能体用自然语言语义检索取得它们的完整结构化定义（`payload`）。实体、属性、关系不入本服务（它们的精确查询与清单走数据库或平台）。本服务只做检索，答案生成归调用方智能体。
 
-对外是一个 FastAPI 应用（默认端口 8001）：`/v1/*` 是供 MCP 封装方对接的查询接口（知识库目录、按项目检索、按条目取详情），`/api/*` 是内部管理接口（本体同步、元素运维、系统总览）。
+对外是一个 FastAPI 应用（默认端口 9601）：`/v1/*` 是供 MCP 封装方对接的查询接口（知识库目录、按项目检索、按条目取详情），`/api/*` 是内部管理接口（本体同步、元素运维、系统总览）。
 
 > 项目：aquilair-rag。文档库检索（MinIO 文档解析、OCR、切分、同步）与 RAGAS 评估不包含在本项目里，完整可运行的版本见归档标签 `archive/documents-2026-12-18`。
 
@@ -130,7 +130,7 @@ rag-servers/
 
 | 项 | 改哪里 | 说明 |
 | --- | --- | --- |
-| 监听端口 | `config.ini` → `[app] admin_port` | 默认 8001 |
+| 监听端口 | `config.ini` → `[app] admin_port` | 默认 9601 |
 | 管理密钥 | `.env` → `RAG_ADMIN_API_KEY` | 为空时 `/api/*` 全部返回 401；未配置调用方 Key 时也用于 `/v1/*` |
 | 调用方 API Key | `.env` → `RAG_API_KEYS` | JSON 数组，服务端只存 SHA-256 哈希；每把 Key 可限定可访问的项目与每分钟请求上限，格式见 `.env.example` |
 | 限流缺省值 | `config.ini` → `[app] search_rate_limit_per_minute` | 每个 Key 每分钟请求上限；0 = 关闭 |
@@ -237,15 +237,15 @@ uv run -m ingestion.ontology.elements   # 用内置示例模型打印入库三�
 uv run -m api.admin
 
 # 5. 首次同步本体元数据（需 .env 已配 RAG_METADATA_API_TOKEN 与向量密钥）
-curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:8001/api/ontology/sync
-curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:8001/api/ontology/model
+curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/ontology/sync
+curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/ontology/model
 
 # 6. 系统总览与 v1 查询接口
-curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:8001/api/system/overview
-curl -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:8001/v1/knowledge-bases
+curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/system/overview
+curl -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:9601/v1/knowledge-bases
 # 检索：knowledge_ids 必填（写 ontology:<项目ID>；不传返回 422，没有默认项目）
 curl -X POST -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/json" \
-  -d '{"query":"库存风险金额怎么算","knowledge_ids":["ontology:<项目ID>"]}' http://127.0.0.1:8001/v1/retrieval/search
+  -d '{"query":"库存风险金额怎么算","knowledge_ids":["ontology:<项目ID>"]}' http://127.0.0.1:9601/v1/retrieval/search
 ```
 
 ## 工程质量与运维

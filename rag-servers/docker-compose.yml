@@ -7,7 +7,7 @@ services:
     env_file:
       - .env
     ports:
-      - "8001:8001"
+      - "9601:9601"
     volumes:
       - ./config.ini:/app/config.ini:ro
       - ./logs:/app/logs
@@ -21,6 +21,6 @@ services:
       - --host
       - 0.0.0.0
       - --port
-      - "8001"
+      - "9601"
       - --workers
       - "1"

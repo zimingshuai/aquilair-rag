@@ -119,7 +119,7 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 
 ## 运行评估
 
-评估默认指向**评估实例**（端口 9609，日志隔离到 `eval/reports/logs`），8001 生产服务的日志不会被评估查询污染。评估实例只需起一次，保持运行即可。
+评估默认指向**评估实例**（端口 9609，日志隔离到 `eval/reports/logs`），9601 生产服务的日志不会被评估查询污染。评估实例只需起一次，保持运行即可。
 
 ```powershell
 # 终端 A（一次性，保持运行）：起评估实例（9609 + 独立日志目录）
@@ -142,7 +142,18 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 - 报告输出到 `eval/reports/report-<时间>.json` 与 `.md`（目录已 gitignore），终端同时打印 Markdown 摘要；`details` 里逐条记录了返回的 top 引用码与命中情况。
 - runner 按响应体 `trace_ids` 去 `eval/config.ini` 的 `trace_dir`（默认 `reports/logs`，即评估实例的日志目录；`--trace-dir` 可覆盖，相对路径按当前目录解析）下扫描 `*/retrieval_trace.jsonl`，取 `stages.search.paths` 计算分路指标；读不到 trace 时只缺分路指标并提示。
 - 有查询请求失败（网络/HTTP 错误）时 runner 以退出码 1 结束并打印警告。
-- 要评估 8001 生产服务：`--base-url http://127.0.0.1:8001 --trace-dir ../rag-servers/logs`（注意评估产生的 trace 会写进生产当日日志）。
+- 要评估 9601 生产服务：`--base-url http://127.0.0.1:9601 --trace-dir ../rag-servers/logs`（注意评估产生的 trace 会写进生产当日日志）。
+
+### 部署到服务器后怎么跑评估（如公司物理机）
+
+评估是独立 CLI，不是服务接口：服务 `/docs`（生产 9601 与评估实例 9609 都是同一套应用）只列出服务自身的 HTTP 接口，评估不进入服务运行时、不暴露 HTTP 接口。部署到服务器后：
+
+- **在服务器上直接跑（推荐）**：把 `eval/` 目录（`datasets/` + `scripts/`）与 `eval/.env`（至少 `EVAL_SERVICE_API_KEY`；只有换题/重生成评估集才需要 `EVAL_LLM_API_KEY`）放到服务器，用 Python 3.10+ 执行（只用标准库，不依赖 rag-servers 的虚拟环境；`export_corpus.py` 例外，需要 pymilvus）：
+  `python eval/scripts/run_eval.py --base-url http://127.0.0.1:9601 --trace-dir <服务日志根目录>`
+  `--trace-dir` 指向服务写 trace 的日志根目录（能读到 `YYYY-MM-DD/retrieval_trace.jsonl` 才有分路指标；读不到时只缺分路指标，也可加 `--no-trace`）。注意这会把评估请求的 trace 写进生产当日日志。
+- **隔离评估流量**：在服务器上另起一个同代码的评估实例（独立端口如 9609 + 独立 `RAG_LOG_DIR`，参考 `start_eval_service.ps1`），把 `eval/config.ini` 的 `base_url` 指向它（默认即 `http://127.0.0.1:9609`）、`trace_dir` 指向其日志目录；之后无参数 `run_eval.py` 即可，不污染 9601 生产日志。
+- **从远端机器评估**：`--base-url http://<服务器IP>:9601 --no-trace`（需要服务端口可达 + 服务 API Key；没有 trace 就没有分路指标与延迟阶段拆分）。
+- 容器部署（`Dockerfile` / `docker-compose.yml`）只包含服务本身、不含 `eval/`；可在宿主机跑评估脚本，或用镜像里的 Python 临时执行。
 
 ## 两路基线结果（2026-12-21，迁移前，评估集 v2，131 条，top_k=5，模板版 search_text）
 
@@ -184,7 +195,7 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 服务侧实现（分支 `feat/bm25-third-path`）：
 - 集合：`search_text` 开启 chinese 分词器，新增 `bm25_sparse`（BM25 函数输出）及其 `SPARSE_INVERTED_INDEX / BM25` 索引（共 14 字段）；入库链路不变（`search_text` 未变，双向量照旧）。
 - 检索：`[retrieval] bm25_enabled=true` 时追加第三个 `AnnSearchRequest`（数据为原始 query、`metric_type=BM25`）；RRF 天然支持三路，`weighted` 用 `bm25_weight`；trace 的 `paths` 多一路 `bm25`，阶段带 `bm25: true`。
-- 闸门：代码缺省 `bm25_enabled=false` → 按 13 字段旧规格工作，与旧集合兼容；开启需迁移集合（`rag-servers/scripts/migrate_bm25_collections.py` 复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。**2026-12-22 生产已迁移并启用**：`collection_prefix = elements_bm25`、`bm25_enabled = true`，旧 `elements_*` 已删除，8001 与 9609 已重启。
+- 闸门：代码缺省 `bm25_enabled=false` → 按 13 字段旧规格工作，与旧集合兼容；开启需迁移集合（`rag-servers/scripts/migrate_bm25_collections.py` 复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。**2026-12-22 生产已迁移并启用**：`collection_prefix = elements_bm25`、`bm25_enabled = true`，旧 `elements_*` 已删除，9601 与 9609 已重启。
 - 用真实服务代码在临时集合上复验：三路 Hit@1 0.9244 / Hit@5 0.9916，与离线实验一致。
 
 生产迁移后已重跑评估（2026-12-22，评估实例 9609，报告 `eval/reports/report-20261222-113850.json`，与上表 A 方案一致）：Hit@1 0.9244 / Hit@5 0.9916 / Recall@5 0.9672 / FullRecall@5 0.9496 / MRR@10 0.9552 / NDCG@5 0.9524 / MAP@5 0.9385；分类别 `refcode` 0.692 / 1.000、`code` 0.923 / 0.923、`semantic` 1.000 / 1.000；分路 bm25 Hit@1 0.866 / Hit@5 1.000 / Recall@5 0.974 / 独占命中率 0.042，dense 0.857 / 0.933，sparse 0.781 / 0.899；边界约束 0 违规、错误 0；与两路基线对比无退化指标。`run_eval.py --baseline` 与同一评估集 v2 的历史报告仍可直接对比。
