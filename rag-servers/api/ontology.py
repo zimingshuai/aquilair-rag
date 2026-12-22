@@ -1,12 +1,13 @@
-"""本体元数据管理端点：触发同步、查询模型状态、列举/查询单个元素与项目下线清理。
+"""本体元数据管理端点：触发同步、注册新项目、查询模型状态、列举/查询单个元素与项目下线清理。
 
-主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、模型
-状态查询（支持全部项目聚合或单项目过滤）、元素列举（类型 / 关键字 /
-项目 / 停用开关 / 条数上限）、单元素引用码（可带项目限定）与已移除
-项目的清理删除。
-主要 Output：统一信封——同步触发回执、本体模型账本行（聚合列表
-或单项目行）、精简元素列表（带来源项目 model_id）、元素全量账本行与
-项目清理回执（集合删除 + 账本行删除）。
+主要 Input：管理后台的 HTTP 请求——本体同步触发（可选 force）、新项目
+注册（项目 ID 与 force）、模型状态查询（支持全部项目聚合或单项目过滤）、
+元素列举（类型 / 关键字 / 项目 / 停用开关 / 条数上限）、单元素引用码
+（可带项目限定）与已移除项目的清理删除。
+主要 Output：统一信封——同步触发回执、新项目注册回执（写配置 + 后台
+同步该项目）、本体模型账本行（聚合列表或单项目行）、精简元素列表
+（带来源项目 model_id）、元素全量账本行与项目清理回执（集合删除 +
+账本行删除）。
 
 职责边界：本模块只做鉴权透传、参数校验、信封组装与编排委托——本体
 同步的唯一写入链路是 ``ingestion/ontology/indexer.py``（逐项目：拉取→校验→编码
@@ -31,16 +32,17 @@ from pydantic import BaseModel
 
 from api.envelope import error, ok
 from base.create_logger import bind_request_id, get_request_id, logger
-from base.config import OntologyConfig
+from base.config import append_project_id_to_config, shared_ontology_config
 from base.metrics import observe_job
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.ontology_store import OntologyStore
+from vector_store.schemas import MODEL_ID_MAX_LENGTH, project_collection_name
 
 
 # ===========一、模块常量==========
-# ontology_config：本体配置单例（导入期即 fail-fast 校验 config.ini [ontology] 段）。
-ontology_config = OntologyConfig()
+# ontology_config：进程内共享本体配置（导入期即 fail-fast 校验 config.ini [ontology] 段）。
+ontology_config = shared_ontology_config()
 # _ONTOLOGY_SYNC_LOCK：本进程触发式同步互斥锁（非阻塞获取，防重复触发双跑）。
 _ONTOLOGY_SYNC_LOCK = threading.Lock()
 # MAX_LIST_LIMIT：元素列举单次返回条数上限（管理面防御上限，防响应过大）。
@@ -116,6 +118,15 @@ class OntologySyncRequest(BaseModel):
     force: bool = False
 
 
+class OntologyProjectRegisterRequest(BaseModel):
+    """POST /api/ontology/projects 请求体：新项目注册参数。"""
+
+    # project_id：待注册的本体项目 ID（必填）。
+    project_id: str
+    # force：True 时该项目的同步跳过快照哈希变更检测，强制重建入库。
+    force: bool = False
+
+
 # ===========四、路由装配与端点==========
 def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
     """构建本体管理路由并统一挂载管理鉴权依赖。
@@ -124,7 +135,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         require_admin: 管理鉴权 FastAPI 依赖（来自 ``api.admin``，内部读取
             其模块级密钥变量）。
     Returns:
-        已挂四个本体端点的路由器（由 ``create_admin_app`` 装配进应用）。
+        已挂五个本体端点的路由器（由 ``create_admin_app`` 装配进应用）。
     """
     # router：全部端点统一携带鉴权依赖的管理路由器。
     router = APIRouter(dependencies=[Depends(require_admin)])
@@ -182,6 +193,85 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 "sync_triggered": True,
             },
             message="本体同步已在后台启动，可轮询模型状态端点获取进度",
+        )
+
+    @router.post("/api/ontology/projects", response_model=None)
+    def register_ontology_project(
+        payload: OntologyProjectRegisterRequest,
+    ) -> dict | JSONResponse:
+        """注册新本体项目并后台触发该项目同步（写 config.ini + 刷新共享配置）。
+
+        Args:
+            payload: 请求体 ``{"project_id": str, "force": bool}``。
+        Returns:
+            成功信封携带 ``{project_id, registered, force, sync_triggered}``；
+            参数非法 400；项目已配置或已有同步在执行 409；写配置失败 500。
+        """
+        # project_id：去首尾空白后的新项目 ID。
+        project_id = payload.project_id.strip()
+        # force：是否强制重建（透传给该项目同步）。
+        force = payload.force
+        #   1. 参数校验：非空、无逗号与空白、长度与集合名合法。
+        if not project_id:
+            return error(400, "project_id 不可为空")
+        if "," in project_id or any(char.isspace() for char in project_id):
+            return error(400, f"project_id={project_id!r} 非法，不可包含逗号或空白字符")
+        if len(project_id.encode("utf-8")) > MODEL_ID_MAX_LENGTH:
+            return error(
+                400,
+                f"project_id 长度超过上限 {MODEL_ID_MAX_LENGTH} 字节（UTF-8）",
+            )
+        try:
+            project_collection_name(ontology_config.COLLECTION_PREFIX, project_id)
+        except ValueError as exc:
+            return error(400, str(exc))
+        if project_id in ontology_config.PROJECT_IDS:
+            return error(409, f"项目 {project_id!r} 已在配置 project_ids 内")
+        #   2. 非阻塞获取同步锁：拿不到说明已有同步在执行（不写配置）。
+        if not _ONTOLOGY_SYNC_LOCK.acquire(blocking=False):
+            return error(409, "已有一轮本体同步在执行，请稍后再触发")
+        #   3. 持久化到 config.ini 并刷新进程内共享配置（失败释放锁返回 500）。
+        try:
+            append_project_id_to_config(project_id, ontology_config.CONFIG_FILE)
+            ontology_config.reload()
+        except Exception as exc:
+            _ONTOLOGY_SYNC_LOCK.release()
+            logger.exception("====新项目注册失败==: 项目 %s", project_id)
+            return error(500, f"新项目注册失败：{exc}")
+        request_id = get_request_id()
+
+        def _run() -> None:
+            """后台同步新注册项目并保证释放互斥锁（异常只进日志）。"""
+            bind_request_id(request_id)
+            try:
+                summary = _get_indexer().sync(force=force, project_ids=(project_id,))
+                logger.info(
+                    "====新项目注册同步完成==: 项目 %s，成功 %s 个项目，失败 %s 个，汇总 %s",
+                    project_id,
+                    len(summary.get("results", [])),
+                    len(summary.get("failures", {})),
+                    summary,
+                )
+                observe_job(
+                    "ontology",
+                    "error" if summary.get("failures") else "success",
+                )
+            except Exception:
+                observe_job("ontology", "error")
+                logger.exception("====新项目注册同步失败==: 项目 %s", project_id)
+            finally:
+                _ONTOLOGY_SYNC_LOCK.release()
+
+        #   4. 投递后台线程：立即返回注册回执，进度经模型状态端点轮询。
+        threading.Thread(target=_run, daemon=True, name="ontology-project-sync").start()
+        return ok(
+            {
+                "project_id": project_id,
+                "registered": True,
+                "force": force,
+                "sync_triggered": True,
+            },
+            message="新项目已注册并已在后台启动同步，可轮询模型状态端点获取进度",
         )
 
     @router.get("/api/ontology/model", response_model=None)

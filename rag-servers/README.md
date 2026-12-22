@@ -92,7 +92,7 @@ rag-servers/
 | 参数 | 改哪里 | 说明 |
 | --- | --- | --- |
 | **平台接口根地址** | `config.ini` → `[ontology] platform_base_url` | **必填**，网关前缀（不含 `/v1/...`）；缺失或协议非法时初始化即报错 |
-| **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔） | **必填**；每个项目一个独立元素集合（物理隔离）；新增项目后同步一次即自动建集合入库 |
+| **本体项目 ID 列表** | `config.ini` → `[ontology] project_ids`（逗号分隔） | **必填**；每个项目一个独立元素集合（物理隔离）；新增项目可经 `POST /api/ontology/projects` 注册并后台同步（写回 `project_ids`，无需重启，自动建集合入库） |
 | **入库元素类型** | `config.ini` → `[ontology] indexed_element_types` | **必填**，取值属于可入库三类 `INDEXABLE_ELEMENT_TYPES`（`rule` / `action` / `function`）；增删类型后需重新同步（`force: true`） |
 | 平台接口令牌 | `.env` → `RAG_METADATA_API_TOKEN` | 登录态 JWT（不含 `Bearer` 前缀），约 12 小时过期；缺失或过期时同步在拉取一步以鉴权失败结束 |
 | 本体 Milvus database | `config.ini` → `[ontology] database_name` | **必填**，当前 `aquilair_data_rag` |
@@ -104,6 +104,8 @@ rag-servers/
 | 字符串长度上限 | `vector_store/schemas.py` → `*_MAX_LENGTH` 常量 | 按 UTF-8 字节计（Milvus VARCHAR 口径） |
 
 > **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测 → 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再清理旧行）→ 写账本。单项目失败只在该项目账本标记失败并继续其它项目。
+>
+> **新项目注册**：`POST /api/ontology/projects`（管理鉴权，请求体 `{"project_id": "<新项目ID>", "force": false}`）：校验项目 ID → 追加写入 `config.ini [ontology] project_ids` → 刷新进程内共享配置 → 后台同步该项目（复用现有同步锁、账本与集合自动创建）并立即返回注册回执；无需重启，新项目即可被 `/v1/knowledge-bases` 列出、经 `ontology:<新项目ID>` 检索并可通过管理端点查询。重复项目 409；已有同步在执行 409（不写配置）；同步失败项目保留在配置内并在账本标 failed。`RAG_API_KEYS` 中带 `knowledge_ids` 白名单的 Key 新增项目后仍需更新白名单并重启才能访问。容器部署需保证 `config.ini` 以可写方式挂载。
 
 ### 2) 向量模型（`vector_store/embedding_client.py`）
 
@@ -239,6 +241,9 @@ uv run -m api.admin
 # 5. 首次同步本体元数据（需 .env 已配 RAG_METADATA_API_TOKEN 与向量密钥）
 curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/ontology/sync
 curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/ontology/model
+# 注册新项目并后台触发该项目同步（写回 config.ini [ontology] project_ids，无需重启）
+curl -X POST -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" -H "Content-Type: application/json" \
+  -d '{"project_id":"<新项目ID>","force":false}' http://127.0.0.1:9601/api/ontology/projects
 
 # 6. 系统总览与 v1 查询接口
 curl -H "Authorization: Bearer <RAG_ADMIN_API_KEY>" http://127.0.0.1:9601/api/system/overview
@@ -264,6 +269,6 @@ uv export --format requirements-txt --no-hashes --no-dev -o .tmp-req.txt
 uv run cyclonedx-py requirements .tmp-req.txt -o sbom.json
 ```
 
-- **项目增减**：新增项目时把 ID 追加到 `[ontology] project_ids` 并重启，再触发一次同步；项目下线时先从 `project_ids` 移除并重启，再用 `DELETE /api/ontology/projects/{project_id}` 清理它的元素集合与账本行。
-- **容器化**：`rag-servers/Dockerfile` 以非 root 用户运行，`docker-compose.yml` 提供单机部署示例；容器固定 `--workers 1`。
+- **项目增减**：新增项目可调 `POST /api/ontology/projects`（写 `[ontology] project_ids` + 刷新进程内共享配置 + 后台同步该项目，无需重启）；也可手动把 ID 追加到 `[ontology] project_ids` 后重启再触发同步。项目下线时先从 `project_ids` 移除并重启，再用 `DELETE /api/ontology/projects/{project_id}` 清理它的元素集合与账本行。
+- **容器化**：`rag-servers/Dockerfile` 以非 root 用户运行，`docker-compose.yml` 提供单机部署示例；容器固定 `--workers 1`。`config.ini` 需以可写方式挂载（新项目注册接口要写回 `[ontology] project_ids`）。
 - **存储组件部署**：Milvus 的部署与连接参数见 `../References/RAG存储组件部署记录.md`。

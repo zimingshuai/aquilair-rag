@@ -124,9 +124,10 @@ class OntologyIndexer:
         ledger（Milvus 账本）、embedder（双向量编码客户端）与 builder
         （单元化函数）。
     Return:
-        ``sync(force)`` 返回多项目汇总字典（``projects``/``results``/
-        ``failures`` 等，见方法说明）；单项目部署下失败时账本标记 failed
-        并原样抛出异常，多项目部署下单项目失败记账并继续其余项目。
+        ``sync(force, project_ids=None)`` 返回本轮目标项目的汇总字典
+        （``projects``/``results``/``failures`` 等，见方法说明）；单项目
+        部署下失败时账本标记 failed 并原样抛出异常，多项目部署下单项目
+        失败记账并继续其余项目。
     """
 
     def __init__(
@@ -160,11 +161,9 @@ class OntologyIndexer:
             None。
         """
         self.config = config
-        # project_ids：本轮同步的项目列表（构造时固化，不随 config 事后变动）。
-        self.project_ids = tuple(project_ids) if project_ids else tuple(config.PROJECT_IDS)
-        # project_id / platform_url：主项目 ID（首个，兼容单项目语义的引用
-        # 入口）与平台地址，账本写入与失败标记全程使用当前项目 ID。
-        self.project_id = self.project_ids[0]
+        # _project_ids_override：构造注入的项目列表覆盖（None 表示动态跟随配置）。
+        self._project_ids_override = tuple(project_ids) if project_ids else None
+        # platform_url：平台地址（账本行写入使用）。
         self.platform_url = config.PLATFORM_BASE_URL
         # indexed_element_types：入库并参与检索的元素类型（构造时固化；
         # 单元化只构建该集合内的元素）。
@@ -184,28 +183,44 @@ class OntologyIndexer:
         self._sync_lock = threading.Lock()
         self.logger = logger
 
+    @property
+    def project_ids(self) -> tuple[str, ...]:
+        """当前生效的项目 ID 列表（构造覆盖优先，否则动态读取配置）。"""
+        return self._project_ids_override or tuple(self.config.PROJECT_IDS)
+
+    @property
+    def project_id(self) -> str:
+        """当前主项目 ID（当前生效列表首项）。"""
+        return self.project_ids[0]
+
     # ===========三 1、同步入口==========
-    def sync(self, force: bool = False) -> dict:
+    def sync(
+        self,
+        force: bool = False,
+        project_ids: tuple[str, ...] | None = None,
+    ) -> dict:
         """执行一轮同步：逐项目拉取 → 变更检测 → 校验 → 编码入库 → 记账。
 
         Args:
             force: True 时跳过内容哈希变更检测，强制重建入库。
+            project_ids: 本轮显式指定的目标项目列表（非空时优先于构造
+                覆盖与配置列表；用于单项目定向同步）。
         Returns:
             汇总字典：
-            - ``model_id``：主项目 ID（首个，兼容单项目读取）；
+            - ``model_id``：本轮目标首项项目 ID（兼容单项目读取）；
             - ``skipped``：全部项目都因内容未变跳过时 True；
             - ``projects``：项目 ID -> 成功统计字典（键为 ``model_id``/
               ``revision``/``skipped``/``element_count``/``counts_by_type``/
               ``warnings``/``synced_at``）；
-            - ``results``：成功统计列表（按配置项目顺序）；
+            - ``results``：成功统计列表（按本轮目标项目顺序）；
             - ``failures``：项目 ID -> 失败原因文本（含异常类型名）。
         Raises:
             OntologySyncBusyError: 已有一轮同步在执行时抛出。
-            OntologyValidationError: 模型校验不通过时抛出（单项目部署）。
-            ValueError: 单元化元素行契约不满足时抛出（单项目部署）。
+            OntologyValidationError: 模型校验不通过时抛出（单目标）。
+            ValueError: 单元化元素行契约不满足时抛出（单目标）。
             Exception: 拉取、查询账本、集合准备、编码或写入失败时原样
-                抛出（账本已标记失败；仅单项目部署——多项目部署下单项目
-                失败记录进 ``failures`` 并继续其余项目）。
+                抛出（账本已标记失败；仅本轮目标长度为 1 时抛出——多目标
+                下单项目失败记录进 ``failures`` 并继续其余项目）。
         """
         #   1. 并发保护：非阻塞获取锁，拿不到说明已有一轮同步在执行。
         if not self._sync_lock.acquire(blocking=False):
@@ -213,27 +228,30 @@ class OntologyIndexer:
                 "已有一轮本体同步在执行，请等待当前同步完成后再触发"
             )
         try:
-            return self._run_sync(force)
+            # targets：本轮目标项目（显式非空入参优先，其次构造覆盖 / 配置）。
+            targets = tuple(project_ids) if project_ids else self.project_ids
+            return self._run_sync(force, targets)
         finally:
             self._sync_lock.release()
 
-    def _run_sync(self, force: bool) -> dict:
+    def _run_sync(self, force: bool, targets: tuple[str, ...]) -> dict:
         """在持有同步锁的前提下逐项目执行同步链路并汇总结果。
 
-        多项目部署下单项目失败只记失败原因并继续其余项目（互不影响）；
-        单项目部署下失败原样重抛（与既有行为一致）。
+        多目标下单项目失败只记失败原因并继续其余目标（互不影响）；
+        单目标下失败原样重抛（与既有行为一致）。
 
         Args:
             force: True 时跳过变更检测强制重建。
+            targets: 本轮目标项目 ID 列表（非空）。
         Returns:
             汇总字典（字段见 ``sync`` 的 Returns 说明）。
         Raises:
-            Exception: 单项目部署且本轮失败时原样重抛首个异常。
+            Exception: 本轮目标只有一个且失败时原样重抛首个异常。
         """
         # projects：项目 ID -> 成功统计；failures：项目 ID -> 失败异常。
         projects: dict[str, dict] = {}
         failures: dict[str, Exception] = {}
-        for project_id in self.project_ids:
+        for project_id in targets:
             try:
                 projects[project_id] = self._sync_one(project_id, force)
             except Exception as exc:
@@ -241,14 +259,14 @@ class OntologyIndexer:
                 self.logger.error(
                     "====本体同步项目失败==: 项目 %s，原因 %s", project_id, exc
                 )
-        #   1. 单项目部署保持既有语义：失败原样抛出（调用方按异常处置）。
-        if failures and len(self.project_ids) == 1:
+        #   1. 单目标保持既有语义：失败原样抛出（调用方按异常处置）。
+        if failures and len(targets) == 1:
             raise next(iter(failures.values()))
-        # results：成功统计按配置顺序排列；skipped：全部项目都跳过（且无失败）。
-        results = [projects[pid] for pid in self.project_ids if pid in projects]
+        # results：成功统计按本轮目标顺序排列；skipped：全部目标都跳过（且无失败）。
+        results = [projects[pid] for pid in targets if pid in projects]
         skipped = bool(results) and not failures and all(r["skipped"] for r in results)
         return {
-            "model_id": self.project_id,
+            "model_id": targets[0],
             "skipped": skipped,
             "projects": projects,
             "results": results,

@@ -9,7 +9,8 @@ services:
     ports:
       - "9601:9601"
     volumes:
-      - ./config.ini:/app/config.ini:ro
+      # config.ini 以可写方式挂载：POST /api/ontology/projects 注册新项目时需写回该文件
+      - ./config.ini:/app/config.ini
       - ./logs:/app/logs
     restart: unless-stopped
     command:

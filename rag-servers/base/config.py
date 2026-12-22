@@ -25,8 +25,10 @@ from base.config_constants import (
 from base.api_keys import parse_api_keys
 from base.ontology_config import (
     OntologyConfig as OntologyConfig,
+    append_project_id_to_config as append_project_id_to_config,
     parse_indexed_element_types as parse_indexed_element_types,
     parse_project_ids as parse_project_ids,
+    shared_ontology_config as shared_ontology_config,
 )
 
 

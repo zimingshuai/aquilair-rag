@@ -14,7 +14,7 @@ import requests
 
 # base.create_logger：包级日志记录器；导入时完成 .env 加载与日志器装配。
 from base.create_logger import logger
-from base.config import OntologyConfig
+from base.config import OntologyConfig, shared_ontology_config
 
 
 # ===========一、协议常量与异常==========
@@ -47,7 +47,7 @@ class MetadataClient:
     """调用本体管理平台接口拉取工作区模型。
 
     Input:
-        config: 本体配置实例（缺省构造 ``OntologyConfig()``）。
+        config: 本体配置实例（缺省取进程内共享配置 ``shared_ontology_config()``）。
     Return:
         通过 ``fetch_workspace_model`` 返回工作区模型字典；失败按异常
         类型抛 ``MetadataAuthError`` / ``MetadataRequestError`` /
@@ -58,12 +58,12 @@ class MetadataClient:
         """保存本体配置并复用包级日志记录器。
 
         Args:
-            config: 本体配置实例；缺省时构造 ``OntologyConfig()``。
+            config: 本体配置实例；缺省时取进程内共享配置。
         Returns:
             None。
         """
         # config：本体配置（平台地址、项目 ID、令牌、超时）。
-        self.config = config or OntologyConfig()
+        self.config = config or shared_ontology_config()
         # logger：复用服务统一日志记录器（不单独建器）。
         self.logger = logger
 

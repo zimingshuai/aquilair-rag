@@ -23,7 +23,7 @@ from pymilvus import DataType, FieldSchema
 
 from base.config import Config
 from base.create_logger import logger
-from base.config import OntologyConfig
+from base.config import OntologyConfig, shared_ontology_config
 from vector_store.filters import escape_expr
 from vector_store.ledger import (
     PLACEHOLDER_INDEX_TYPE as PLACEHOLDER_INDEX_TYPE,
@@ -147,12 +147,12 @@ class OntologyLedger(MilvusLedgerBase):
         """初始化本体账本（不连接 Milvus，客户端惰性创建）。
 
         Args:
-            config: 本体配置；缺省按 ``OntologyConfig()`` 从 config.ini 读取。
+            config: 本体配置；缺省取进程内共享配置（读取 config.ini）。
             client: 注入的 MilvusClient 替身；缺省首次使用时惰性创建。
         Returns:
             None。
         """
-        self.config = config or OntologyConfig()
+        self.config = config or shared_ontology_config()
         # conf：全局连接配置（仅取 Milvus 主机与端口；database / 超时取本体段值）。
         conf = Config()
         super().__init__(

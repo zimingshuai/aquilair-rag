@@ -23,6 +23,7 @@ Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
 import configparser
 import os
 import re
+import tempfile
 
 # DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
 # 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
@@ -114,6 +115,8 @@ class OntologyConfig:
         Raises:
             ValueError: 任一配置项非法时抛出，消息一次性列出全部违规项。
         """
+        # CONFIG_FILE：本实例绑定的配置文件路径（reload / 写配置时复用）。
+        self.CONFIG_FILE = config_file
         # cf：配置解析器；[ontology] 段缺失时 get 带 fallback 不抛错。
         self.cf = configparser.ConfigParser()
         self.cf.read(config_file, encoding="utf-8")
@@ -176,6 +179,21 @@ class OntologyConfig:
 
         #   4. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
+
+    def reload(self) -> None:
+        """原地重新读取同一配置文件并刷新全部配置属性。
+
+        共享配置对象身份保持不变（所有模块持有的引用同步可见新值）；
+        重新构造失败的校验异常按 ``OntologyConfig`` 构造语义原样抛出。
+
+        Returns:
+            None。
+        Raises:
+            ValueError: 重新读取的配置校验不通过时抛出。
+        """
+        # fresh：按同一配置文件路径重新构造的配置（校验失败直接抛出）。
+        fresh = OntologyConfig(self.CONFIG_FILE)
+        self.__dict__.update(fresh.__dict__)
 
     # ===========三、配置校验==========
     def _validate(self) -> None:
@@ -246,7 +264,147 @@ class OntologyConfig:
             )
 
 
-# ===========四、模块调试入口==========
+# ===========四、共享配置与项目追加==========
+# _SHARED_ONTOLOGY_CONFIG：进程内共享本体配置实例（首次调用构造并缓存）。
+_SHARED_ONTOLOGY_CONFIG: OntologyConfig | None = None
+
+
+def shared_ontology_config(config_file: str = DEFAULT_CONFIG_PATH) -> OntologyConfig:
+    """获取进程内共享本体配置实例（首次调用按配置文件构造并缓存）。
+
+    Args:
+        config_file: INI 配置文件路径，仅首次调用创建实例时使用。
+    Returns:
+        进程内唯一共享的 ``OntologyConfig`` 实例（reload 后所有持有者
+        可见新值）。
+    Raises:
+        ValueError: 配置文件校验不通过时抛出。
+    """
+    global _SHARED_ONTOLOGY_CONFIG
+    if _SHARED_ONTOLOGY_CONFIG is None:
+        _SHARED_ONTOLOGY_CONFIG = OntologyConfig(config_file)
+    return _SHARED_ONTOLOGY_CONFIG
+
+
+def _split_inline_comment(raw_value: str) -> tuple[str, str]:
+    """把配置行值拆成值部分与行尾注释（注释标记前须为行首或空白）。
+
+    Args:
+        raw_value: 配置行等号 / 冒号之后的原始文本。
+    Returns:
+        (值部分, 行尾注释部分)，无注释时注释部分为空串。
+    """
+    # match：值后以空白分隔的 # 或 ; 注释起始位置。
+    match = re.search(r"(^|\s+)([#;].*)$", raw_value)
+    if match:
+        return raw_value[: match.start()], raw_value[match.start():]
+    return raw_value, ""
+
+
+def append_project_id_to_config(
+    project_id: str, config_file: str = DEFAULT_CONFIG_PATH
+) -> tuple[str, ...]:
+    """向 config.ini 的 ``[ontology]`` 段追加一个新项目 ID（原子写入）。
+
+    保留其它段、注释、行顺序与原有换行风格（CRLF / LF），仅替换目标行
+    的值部分；缺 ``project_ids`` 时兼容改写旧键 ``project_id`` 行；不自动
+    新建段或键。写入采用同目录临时文件 + ``os.replace`` 原子覆盖，失败时
+    原文件不被破坏。
+
+    Args:
+        project_id: 待追加的本体项目 ID（不得已在列表内）。
+        config_file: INI 配置文件路径。
+    Returns:
+        追加后的完整项目 ID 元组（去重保序）。
+    Raises:
+        ValueError: 文件不存在、缺 ``[ontology]`` 段或两个键行、项目 ID
+            为空或已在列表内时抛出。
+        OSError: 临时文件写入或原子替换失败时原样抛出。
+    """
+    if not project_id or not project_id.strip():
+        raise ValueError("project_id 不可为空")
+    #   1. 读取原文（newline="" 保留 CRLF / LF 原貌）。
+    try:
+        with open(config_file, "r", encoding="utf-8", newline="") as handle:
+            original_text = handle.read()
+    except FileNotFoundError as exc:
+        raise ValueError(f"配置文件不存在：{config_file}") from exc
+    # lines：按物理行拆分并保留各行行尾换行符。
+    lines = original_text.splitlines(keepends=True)
+    #   2. 定位 [ontology] 段与 project_ids / project_id 行。
+    found_section = False
+    current_section = None
+    project_ids_index = None
+    legacy_project_id_index = None
+    section_pattern = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$")
+    key_pattern = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)(\s*[=:]\s*)(.*)$")
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        section_match = section_pattern.match(body)
+        if section_match:
+            current_section = section_match.group(1).strip().lower()
+            found_section = found_section or current_section == "ontology"
+            continue
+        if current_section != "ontology":
+            continue
+        key_match = key_pattern.match(body)
+        if not key_match:
+            continue
+        key = key_match.group(2).lower()
+        if key == "project_ids" and project_ids_index is None:
+            project_ids_index = index
+        elif key == "project_id" and legacy_project_id_index is None:
+            legacy_project_id_index = index
+    if not found_section:
+        raise ValueError(f"配置文件 {config_file} 缺少 [ontology] 段")
+    if project_ids_index is None and legacy_project_id_index is None:
+        raise ValueError(
+            f"配置文件 {config_file} 的 [ontology] 段缺少 project_ids 配置行"
+        )
+    #   3. 解析现有项目并校验重复，再按原行风格拼出新行。
+    target_index = (
+        project_ids_index if project_ids_index is not None else legacy_project_id_index
+    )
+    line = lines[target_index]
+    body = line.rstrip("\r\n")
+    line_ending = line[len(body):]
+    match = key_pattern.match(body)
+    leading, old_key, separator, raw_value = match.groups()
+    value_part, comment_part = _split_inline_comment(raw_value)
+    existing_ids = parse_project_ids(value_part)
+    if project_id in existing_ids:
+        raise ValueError(f"项目 {project_id!r} 已在配置 project_ids 内")
+    appended_ids = existing_ids + (project_id,)
+    new_key = old_key if project_ids_index is not None else "project_ids"
+    comment_text = comment_part.strip()
+    comment_suffix = f" {comment_text}" if comment_text else ""
+    lines[target_index] = (
+        f"{leading}{new_key}{separator}{','.join(appended_ids)}"
+        f"{comment_suffix}{line_ending}"
+    )
+    #   4. 原子写：同目录临时文件写完后 os.replace 覆盖原文件。
+    config_dir = os.path.dirname(os.path.abspath(config_file))
+    temp_path = None
+    try:
+        handle_fd, temp_path = tempfile.mkstemp(
+            dir=config_dir, prefix=".config.", suffix=".tmp"
+        )
+        with os.fdopen(handle_fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write("".join(lines))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, config_file)
+        temp_path = None
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+    return appended_ids
+
+
+# ===========五、模块调试入口==========
 if __name__ == "__main__":
     # 单独运行本入口时先加载 .env（服务进程由 base.config 加载），否则令牌会被误报为未配置。
     from dotenv import load_dotenv
