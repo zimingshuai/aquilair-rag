@@ -11,6 +11,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
+# MAX_TOP_K：单次检索返回条数上限（读取 config.ini [retrieval] max_top_k）。
 from retrieval.service import MAX_TOP_K
 
 
@@ -85,7 +86,10 @@ class RetrievalSearchRequest(BaseModel):
         ),
     )
     top_k: int = Field(
-        default=5, ge=1, le=MAX_TOP_K, description="最终返回条数上限（1~20，默认 5）"
+        default=5,
+        ge=1,
+        le=MAX_TOP_K,
+        description=f"最终返回条数上限（1~{MAX_TOP_K}，默认 5）",
     )
     score_threshold: float = Field(
         default=0.0,

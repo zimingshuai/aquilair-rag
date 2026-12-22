@@ -85,8 +85,6 @@ ELEMENT_OUTPUT_FIELDS = (
     "content_hash",
     "timestamp",
 )
-# QUERY_ITERATOR_BATCH_SIZE：元素全量列举的查询迭代器单批条数。
-QUERY_ITERATOR_BATCH_SIZE = 1000
 
 
 # ===========二、账本字段定义==========
@@ -366,10 +364,10 @@ class OntologyLedger(MilvusLedgerBase):
                 clauses.append("enabled == true")
             iterator = client.query_iterator(
                 collection_name=collection_name,
-                batch_size=QUERY_ITERATOR_BATCH_SIZE,
+                batch_size=self.config.LEDGER_QUERY_BATCH_SIZE,
                 filter=" and ".join(clauses),
                 output_fields=list(ELEMENT_OUTPUT_FIELDS),
-            )  # 迭代器按批拉取，避免单次查询结果过大
+            )  # 迭代器按批拉取（批大小取 [ontology] ledger_query_batch_size），避免单次结果过大
             try:
                 while True:
                     batch = iterator.next()

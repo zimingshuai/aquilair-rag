@@ -12,7 +12,7 @@
 
 import requests
 
-# base.create_logger：包级日志记录器；导入时完成 .env 加载与日志器装配。
+# base.create_logger：包级日志记录器（导入时完成配置加载与日志器装配）。
 from base.create_logger import logger
 from base.config import OntologyConfig, shared_ontology_config
 
@@ -89,7 +89,8 @@ class MetadataClient:
         token = self.config.API_TOKEN
         if not token:
             raise MetadataAuthError(
-                "未配置环境变量 RAG_METADATA_API_TOKEN，无法同步本体模型"
+                "未配置平台接口令牌（config.ini [ontology] api_token 或"
+                "环境变量 RAG_METADATA_API_TOKEN），无法同步本体模型"
             )
         #   2. 构造请求：base_url 已去除尾斜杠，直接拼接协议路径模板；
         #      Authorization 头只在内存构造，绝不进日志。
@@ -113,7 +114,8 @@ class MetadataClient:
             )
             raise MetadataAuthError(
                 f"本体平台拒绝访问（HTTP {response.status_code}），"
-                "令牌无效或已过期，请更新 RAG_METADATA_API_TOKEN"
+                "令牌无效或已过期，请更新 config.ini [ontology] api_token"
+                "（或环境变量 RAG_METADATA_API_TOKEN）"
             )
         if not 200 <= response.status_code < 300:
             self.logger.error(
@@ -192,7 +194,7 @@ class MetadataClient:
 
 # ===========三、模块调试入口==========
 if __name__ == "__main__":
-    # client：用于人工核对平台连通性的客户端实例（令牌来自 .env / 环境变量）。
+    # client：用于人工核对平台连通性的客户端实例（令牌来自 config.ini / 环境变量）。
     client = MetadataClient()
     print(
         "请求地址:",

@@ -20,10 +20,11 @@ from base.create_logger import logger
 from base.metrics import render_metrics
 
 
-# config：应用配置单例（就绪检查读取 Milvus 地址与 Embedding 密钥是否已配置）。
+# config：应用配置单例（就绪检查读取 Milvus 地址、Embedding 密钥与探测超时）。
 config = Config()
-# READINESS_TIMEOUT_SECONDS：TCP 连通性探测超时（秒）。
-READINESS_TIMEOUT_SECONDS = 1.5
+# READINESS_TIMEOUT_SECONDS：TCP 连通性探测超时（秒，读取 config.ini
+# [app] readiness_timeout_seconds）。
+READINESS_TIMEOUT_SECONDS = config.READINESS_TIMEOUT_SECONDS
 
 
 # ===========一、依赖检查==========

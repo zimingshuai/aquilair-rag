@@ -1,7 +1,7 @@
 """本体知识库服务的应用装配与管理鉴权。
 
 主要 Input：HTTP 请求（``/v1`` 查询接口按调用方 API Key 鉴权；``/api``
-管理接口按管理密钥鉴权）、``config.ini`` 与 ``.env``。
+管理接口按管理密钥鉴权）与统一配置文件 ``config.ini``（含密钥字段）。
 主要 Output：FastAPI 应用 ``admin_app``（uvicorn 启动目标）与统一信封
 ``{"code", "message", "data"}``。
 
@@ -25,11 +25,12 @@
 - ``POST /v1/retrieval/search``                     按项目检索本体知识库
 - ``POST /v1/retrieval/fetch``                      按知识库与条目 ID 读取完整定义
 
-鉴权与安全：``/api/*`` 管理端点挂 ``_require_admin``，密钥读 ``.env
-RAG_ADMIN_API_KEY``，为空时 fail-closed 全拒并日志提示。``/v1/*`` 查询端点
-挂 ``api.v1_auth.require_api_key``：按调用方 API Key（环境变量
-``RAG_API_KEYS``，只存哈希）限定可访问的知识库与每分钟请求数，管理密钥兼容
-放行。
+鉴权与安全：``/api/*`` 管理端点挂 ``_require_admin``，密钥读 ``config.ini
+[app] admin_api_key``（环境变量 ``RAG_ADMIN_API_KEY`` 可覆盖），为空时
+fail-closed 全拒并日志提示。``/v1/*`` 查询端点挂
+``api.v1_auth.require_api_key``：按调用方 API Key（``config.ini [app]
+api_keys`` 或环境变量 ``RAG_API_KEYS``，只存哈希）限定可访问的知识库与每分钟
+请求数，管理密钥兼容放行。
 """
 
 import asyncio

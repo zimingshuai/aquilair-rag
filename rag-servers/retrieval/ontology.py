@@ -22,7 +22,7 @@ from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, 
 from retrieval.service import retrieval_service as retrieval_service_instance
 from retrieval.trace import current_trace, finish_trace, start_trace
 from retrieval.validation import normalize_element_types, validate_project_id
-from base.config import OntologyConfig, shared_ontology_config
+from base.config import Config, OntologyConfig, shared_ontology_config
 from vector_store.ontology_store import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
@@ -31,8 +31,11 @@ from vector_store.schemas import BM25_SPARSE_FIELD, ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、编排常量==========
-# LOG_QUERY_PREVIEW_CHARS：检索完成日志中查询预览的最大字符数（超长截断）。
-LOG_QUERY_PREVIEW_CHARS = 30
+# _app_config：应用配置单例（日志预览等运行期配置取值；导入期完成校验）。
+_app_config = Config()
+# LOG_QUERY_PREVIEW_CHARS：检索完成日志中查询预览的最大字符数（读取 config.ini
+# [logger] query_preview_chars，超长截断）。
+LOG_QUERY_PREVIEW_CHARS = _app_config.QUERY_PREVIEW_CHARS
 
 
 # ===========二、检索编排==========

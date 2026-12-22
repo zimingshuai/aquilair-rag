@@ -8,7 +8,9 @@ __pycache__/
 .coverage.*
 htmlcov/
 
-# 敏感凭据（本地录入，禁止提交）
+# 本地配置与敏感凭据（本地录入，禁止提交；模板见 config.example.ini）
+rag-servers/config.ini
+eval/config.ini
 rag-servers/.env
 eval/.env
 

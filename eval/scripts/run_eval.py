@@ -1,8 +1,9 @@
 """运行本体检索评估集：调用检索 HTTP 接口、计算确定性指标并输出报告。
 
 主要 Input：评估集 JSONL（``eval/datasets/ontology_queries.v2.jsonl``）、
-``eval/config.ini`` 与 ``eval/.env``（或环境变量）中的 ``EVAL_SERVICE_API_KEY``、
-服务端按日写入的 trace JSONL（用于读取分路召回明细）。
+``eval/config.ini``（单一配置文件，含 ``[service] api_key``，环境变量
+``EVAL_SERVICE_API_KEY`` 可覆盖）、服务端按日写入的 trace JSONL（用于读取
+分路召回明细）。
 主要 Output：终端 Markdown 报告 + ``eval/reports/`` 下的 JSON / Markdown 报告；
 支持 ``--baseline`` 与既有报告对比打印指标变化。
 
@@ -35,24 +36,11 @@ DEFAULT_CONFIG = EVAL_DIR / "config.ini"
 DEFAULT_DATASET = EVAL_DIR / "datasets" / "ontology_queries.v2.jsonl"
 DEFAULT_CORPUS = EVAL_DIR / "datasets" / "corpus.v1.json"
 DEFAULT_REPORTS_DIR = EVAL_DIR / "reports"
-DEFAULT_ENV = EVAL_DIR / ".env"
 # CORE_METRICS：基线对比与报告重点展示的核心指标。
 CORE_METRICS = (
     "hit@1", "hit@k", "precision@k", "recall@k", "mrr@10", "ndcg@k", "map@k",
     "full_recall@k", "noise_ratio@k",
 )
-
-
-def load_dotenv(path: Path) -> None:
-    """读取简单 KEY=VALUE 格式的 .env 并注入未设置的环境变量。"""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip())
 
 
 def load_dataset(path: Path) -> list[dict]:
@@ -460,7 +448,6 @@ def main() -> None:
     parser.add_argument("--no-trace", action="store_true", help="不读取 trace 分路明细")
     args = parser.parse_args()
 
-    load_dotenv(DEFAULT_ENV)
     config = configparser.ConfigParser()
     config.read(args.config, encoding="utf-8")
     base_url = args.base_url or config.get("service", "base_url")
@@ -477,9 +464,16 @@ def main() -> None:
             EVAL_DIR
             / config.get("service", "trace_dir", fallback="../rag-servers/logs")
         ).resolve()
-    api_key = args.api_key or os.environ.get("EVAL_SERVICE_API_KEY", "")
+    api_key = (
+        args.api_key
+        or os.environ.get("EVAL_SERVICE_API_KEY", "").strip()
+        or config.get("service", "api_key", fallback="").strip()
+    )
     if not api_key:
-        raise SystemExit("未配置 EVAL_SERVICE_API_KEY（写入 eval/.env 或设置环境变量）")
+        raise SystemExit(
+            "未配置服务调用 Key（写入 eval/config.ini [service] api_key，"
+            "或设置环境变量 EVAL_SERVICE_API_KEY）"
+        )
 
     dataset_path = Path(args.dataset).resolve()
     records = load_dataset(dataset_path)

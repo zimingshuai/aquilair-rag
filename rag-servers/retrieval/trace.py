@@ -6,7 +6,8 @@
 并可通过 ``get_last_trace_id`` 读取最近一次检索的 trace_id。
 
 职责边界：trace 只记录阶段统计、主键与分数，不记录正文与向量；查询文本
-只保留前 200 个字符。写入失败只告警，不打断检索主链路。
+按配置保留前若干字符（``[logger] trace_query_max_chars``）。写入失败只
+告警，不打断检索主链路。
 """
 
 import contextvars
@@ -21,10 +22,11 @@ from base.config import Config
 from base.create_logger import get_request_id, logger
 
 
-# TRACE_QUERY_MAX_CHARS：trace 中查询文本的最大保留字符数（隐私与体积控制）。
-TRACE_QUERY_MAX_CHARS = 200
-# config：项目配置单例（TRACE_FILE 控制是否追加 JSONL 文件）。
+# config：项目配置单例（TRACE_FILE 控制是否追加 JSONL 文件，查询截断长度取配置）。
 config = Config()
+# TRACE_QUERY_MAX_CHARS：trace 中查询文本的最大保留字符数（来自 config.ini
+# [logger] trace_query_max_chars，配置非法时的校验由 Config 负责）。
+TRACE_QUERY_MAX_CHARS = config.TRACE_QUERY_MAX_CHARS
 # _file_lock：多线程追加 JSONL 时的互斥锁。
 _file_lock = threading.Lock()
 # _current_trace：当前检索上下文的 trace；search_knowledge/search_ontology 入口设置。

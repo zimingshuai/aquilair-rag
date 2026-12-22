@@ -40,12 +40,7 @@ from vector_store.ontology_store import OntologyStore
 from ingestion.ontology.validate import validate_model
 
 
-# ===========一、模块常量与异常==========
-# VALIDATION_ERROR_PREVIEW_COUNT：校验失败消息中展开错误详情的最大条数
-# （超出部分只报总数，避免异常文本过长；具名常量，不写魔法数值）。
-VALIDATION_ERROR_PREVIEW_COUNT = 5
-
-
+# ===========一、异常定义==========
 class OntologyValidationError(ValueError):
     """工作区模型校验不通过时抛出。
 
@@ -436,10 +431,12 @@ class OntologyIndexer:
         Returns:
             携带完整错误列表的 ``OntologyValidationError``。
         """
-        # preview：前若干条错误详情（条数取具名常量，超出部分只报总数）。
-        preview = result.errors[:VALIDATION_ERROR_PREVIEW_COUNT]
+        # preview_count：错误详情预览条数（读取 [ontology] validation_error_preview_count）。
+        preview_count = self.config.VALIDATION_ERROR_PREVIEW_COUNT
+        # preview：前若干条错误详情（超出部分只报总数）。
+        preview = result.errors[:preview_count]
         detail = "；".join(preview)
-        if len(result.errors) > VALIDATION_ERROR_PREVIEW_COUNT:
+        if len(result.errors) > preview_count:
             detail += f"（等共 {len(result.errors)} 条错误）"
         message = f"模型校验失败，拒绝入库：{detail}"
         self._mark_failed(project_id, message)

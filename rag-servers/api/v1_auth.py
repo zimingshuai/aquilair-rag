@@ -1,7 +1,8 @@
 """v1 查询接口鉴权：按调用方 API Key 校验并做每 Key 滑动窗口限流。
 
-主要 Input：请求的 ``Authorization: Bearer <Key>`` 头、环境变量
-``RAG_API_KEYS`` 解析出的 API Key 记录，以及兼容放行用的管理密钥。
+主要 Input：请求的 ``Authorization: Bearer <Key>`` 头、``config.ini [app]
+api_keys``（或环境变量 ``RAG_API_KEYS``）解析出的 API Key 记录，以及兼容
+放行用的管理密钥。
 主要 Output：``ApiKeyContext``（调用方名称、知识库访问范围、限流值），或在
 失败时通过 ``AdminAuthError`` 返回 401/429 统一信封。
 
@@ -20,13 +21,17 @@ from base.create_logger import logger
 
 
 config = Config()
-# API_KEYS：按调用方 API Key 记录快照（环境变量 RAG_API_KEYS）。
+# API_KEYS：按调用方 API Key 记录快照（config.ini [app] api_keys 或环境变量 RAG_API_KEYS）。
 API_KEYS = config.API_KEYS
 # ADMIN_API_KEY：管理密钥快照；请求 Key 与之相同时以运维身份放行。
 ADMIN_API_KEY = config.ADMIN_API_KEY
 
 _bearer = HTTPBearer(auto_error=False)
-_limiter = SlidingWindowLimiter()
+# _limiter：单进程滑动窗口限流器（窗口与桶上限读取 config.ini [app] 配置）。
+_limiter = SlidingWindowLimiter(
+    window_seconds=config.RATE_LIMIT_WINDOW_SECONDS,
+    max_keys=config.RATE_LIMIT_MAX_KEYS,
+)
 _WWW_AUTHENTICATE = {"WWW-Authenticate": "Bearer"}
 
 

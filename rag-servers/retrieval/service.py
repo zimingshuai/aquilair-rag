@@ -20,8 +20,8 @@ from vector_store.embedding_client import embedding_client
 
 
 # ===========一、共享编排常量==========
-# MAX_TOP_K：单次返回条数防御上限。
-MAX_TOP_K = 20
+# MAX_TOP_K：单次返回条数防御上限（读取 config.ini [retrieval] max_top_k）。
+MAX_TOP_K = Config().MAX_TOP_K
 # SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
 # Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
 SCORE_SOURCE_FUSION = "fusion_normalized"

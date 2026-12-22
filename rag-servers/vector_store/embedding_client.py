@@ -223,8 +223,8 @@ class EmbeddingClient:
             if self._client is None:
                 if not self._api_key:
                     raise ValueError(
-                        "向量模型鉴权密钥为空，请配置环境变量 "
-                        "RAG_EMBEDDING_API_KEY 或 RAG_ARK_API_KEY"
+                        "向量模型鉴权密钥为空，请配置 config.ini [embedding] "
+                        "api_key（或环境变量 RAG_EMBEDDING_API_KEY / RAG_ARK_API_KEY）"
                     )
                 self._client = _ArkHttpClient(
                     base_url=self.base_url,

@@ -32,7 +32,11 @@ from pydantic import BaseModel
 
 from api.envelope import error, ok
 from base.create_logger import bind_request_id, get_request_id, logger
-from base.config import append_project_id_to_config, shared_ontology_config
+from base.config import (
+    Config,
+    append_project_id_to_config,
+    shared_ontology_config,
+)
 from base.metrics import observe_job
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
@@ -41,14 +45,16 @@ from vector_store.schemas import MODEL_ID_MAX_LENGTH, project_collection_name
 
 
 # ===========一、模块常量==========
+# config：应用配置单例（元素列举默认条数与上限读取 config.ini [app] 配置）。
+config = Config()
 # ontology_config：进程内共享本体配置（导入期即 fail-fast 校验 config.ini [ontology] 段）。
 ontology_config = shared_ontology_config()
 # _ONTOLOGY_SYNC_LOCK：本进程触发式同步互斥锁（非阻塞获取，防重复触发双跑）。
 _ONTOLOGY_SYNC_LOCK = threading.Lock()
-# MAX_LIST_LIMIT：元素列举单次返回条数上限（管理面防御上限，防响应过大）。
-MAX_LIST_LIMIT = 200
-# DEFAULT_LIST_LIMIT：元素列举默认返回条数。
-DEFAULT_LIST_LIMIT = 50
+# MAX_LIST_LIMIT：元素列举单次返回条数上限（读取 [app] elements_list_max_limit）。
+MAX_LIST_LIMIT = config.ELEMENTS_LIST_MAX_LIMIT
+# DEFAULT_LIST_LIMIT：元素列举默认返回条数（读取 [app] elements_list_default_limit）。
+DEFAULT_LIST_LIMIT = config.ELEMENTS_LIST_DEFAULT_LIMIT
 # LIST_ELEMENT_FIELDS：元素列举返回的精简字段——model_id 标注来源项目
 # （多项目部署下区分来源），结构化载荷走详情端点获取，
 # 避免列表响应过大。
