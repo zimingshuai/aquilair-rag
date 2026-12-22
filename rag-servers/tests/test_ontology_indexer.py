@@ -67,9 +67,9 @@ def test_sync_full_sequence_and_contracts(tmp_path) -> None:
     #   4. Milvus 行：元素字段 + 双向量 + 整数时间戳，行序与元素一致。
     assert stack.ensured_project_ids == [MOCK_PROJECT_ID]  # 集合按项目独立准备
     assert stack.deleted_ids == [MOCK_PROJECT_ID]
-    assert stack.inserted_project_ids == [MOCK_PROJECT_ID]
-    assert len(stack.inserted_rows) == 3
-    for index, (row, element) in enumerate(zip(stack.inserted_rows, elements)):
+    assert stack.upserted_project_ids == [MOCK_PROJECT_ID]
+    assert len(stack.upserted_rows) == 3
+    for index, (row, element) in enumerate(zip(stack.upserted_rows, elements)):
         for key, value in element.items():
             assert row[key] == value
         assert row["dense_vector"] == [float(index % 2), 0.1]  # 替身向量按批内序号
@@ -159,9 +159,9 @@ def test_sync_keeps_only_indexed_types(tmp_path) -> None:
     result = indexer.sync()
     assert stack.received_indexed_types == INDEXABLE_ELEMENT_TYPES
     #   1. Milvus 行：只含入库类型（id 形如 <项目>:<类型>:<引用码>）。
-    inserted_types = {row["element_type"] for row in stack.inserted_rows}
+    inserted_types = {row["element_type"] for row in stack.upserted_rows}
     assert inserted_types == {"rule", "action", "function"}
-    assert len(stack.inserted_rows) == 5
+    assert len(stack.upserted_rows) == 5
     #   2. 编码批次：全部元素的检索文本（5 条、批大小 2 → 2+2+1）。
     encoded = [text for batch in stack.batches for text in batch]
     expected = [e["search_text"] for e in all_elements]
@@ -191,7 +191,7 @@ def test_sync_injected_indexed_types_override_config(tmp_path) -> None:
     )
     result = indexer.sync()
     assert stack.received_indexed_types == ("rule",)
-    assert {row["element_type"] for row in stack.inserted_rows} == {"rule"}
+    assert {row["element_type"] for row in stack.upserted_rows} == {"rule"}
     assert stack.replaced[0]["element_count"] == 2
     assert result["projects"][MOCK_PROJECT_ID]["counts_by_type"] == {"rule": 2}
 
@@ -213,7 +213,7 @@ def test_sync_unknown_element_type_rejected(tmp_path) -> None:
     # 失败先标记再抛出；下游（编码/写库/记账）停摆。
     _assert_marked_failed(stack)
     assert stack.batches == []
-    assert stack.inserted_rows is None
+    assert stack.upserted_rows is None
     assert stack.replaced == []
 
 
@@ -368,11 +368,11 @@ def test_sync_multi_project_full_cycle(tmp_path) -> None:
     assert stack.get_model_ids == [MOCK_PROJECT_ID, PROJECT_B]
     assert stack.ensured_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
     assert stack.deleted_ids == [MOCK_PROJECT_ID, PROJECT_B]
-    assert stack.inserted_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.upserted_project_ids == [MOCK_PROJECT_ID, PROJECT_B]
     #   3. 写入行：每项目元素行的 model_id/id 归属该项目（按序两批）。
-    assert [batch[0]["model_id"] for batch in stack.inserted_batches] == [MOCK_PROJECT_ID, PROJECT_B]
-    assert stack.inserted_batches[0][0]["id"] == f"{MOCK_PROJECT_ID}:action:act_a"
-    assert [row["id"] for row in stack.inserted_batches[1]] == [
+    assert [batch[0]["model_id"] for batch in stack.upserted_batches] == [MOCK_PROJECT_ID, PROJECT_B]
+    assert stack.upserted_batches[0][0]["id"] == f"{MOCK_PROJECT_ID}:action:act_a"
+    assert [row["id"] for row in stack.upserted_batches[1]] == [
         f"{PROJECT_B}:action:act_b",
         f"{PROJECT_B}:function:fn_b",
     ]
@@ -416,7 +416,7 @@ def test_sync_multi_project_one_failure_does_not_block_others(tmp_path) -> None:
     #   2. 失败记账：每项目各自 mark_failed（键为各自项目 ID）。
     assert [args[0] for args in stack.failed_args] == [MOCK_PROJECT_ID, PROJECT_B]
     #   3. 失败后下游停摆：两个项目都没有写入 Milvus 与账本。
-    assert stack.inserted_batches == []
+    assert stack.upserted_batches == []
     assert stack.replaced == []
 
 

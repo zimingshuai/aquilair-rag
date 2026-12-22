@@ -22,12 +22,12 @@ from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, 
 from retrieval.service import retrieval_service as retrieval_service_instance
 from retrieval.trace import current_trace, finish_trace, start_trace
 from retrieval.validation import normalize_element_types, validate_project_id
-from base.config import OntologyConfig
+from base.config import OntologyConfig, shared_ontology_config
 from vector_store.ontology_store import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
 from vector_store.ontology_ledger import OntologyLedger
-from vector_store.schemas import ONTOLOGY_OUTPUT_FIELDS
+from vector_store.schemas import BM25_SPARSE_FIELD, ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、编排常量==========
@@ -69,11 +69,6 @@ class OntologyRetriever:
             None。
         """
         self.config = config
-        # project_ids：全部配置项目（元素集合按项目独立；精确列举的聚合
-        # 范围与集合预初始化都遍历它，构造时固化）。
-        self.project_ids = tuple(config.PROJECT_IDS)
-        # project_id：主项目 ID（首个；兼容单项目语义的引用入口）。
-        self.project_id = config.PROJECT_ID
         self.logger = logger
         # 协作组件：Milvus 存储层、统一检索服务与 Milvus 账本。
         self.store = store or self._build_store(config)
@@ -87,6 +82,16 @@ class OntologyRetriever:
         self.ledger = ledger or OntologyLedger()
         # _collection_ready：集合初始化标记（本进程只执行一次）。
         self._collection_ready = False
+
+    @property
+    def project_ids(self) -> tuple[str, ...]:
+        """当前配置的全部项目 ID（动态读取配置，reload 后可见新值）。"""
+        return tuple(self.config.PROJECT_IDS)
+
+    @property
+    def project_id(self) -> str:
+        """当前主项目 ID（配置首项；动态读取配置，reload 后可见新值）。"""
+        return self.config.PROJECT_ID
 
     # ===========二 1、语义检索==========
     def search(
@@ -153,6 +158,7 @@ class OntologyRetriever:
             collection_name=self.store.collection_name_for(project_id),
             output_fields=tuple(ONTOLOGY_OUTPUT_FIELDS),
             metric_type=self.config.METRIC_TYPE,
+            bm25_field=BM25_SPARSE_FIELD,
         )
         hits = self.retrieval_service.retrieve(
             trimmed_query,
@@ -397,8 +403,8 @@ class OntologyRetriever:
 
 
 # ===========三、本体检索共享服务==========
-# ontology_config：本体配置单例（导入期即 fail-fast 校验 config.ini [ontology] 段）。
-ontology_config = OntologyConfig()
+# ontology_config：进程内共享本体配置（导入期即 fail-fast 校验 config.ini [ontology] 段）。
+ontology_config = shared_ontology_config()
 # _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、不连接任何
 # 服务，首次经 _get_ontology_retriever 构建后进程内复用。
 _ontology_retriever = None

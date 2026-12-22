@@ -13,8 +13,10 @@ describe_index 返回索引详情 dict），不触碰真实连接与别名。
 import copy
 
 
+from vector_store.collection import BM25_METRIC_TYPE
 from vector_store.schemas import (
-    DEFINITION_FIELDS,
+    BM25_INDEX_TYPE,
+    BM25_SPARSE_FIELD,
     SCALAR_INDEXED_FIELDS,
     SCALAR_INDEX_TYPE,
     build_ontology_fields,
@@ -35,13 +37,16 @@ STORE_PARAMS = {
 STORE_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
 # STORE_COLLECTION：STORE_PROJECT_ID 对应的项目集合名（生产同一来源派生）。
 STORE_COLLECTION = project_collection_name(STORE_PARAMS["collection_prefix"], STORE_PROJECT_ID)
-# REQUIRED_FIELD_NAMES：期望集合字段全集（结构字段 + 业务定义字段）。
-REQUIRED_FIELD_NAMES = {"id", "dense_vector", "sparse_vector", "timestamp", *DEFINITION_FIELDS}
+# REQUIRED_FIELD_NAMES：期望集合字段全集（直接由字段定义派生，含 BM25 输出字段）。
+REQUIRED_FIELD_NAMES = {name for name, _, _ in build_ontology_fields()}
 # EXPECTED_INDEXED_FIELDS：建表时应建索引的字段全集（BOOL 字段 enabled 不建）。
-EXPECTED_INDEXED_FIELDS = {"dense_vector", "sparse_vector", *SCALAR_INDEXED_FIELDS}
-# DENSE_INDEX / SPARSE_INDEX / SCALAR_INDEX：固定索引参数期望（断言用）。
+EXPECTED_INDEXED_FIELDS = {
+    "dense_vector", "sparse_vector", BM25_SPARSE_FIELD, *SCALAR_INDEXED_FIELDS,
+}
+# DENSE_INDEX / SPARSE_INDEX / BM25_INDEX / SCALAR_INDEX：固定索引参数期望（断言用）。
 DENSE_INDEX = {"index_type": "AUTOINDEX", "metric_type": "IP"}
 SPARSE_INDEX = {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP"}
+BM25_INDEX = {"index_type": BM25_INDEX_TYPE, "metric_type": BM25_METRIC_TYPE}
 SCALAR_INDEX = {"index_type": SCALAR_INDEX_TYPE}
 
 
@@ -74,12 +79,13 @@ def _describe_fields_with(replacements: dict) -> list[dict]:
 
 
 class _FakeSchema:
-    """``create_schema`` 返回的 Schema 替身：记录 add_field 调用。
+    """``create_schema`` 返回的 Schema 替身：记录 add_field 与 add_function 调用。
 
     Input:
         description: 集合说明文本。
     Return:
-        暴露 ``fields`` 调用轨迹（(field_name, datatype, kwargs) 三元组）。
+        暴露 ``fields``（(field_name, datatype, kwargs) 三元组）与
+        ``functions``（函数定义对象）调用轨迹。
     """
 
     def __init__(self, description: str = "") -> None:
@@ -92,6 +98,7 @@ class _FakeSchema:
         """
         self.description = description
         self.fields: list[tuple] = []
+        self.functions: list = []
 
     def add_field(self, field_name: str, datatype, **field_kwargs) -> None:
         """记录字段三元组。
@@ -99,11 +106,21 @@ class _FakeSchema:
         Args:
             field_name: 字段名。
             datatype: 字段类型（DataType 枚举）。
-            field_kwargs: 附加参数（is_primary/max_length/dim）。
+            field_kwargs: 附加参数（is_primary/max_length/dim/分词器等）。
         Returns:
             None。
         """
         self.fields.append((field_name, datatype, field_kwargs))
+
+    def add_function(self, function) -> None:
+        """记录函数定义（如 BM25）。
+
+        Args:
+            function: pymilvus ``Function`` 对象。
+        Returns:
+            None。
+        """
+        self.functions.append(function)
 
 
 class FakeMilvusClient:
@@ -116,7 +133,7 @@ class FakeMilvusClient:
         预设返回行。
     Return:
         以 ``created_collections`` / ``created_indexes`` / ``loaded`` /
-        ``inserted`` / ``deleted`` / ``queried`` 调用轨迹供断言。
+        ``upserted`` / ``deleted`` / ``queried`` 调用轨迹供断言。
     """
 
     def __init__(
@@ -146,7 +163,7 @@ class FakeMilvusClient:
         self.created_collections: list[dict] = []
         self.created_indexes: list[dict] = []
         self.loaded: list[str] = []
-        self.inserted: list[list[dict]] = []
+        self.upserted: list[list[dict]] = []
         self.deleted: list[str] = []
         self.dropped: list[str] = []
         self.query_rows = list(query_rows or [])
@@ -277,8 +294,8 @@ class FakeMilvusClient:
         """
         self.loaded.append(collection_name)
 
-    def insert(self, collection_name: str, data: list[dict]) -> dict:
-        """记录写入的行集合。
+    def upsert(self, collection_name: str, data: list[dict]) -> dict:
+        """记录 upsert 的行集合（不提供 ``insert``，调用旧写入方法会直接报错）。
 
         Args:
             collection_name: 集合名。
@@ -286,7 +303,7 @@ class FakeMilvusClient:
         Returns:
             MilvusClient 形状的写入结果（``ids`` 为主键列表）。
         """
-        self.inserted.append(list(data))
+        self.upserted.append(list(data))
         return {"ids": [row.get("id") for row in data]}
 
     def delete(self, collection_name: str, filter: str) -> dict:
@@ -343,6 +360,7 @@ def _consistent_index_details() -> dict:
     for field_name, params in (
         ("dense_vector", DENSE_INDEX),
         ("sparse_vector", SPARSE_INDEX),
+        (BM25_SPARSE_FIELD, BM25_INDEX),
         *[(name, SCALAR_INDEX) for name in SCALAR_INDEXED_FIELDS],
     ):
         details[field_name] = {
@@ -358,6 +376,7 @@ def _patch_env(
     exists: bool,
     index_details: dict | None = None,
     describe_fields: list[dict] | None = None,
+    bm25_enabled: bool = True,
 ) -> tuple:
     """装配替身环境并返回存储层实例与伪客户端。
 
@@ -365,6 +384,7 @@ def _patch_env(
         exists: ``has_collection`` 预设结果。
         index_details: 现存集合携带的索引详情；None 时为空（无索引）。
         describe_fields: 现存集合的字段描述；None 时用定义字段生成。
+        bm25_enabled: 存储层是否按含 BM25 的规格建集合（显式注入，不依赖 config.ini）。
     Returns:
         二元组（store, fake_client）：store 经构造参数注入伪客户端。
     """
@@ -373,5 +393,5 @@ def _patch_env(
         describe_fields=describe_fields,
         index_details=index_details,
     )
-    store = OntologyStore(**STORE_PARAMS, client=fake_client)
+    store = OntologyStore(**STORE_PARAMS, client=fake_client, bm25_enabled=bm25_enabled)
     return store, fake_client

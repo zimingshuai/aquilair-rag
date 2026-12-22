@@ -7,7 +7,7 @@
 
 职责边界：本模块只保留数据源差异（集合名、字段规格、标量索引字段与
 日志契约）；``vector_store/collection.py`` 的 ``VectorCollection`` 是
-insert/delete/count/drop 的唯一实现。本体连接 ``[ontology]`` 独立
+upsert/delete/count/drop 的唯一实现。本体连接 ``[ontology]`` 独立
 database，不与其它库复用客户端。
 """
 
@@ -24,8 +24,10 @@ from vector_store.collection import (
 )
 from vector_store.filters import escape_expr, json_list
 from vector_store.schemas import (
+    ONTOLOGY_BM25_INDEXES,
     SCALAR_INDEXED_FIELDS,
     build_ontology_fields,
+    build_ontology_functions,
     project_collection_name,
 )
 
@@ -49,7 +51,8 @@ class OntologyStore:
     Input:
         database 名、元素集合名前缀与度量参数（全部必填、无默认值，值由
         调用方从 config.ini 取出注入），及可选的 ``MilvusClient``（测试
-        替身注入用）。
+        替身注入用）与 ``bm25_enabled``（是否按含 BM25 第三路的 14 字段规格
+        建集合；缺省读全局 ``[retrieval] bm25_enabled``）。
     Return:
         提供按项目集合初始化、元素写入、按项目删除、实体计数、项目集合
         删除与客户端获取能力；集合名经 ``collection_name_for`` 由前缀 +
@@ -62,6 +65,7 @@ class OntologyStore:
         database_name: str,
         metric_type: str,
         client: MilvusClient | None = None,
+        bm25_enabled: bool | None = None,
     ) -> None:
         """校验并保存 database、集合前缀与度量配置（fail-fast，不触碰 Milvus）。
 
@@ -70,6 +74,8 @@ class OntologyStore:
             database_name: 本体知识库独立的 Milvus database 名。
             metric_type: 稠密向量度量方式（IP / COSINE / L2）。
             client: 可选注入的 ``MilvusClient``（测试替身用）。
+            bm25_enabled: 是否按含 BM25 的规格建集合；None 时取全局配置
+                ``[retrieval] bm25_enabled``（未迁移的旧集合须保持 False）。
         Returns:
             None。
         Raises:
@@ -84,6 +90,10 @@ class OntologyStore:
         self.COLLECTION_PREFIX = collection_prefix
         self.DATABASE_NAME = database_name
         self.METRIC_TYPE = metric_type
+        # BM25_ENABLED：集合规格是否含 BM25 字段/函数/索引（与检索侧开关同源）。
+        self.BM25_ENABLED = (
+            bm25_enabled if bm25_enabled is not None else Config().BM25_ENABLED
+        )
         # _client：注入的 MilvusClient（测试替身或显式客户端）；None 表示惰性创建。
         self._client = client
         self.logger = logger
@@ -147,13 +157,17 @@ class OntologyStore:
         """构造本体元素集合规格（字段来自 schemas，度量与标量索引取本层配置）。
 
         Returns:
-            本体元素集合的 ``CollectionSpec``。
+            本体元素集合的 ``CollectionSpec``；``BM25_ENABLED`` 为真时含
+            BM25 函数与稀疏索引，否则为与旧集合兼容的 13 字段规格。
         """
+        bm25 = self.BM25_ENABLED
         return CollectionSpec(
-            fields=tuple(build_ontology_fields()),
+            fields=tuple(build_ontology_fields(bm25=bm25)),
             description=ONTOLOGY_COLLECTION_DESCRIPTION,
             metric_type=self.METRIC_TYPE,
             scalar_index_fields=SCALAR_INDEXED_FIELDS,
+            functions=build_ontology_functions() if bm25 else (),
+            extra_vector_indexes=ONTOLOGY_BM25_INDEXES if bm25 else (),
         )
 
     def _collection_for(self, project_id: str) -> VectorCollection:
@@ -219,8 +233,8 @@ class OntologyStore:
         )
         return True
 
-    def insert(self, project_id: str, rows: list[dict]) -> int:
-        """批量写入本体元素行到指定项目的集合。
+    def upsert(self, project_id: str, rows: list[dict]) -> int:
+        """批量 upsert 本体元素行到指定项目的集合（同主键覆盖，不堆积物理重复版本）。
 
         Args:
             project_id: 本体项目 ID（定位该项目独立的元素集合）。
@@ -233,7 +247,7 @@ class OntologyStore:
         if not rows:
             return 0
         collection = self._collection_for(project_id)
-        written = collection.insert(rows)
+        written = collection.upsert(rows)
         self.logger.info(
             "====本体元素写入完成==: %s 条（集合 %s）",
             len(rows),

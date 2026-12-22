@@ -1,18 +1,35 @@
 """创建 RAG 服务统一日志记录器，并维护请求级日志上下文。
 
-主要 Input：日志记录器名称、日志文件路径与当前请求的 request_id。
-主要 Output：同时写入控制台与文件的 ``logging.Logger`` 实例；日志行带
-``[request_id]`` 字段，供访问日志与业务日志关联。
+主要 Input：日志记录器名称、日志根目录、终端/文件日志级别、日期目录保留
+天数与当前请求的 request_id。
+主要 Output：同时输出到控制台与按日期目录分文件（``app.log`` /
+``access.log`` / ``audit.log``）的 ``logging.Logger`` 实例；日志记录按
+``log_category`` 属性（app / access / audit，缺省 app）分流到对应文件，
+日志行带 ``[request_id]`` 字段供访问日志与业务日志关联。
+
+文件布局：``<log_dir>/YYYY-MM-DD/app.log``（业务与系统日志）、
+``access.log``（HTTP 访问日志，仅落文件不进终端）、``audit.log``（管理
+写操作审计）；跨天自动切换文件，并按保留天数清理过期的日期目录。
 """
 
 import contextvars
 import logging
 import os
+import re
+import shutil
+from datetime import datetime, timedelta
 
 from base.config import Config
 
 
-# ===========一、日志初始化==========
+# ===========一、日志常量与上下文==========
+# LOG_CATEGORY_APP / ACCESS / AUDIT：日志分类属性取值（extra={"log_category": ...}）。
+LOG_CATEGORY_APP = "app"
+LOG_CATEGORY_ACCESS = "access"
+LOG_CATEGORY_AUDIT = "audit"
+# _DATE_DIR_PATTERN：可清理的日期目录名格式（只清理 YYYY-MM-DD 目录）。
+_DATE_DIR_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "rag_request_id", default="-"
 )
@@ -64,51 +81,250 @@ class _RequestIdFilter(logging.Filter):
         return True
 
 
-def setup_logger(name: str, log_file: str = "logs/app.log") -> logging.Logger:
-    """创建控制台与文件日志记录器。
+# ===========二、日志处理器与分类过滤==========
+class _CategoryFilter(logging.Filter):
+    """按日志分类放行记录（缺失 ``log_category`` 属性时视为 app）。"""
+
+    def __init__(self, categories: tuple[str, ...]) -> None:
+        """保存允许输出的日志分类集合。
+
+        Args:
+            categories: 允许通过该处理器的 log_category 取值。
+        Returns:
+            None。
+        """
+        super().__init__()
+        self.categories = categories
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """判断日志记录分类是否属于本处理器允许集合。
+
+        Args:
+            record: 待输出的日志记录。
+        Returns:
+            属于允许分类时 True。
+        """
+        return getattr(record, "log_category", LOG_CATEGORY_APP) in self.categories
+
+
+class _DailyDirectoryFileHandler(logging.Handler):
+    """按本地日期分目录写入日志文件（``<log_dir>/YYYY-MM-DD/<filename>``）。
+
+    Input:
+        log_dir: 日志根目录（绝对路径）；filename: 日期目录内文件名；
+        level: 处理器最低级别；retention_days: 日期目录保留天数（0=不清理）；
+        encoding: 文件编码。
+    Return:
+        作为 ``logging.Handler`` 挂到记录器；``emit`` 时按当日日期切换文件。
+    """
+
+    def __init__(
+        self,
+        log_dir: str,
+        filename: str,
+        level: int = logging.NOTSET,
+        retention_days: int = 0,
+        encoding: str = "utf-8",
+    ) -> None:
+        """保存日志目录、文件名与保留天数，并立即清理一次过期日期目录。
+
+        Args:
+            log_dir: 日志根目录（绝对路径）。
+            filename: 日期目录内的日志文件名。
+            level: 处理器最低级别（logging 数值）。
+            retention_days: 日期目录保留天数（0 = 不清理）。
+            encoding: 文件编码。
+        Returns:
+            None。
+        """
+        super().__init__(level)
+        self.log_dir = log_dir
+        self.filename = filename
+        self.retention_days = retention_days
+        self.encoding = encoding
+        # _current_date / _stream：当前写入的日期目录名与已打开的追加流。
+        self._current_date: str | None = None
+        self._stream = None
+        os.makedirs(log_dir, exist_ok=True)
+        self._prune_old_directories()
+
+    @staticmethod
+    def _today() -> str:
+        """返回本地日期字符串（YYYY-MM-DD）。"""
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def _prune_old_directories(self) -> None:
+        """按保留天数清理日志根目录下过期的 YYYY-MM-DD 日期目录。"""
+        if self.retention_days <= 0:
+            return
+        cutoff = (datetime.now() - timedelta(days=self.retention_days)).strftime(
+            "%Y-%m-%d"
+        )
+        try:
+            entries = os.listdir(self.log_dir)
+        except OSError:
+            return
+        for name in entries:
+            if not _DATE_DIR_PATTERN.match(name) or name >= cutoff:
+                continue
+            shutil.rmtree(os.path.join(self.log_dir, name), ignore_errors=True)
+
+    def _switch_date(self, date_text: str) -> None:
+        """切换到指定日期文件（关闭旧流、清理过期目录、打开新追加流）。
+
+        Args:
+            date_text: 目标日期字符串（YYYY-MM-DD）。
+        Returns:
+            None。
+        """
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+        self._prune_old_directories()
+        directory = os.path.join(self.log_dir, date_text)
+        os.makedirs(directory, exist_ok=True)
+        self._stream = open(
+            os.path.join(directory, self.filename), "a", encoding=self.encoding
+        )
+        self._current_date = date_text
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """把一条日志记录写入当日文件（写入异常交 logging.handleError 处置）。
+
+        Args:
+            record: 待写入的日志记录。
+        Returns:
+            None。
+        """
+        try:
+            date_text = self._today()
+            if date_text != self._current_date or self._stream is None:
+                self._switch_date(date_text)
+            self._stream.write(self.format(record) + "\n")
+            self._stream.flush()
+        except Exception:
+            self.handleError(record)
+
+    def close(self) -> None:
+        """关闭已打开的日志流并释放处理器资源。
+
+        Returns:
+            None。
+        """
+        if self._stream is not None:
+            try:
+                self._stream.close()
+            finally:
+                self._stream = None
+        super().close()
+
+
+# ===========三、记录器装配==========
+def _resolve_level(level: str) -> int:
+    """把日志级别名称转换为 logging 数值。
 
     Args:
-        name: 日志记录器名称。
-        log_file: 日志文件路径。
+        level: 级别名（DEBUG / INFO / WARNING / ERROR / CRITICAL）。
     Returns:
-        已设置日志级别、格式和处理器的记录器。
+        logging 级别数值。
     Raises:
-        OSError: 日志目录或日志文件无法创建时抛出。
+        ValueError: 级别名非法时抛出。
     """
-    # log_dir：日志文件所在目录；相对路径无目录时无需创建。
-    log_dir = os.path.dirname(log_file)
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
+    value = getattr(logging, str(level).upper(), None)
+    if not isinstance(value, int):
+        raise ValueError(f"非法日志级别：{level}")
+    return value
 
-    # app_logger：本服务使用的日志记录器。
-    app_logger = logging.getLogger(name)
-    app_logger.setLevel(logging.DEBUG)
 
+def _build_handlers(
+    log_dir: str,
+    console_level: str,
+    file_level: str,
+    retention_days: int,
+) -> list[logging.Handler]:
+    """构造控制台与分类文件处理器（全部共享格式与请求标识过滤器）。
+
+    Args:
+        log_dir: 日志根目录。
+        console_level: 终端输出级别名。
+        file_level: 文件输出级别名。
+        retention_days: 日期目录保留天数。
+    Returns:
+        处理器列表：终端（app + audit）、app.log、access.log、audit.log。
+    """
     formatter = logging.Formatter(
         "%(name)s - %(asctime)s - %(levelname)s - [%(request_id)s] - %(message)s"
     )
-    request_filter = _RequestIdFilter()
+    handlers: list[logging.Handler] = []
 
-    #   1. 控制台输出 INFO 及以上日志
+    #   1. 控制台：只输出业务与审计日志（INFO+ 默认），access 只落文件降噪。
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
-    console_handler.setLevel(logging.INFO)
-    console_handler.addFilter(request_filter)
+    console_handler.setLevel(_resolve_level(console_level))
+    console_handler.addFilter(_RequestIdFilter())
+    console_handler.addFilter(
+        _CategoryFilter((LOG_CATEGORY_APP, LOG_CATEGORY_AUDIT))
+    )
+    handlers.append(console_handler)
 
-    #   2. 文件记录 DEBUG 及以上日志
-    file_handler = logging.FileHandler(filename=log_file, encoding="utf-8", mode="a")
-    file_handler.setFormatter(formatter)
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.addFilter(request_filter)
+    #   2. 文件：按类别写入日期目录下的独立文件，避免全部混在单一日志里。
+    file_level_number = _resolve_level(file_level)
+    for filename, categories in (
+        ("app.log", (LOG_CATEGORY_APP,)),
+        ("access.log", (LOG_CATEGORY_ACCESS,)),
+        ("audit.log", (LOG_CATEGORY_AUDIT,)),
+    ):
+        file_handler = _DailyDirectoryFileHandler(
+            log_dir,
+            filename,
+            level=file_level_number,
+            retention_days=retention_days,
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.addFilter(_RequestIdFilter())
+        file_handler.addFilter(_CategoryFilter(categories))
+        handlers.append(file_handler)
+    return handlers
 
+
+def setup_logger(
+    name: str,
+    log_dir: str = "logs",
+    console_level: str = "INFO",
+    file_level: str = "DEBUG",
+    retention_days: int = 14,
+) -> logging.Logger:
+    """创建控制台与按日期分文件日志记录器。
+
+    Args:
+        name: 日志记录器名称。
+        log_dir: 日志根目录。
+        console_level: 终端输出级别名。
+        file_level: 文件输出级别名。
+        retention_days: 日期目录保留天数（0 = 不清理）。
+    Returns:
+        已设置级别与处理器的记录器（已有处理器时不重复挂载）。
+    Raises:
+        OSError: 日志目录无法创建时抛出。
+        ValueError: 日志级别名非法时抛出。
+    """
+    app_logger = logging.getLogger(name)
+    app_logger.setLevel(logging.DEBUG)
     # 处理器列表：仅在首次初始化时挂载，避免重复输出。
     if not app_logger.handlers:
-        app_logger.addHandler(console_handler)
-        app_logger.addHandler(file_handler)
-
+        for handler in _build_handlers(
+            log_dir, console_level, file_level, retention_days
+        ):
+            app_logger.addHandler(handler)
     return app_logger
 
 
-# ===========二、模块导出==========
-# logger：供各业务模块复用的包级日志记录器。
-logger = setup_logger("rag-servers", Config().LOG_FILE)
+# ===========四、模块导出==========
+_config = Config()
+logger = setup_logger(
+    "rag-servers",
+    log_dir=_config.LOG_DIR,
+    console_level=_config.CONSOLE_LEVEL,
+    file_level=_config.FILE_LEVEL,
+    retention_days=_config.RETENTION_DAYS,
+)

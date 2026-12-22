@@ -9,9 +9,10 @@
 
 from pymilvus import RRFRanker, WeightedRanker
 
-from vector_store.collection import SPARSE_METRIC_TYPE
+from vector_store.collection import BM25_METRIC_TYPE, SPARSE_METRIC_TYPE
 
 from retrieval.hybrid_search import (
+    collect_path_hits,
     execute_hybrid_search,
     make_fusion_ranker,
     normalize_scores,
@@ -105,3 +106,156 @@ def test_fusion_ranker_and_score_normalization() -> None:
     assert normalize_scores([2.0, -1.0, 1.0]) == [1.0, 0.0, 0.5]
     assert normalize_scores([0.0, 0.0]) == [0.0, 0.0]
     assert normalize_scores([]) == []
+
+
+# ===========三、分路召回明细==========
+class _PathFakeClient:
+    """MilvusClient 替身：记录单路 search 入参并按字段返回预设命中。"""
+
+    def __init__(self) -> None:
+        """初始化调用记录。"""
+        self.calls: list[dict] = []
+
+    def search(self, **kwargs):
+        """记录单路检索参数并返回固定命中。"""
+        self.calls.append(kwargs)
+        anns_field = kwargs["anns_field"]
+        scores = {
+            "dense_vector": [0.8, 0.6],
+            "sparse_vector": [0.5, 0.4],
+            "bm25_sparse": [0.9, 0.2],
+        }
+        return [
+            [
+                {"id": f"{anns_field}-hit-{index}", "distance": score}
+                for index, score in enumerate(scores[anns_field], 1)
+            ]
+        ]
+
+
+def test_collect_path_hits_searches_both_paths_and_parses_scores() -> None:
+    """分路明细对稠密/稀疏各发一次单路检索，带同一过滤与上限并解析主键分数。"""
+    client = _PathFakeClient()
+    paths = collect_path_hits(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1, 0.2],
+        sparse_vec={1: 0.5},
+        limit=9,
+        expr='model_id == "proj-a"',
+        metric_type="IP",
+    )
+    assert [call["anns_field"] for call in client.calls] == [
+        "dense_vector",
+        "sparse_vector",
+    ]
+    assert client.calls[0]["search_params"] == {"metric_type": "IP"}
+    assert client.calls[1]["search_params"] == {"metric_type": SPARSE_METRIC_TYPE}
+    assert all(call["limit"] == 9 for call in client.calls)
+    assert all(call["filter"] == 'model_id == "proj-a"' for call in client.calls)
+    assert all(call["data"] == [[0.1, 0.2]] for call in client.calls[:1])
+    assert all(call["data"] == [{1: 0.5}] for call in client.calls[1:])
+    assert paths == {
+        "dense": [
+            {"id": "dense_vector-hit-1", "score": 0.8},
+            {"id": "dense_vector-hit-2", "score": 0.6},
+        ],
+        "sparse": [
+            {"id": "sparse_vector-hit-1", "score": 0.5},
+            {"id": "sparse_vector-hit-2", "score": 0.4},
+        ],
+    }
+
+
+def test_collect_path_hits_passes_empty_filter_when_none() -> None:
+    """无过滤表达式时单路检索传空串（Milvus filter 不接受 None）。"""
+    client = _PathFakeClient()
+    collect_path_hits(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1],
+        sparse_vec={1: 0.5},
+        limit=3,
+        expr=None,
+        metric_type="IP",
+    )
+    assert [call["filter"] for call in client.calls] == ["", ""]
+
+
+# ===========四、BM25 第三路==========
+def _search_with_bm25(client, bm25_query, bm25_field, bm25_weight=0.5):
+    """带 BM25 参数执行一次混合检索（加权融合）。"""
+    return execute_hybrid_search(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1, 0.2],
+        sparse_vec={1: 0.5},
+        limit=9,
+        expr='model_id == "proj-a"',
+        output_fields=["name"],
+        metric_type="IP",
+        fusion_strategy="weighted",
+        dense_weight=0.6,
+        sparse_weight=0.4,
+        rrf_k=30,
+        bm25_query=bm25_query,
+        bm25_field=bm25_field,
+        bm25_weight=bm25_weight,
+    )
+
+
+def test_hybrid_search_appends_bm25_request() -> None:
+    """传入 BM25 查询与字段时追加第三路请求（文本数据、BM25 度量、同一过滤与上限）。"""
+    client = _FakeClient([("e1", 0.032, {"name": "规则一"})])
+    _search_with_bm25(client, "库存金额", "bm25_sparse")
+    requests = client.kwargs["reqs"]
+    assert len(requests) == 3
+    bm25_request = requests[2]
+    assert bm25_request.anns_field == "bm25_sparse"
+    assert bm25_request.param == {"metric_type": BM25_METRIC_TYPE}
+    assert bm25_request.data == ["库存金额"]
+    assert bm25_request.limit == 9
+    assert bm25_request.expr == 'model_id == "proj-a"'
+    assert isinstance(client.kwargs["ranker"], WeightedRanker)
+
+
+def test_hybrid_search_skips_bm25_when_query_blank_or_field_missing() -> None:
+    """查询文本为空白或未给字段名时保持两路。"""
+    blank_client = _FakeClient([])
+    _search_with_bm25(blank_client, "   ", "bm25_sparse")
+    assert len(blank_client.kwargs["reqs"]) == 2
+    no_field_client = _FakeClient([])
+    _search_with_bm25(no_field_client, "库存金额", "")
+    assert len(no_field_client.kwargs["reqs"]) == 2
+
+
+def test_make_fusion_ranker_uses_three_weights_when_bm25_given() -> None:
+    """加权融合在给出 BM25 权重时按三路构造；RRF 不受影响。"""
+    assert isinstance(
+        make_fusion_ranker("weighted", 0.6, 0.4, 30, bm25_weight=0.5), WeightedRanker
+    )
+    assert isinstance(
+        make_fusion_ranker("rrf", 0.6, 0.4, 30, bm25_weight=0.5), RRFRanker
+    )
+
+
+def test_collect_path_hits_includes_bm25_path() -> None:
+    """启用 BM25 时分路明细多一路 bm25（数据为原始查询文本、度量 BM25）。"""
+    client = _PathFakeClient()
+    paths = collect_path_hits(
+        client=client,
+        collection_name="elements_demo",
+        dense_vec=[0.1],
+        sparse_vec={1: 0.5},
+        limit=3,
+        expr=None,
+        metric_type="IP",
+        bm25_query="库存金额",
+        bm25_field="bm25_sparse",
+    )
+    assert set(paths) == {"dense", "sparse", "bm25"}
+    bm25_call = client.calls[-1]
+    assert bm25_call["anns_field"] == "bm25_sparse"
+    assert bm25_call["search_params"] == {"metric_type": BM25_METRIC_TYPE}
+    assert bm25_call["data"] == ["库存金额"]
+    assert paths["bm25"][0] == {"id": "bm25_sparse-hit-1", "score": 0.9}

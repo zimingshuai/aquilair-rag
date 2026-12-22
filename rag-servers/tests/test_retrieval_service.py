@@ -144,7 +144,61 @@ def test_retrieve_encodes_and_passes_explicit_params(monkeypatch) -> None:
         "dense_weight": 0.6,
         "sparse_weight": 0.4,
         "rrf_k": 30,
+        "bm25_query": None,
+        "bm25_field": "",
+        "bm25_weight": 1.0,
     }
+
+
+def test_retrieve_passes_bm25_query_when_enabled(monkeypatch) -> None:
+    """启用 BM25 且目标集合有 BM25 字段时，第三路用原始查询文本与配置权重。
+
+    Args:
+        monkeypatch: pytest 属性替换工具（替换共享检索力学）。
+    Returns:
+        None；断言失败说明第三路参数没有透传。
+    """
+    captured: dict = {}
+
+    def _fake_execute(**kwargs) -> list[dict]:
+        """记录共享检索力学收到的全部关键字参数。"""
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(retriever_module, "execute_hybrid_search", _fake_execute)
+    service = RetrievalService(embedder=_FakeEmbedder(), bm25_enabled=True, bm25_weight=0.5)
+    target = RetrievalTarget(
+        client=object(),
+        collection_name="elements_demo",
+        output_fields=("name",),
+        metric_type="IP",
+        bm25_field="bm25_sparse",
+    )
+    service.retrieve("库存金额", target, limit=5)
+    assert captured["bm25_query"] == "库存金额"
+    assert captured["bm25_field"] == "bm25_sparse"
+    assert captured["bm25_weight"] == 0.5
+
+
+def test_retrieve_skips_bm25_when_target_has_no_field(monkeypatch) -> None:
+    """目标集合没有 BM25 字段时，即使开关打开也不传第三路查询。
+
+    Args:
+        monkeypatch: pytest 属性替换工具。
+    Returns:
+        None；断言失败说明会对没有 BM25 字段的集合发第三路请求。
+    """
+    captured: dict = {}
+
+    def _fake_execute(**kwargs) -> list[dict]:
+        """记录共享检索力学收到的全部关键字参数。"""
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(retriever_module, "execute_hybrid_search", _fake_execute)
+    service = RetrievalService(embedder=_FakeEmbedder(), bm25_enabled=True)
+    service.retrieve("库存金额", _target(object()), limit=5)
+    assert captured["bm25_query"] is None
 
 
 def test_retrieve_defaults_read_from_retrieval_config(monkeypatch) -> None:

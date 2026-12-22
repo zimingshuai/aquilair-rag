@@ -14,7 +14,7 @@ from typing import Any
 
 from base.config import Config
 from base.create_logger import logger
-from retrieval.hybrid_search import execute_hybrid_search
+from retrieval.hybrid_search import collect_path_hits, execute_hybrid_search
 from retrieval.trace import current_trace
 from vector_store.embedding_client import embedding_client
 
@@ -45,6 +45,7 @@ class RetrievalTarget:
     collection_name: str  # 目标 Milvus 集合名
     output_fields: tuple[str, ...]  # 命中返回字段白名单
     metric_type: str  # 稠密向量度量方式
+    bm25_field: str = ""  # BM25 稀疏向量字段名（空串表示该集合没有 BM25 第三路）
 
 
 # ===========三、统一检索服务==========
@@ -57,6 +58,11 @@ class RetrievalService:
         dense_weight: 稠密向量融合权重；缺省取 ``[retrieval]`` 配置。
         sparse_weight: 稀疏向量融合权重；缺省取 ``[retrieval]`` 配置。
         rrf_k: RRF 平滑常数；缺省取 ``[retrieval]`` 配置。
+        trace_path_details: 是否采集分路召回明细写入 trace；缺省取
+            ``[retrieval] trace_path_details``。
+        bm25_enabled: 是否启用 BM25 第三路；缺省取 ``[retrieval] bm25_enabled``。
+        bm25_weight: BM25 第三路融合权重（仅加权融合生效）；缺省取
+            ``[retrieval] bm25_weight``。
     Return:
         提供 ``retrieve(...)``：编码查询并执行混合检索，返回融合排序命中。
     """
@@ -68,6 +74,9 @@ class RetrievalService:
         dense_weight: float | None = None,
         sparse_weight: float | None = None,
         rrf_k: int | None = None,
+        trace_path_details: bool | None = None,
+        bm25_enabled: bool | None = None,
+        bm25_weight: float | None = None,
     ) -> None:
         """装配编码客户端与融合参数（缺省值取自全局 ``[retrieval]`` 配置）。
 
@@ -77,6 +86,10 @@ class RetrievalService:
             dense_weight: 稠密向量权重；None 时取配置 ``DENSE_WEIGHT``。
             sparse_weight: 稀疏向量权重；None 时取配置 ``SPARSE_WEIGHT``。
             rrf_k: RRF 平滑常数；None 时取配置 ``RRF_K``。
+            trace_path_details: 是否采集分路召回明细；None 时取配置
+                ``TRACE_PATH_DETAILS``。
+            bm25_enabled: 是否启用 BM25 第三路；None 时取配置 ``BM25_ENABLED``。
+            bm25_weight: BM25 第三路权重；None 时取配置 ``BM25_WEIGHT``。
         Returns:
             None。
         """
@@ -96,6 +109,19 @@ class RetrievalService:
             sparse_weight if sparse_weight is not None else conf.SPARSE_WEIGHT
         )
         self.rrf_k = rrf_k if rrf_k is not None else conf.RRF_K
+        # trace_path_details：是否在 trace 中记录稠密/稀疏分路召回明细。
+        self.trace_path_details = (
+            trace_path_details
+            if trace_path_details is not None
+            else conf.TRACE_PATH_DETAILS
+        )
+        # bm25_enabled / bm25_weight：BM25 第三路开关与权重（目标集合须有对应字段）。
+        self.bm25_enabled = (
+            bm25_enabled if bm25_enabled is not None else conf.BM25_ENABLED
+        )
+        self.bm25_weight = (
+            bm25_weight if bm25_weight is not None else conf.BM25_WEIGHT
+        )
 
     def retrieve(
         self,
@@ -142,6 +168,8 @@ class RetrievalService:
                 sparse_nonzero=len(sparse_vectors[0]),
             )
         #   2. 混合检索：过滤表达式与融合参数按目标与配置透传。
+        # bm25_query：启用 BM25 且目标集合有 BM25 字段时，第三路用原始查询文本。
+        bm25_query = query if (self.bm25_enabled and target.bm25_field) else None
         search_started = time.perf_counter()
         hits = execute_hybrid_search(
             client=target.client,
@@ -156,19 +184,45 @@ class RetrievalService:
             dense_weight=self.dense_weight,
             sparse_weight=self.sparse_weight,
             rrf_k=self.rrf_k,
+            bm25_query=bm25_query,
+            bm25_field=target.bm25_field,
+            bm25_weight=self.bm25_weight,
         )
-        if trace is not None:
-            trace.add_stage(
-                "search",
-                elapsed_ms=round((time.perf_counter() - search_started) * 1000, 3),
-                collection=target.collection_name,
-                limit=limit,
-                returned=len(hits),
-                hits=[
-                    {"id": hit.get("id"), "raw_score": hit.get("score")}
-                    for hit in hits
-                ],
+        search_stage = {
+            "elapsed_ms": round((time.perf_counter() - search_started) * 1000, 3),
+            "collection": target.collection_name,
+            "limit": limit,
+            "returned": len(hits),
+            "bm25": bm25_query is not None,
+            "hits": [
+                {"id": hit.get("id"), "raw_score": hit.get("score")}
+                for hit in hits
+            ],
+        }
+        if trace is not None and self.trace_path_details:
+            path_started = time.perf_counter()
+            try:
+                search_stage["paths"] = collect_path_hits(
+                    client=target.client,
+                    collection_name=target.collection_name,
+                    dense_vec=dense_vectors[0],
+                    sparse_vec=sparse_vectors[0],
+                    limit=limit,
+                    expr=expr,
+                    metric_type=target.metric_type,
+                    bm25_query=bm25_query,
+                    bm25_field=target.bm25_field,
+                )
+            except Exception as exc:
+                # 分路明细是观测补充：采集失败不影响已完成的混合检索结果，
+                # 失败原因写入 trace 的 paths_error 并记警告日志（不静默）。
+                search_stage["paths_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+                self.logger.warning("====分路召回明细采集失败==: %s", exc)
+            search_stage["paths_elapsed_ms"] = round(
+                (time.perf_counter() - path_started) * 1000, 3
             )
+        if trace is not None:
+            trace.add_stage("search", **search_stage)
         return hits
 
 

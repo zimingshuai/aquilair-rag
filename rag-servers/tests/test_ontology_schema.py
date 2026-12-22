@@ -8,8 +8,12 @@
 import pytest
 from pymilvus import DataType, MilvusClient
 
-from vector_store.collection import DENSE_DIM
+from vector_store.collection import BM25_METRIC_TYPE, DENSE_DIM
 from vector_store.schemas import (
+    BM25_ANALYZER,
+    BM25_INDEX_TYPE,
+    BM25_SPARSE_FIELD,
+    BM25_TEXT_FIELD,
     DEFINITION_FIELDS,
     ELEMENT_TYPE_MAX_LENGTH,
     ELEMENT_TYPES,
@@ -17,10 +21,12 @@ from vector_store.schemas import (
     ID_MAX_LENGTH,
     MODEL_ID_MAX_LENGTH,
     NAME_MAX_LENGTH,
+    ONTOLOGY_BM25_INDEXES,
     ONTOLOGY_OUTPUT_FIELDS,
     REF_CODE_MAX_LENGTH,
     SEARCH_TEXT_MAX_LENGTH,
     build_ontology_fields,
+    build_ontology_functions,
     project_collection_name,
 )
 
@@ -42,6 +48,7 @@ EXPECTED_FIELDS = [
     ("payload", DataType.JSON),
     ("content_hash", DataType.VARCHAR),
     ("timestamp", DataType.INT64),
+    ("bm25_sparse", DataType.SPARSE_FLOAT_VECTOR),
 ]
 # EXPECTED_VARCHAR_LENGTHS：VARCHAR 字段名 → 长度上限常量的期望映射。
 EXPECTED_VARCHAR_LENGTHS = {
@@ -67,7 +74,7 @@ def _fields_by_name() -> dict:
 
 
 def test_field_names_and_order_match_spec() -> None:
-    """验证字段名与顺序与规格表格完全一致（13 个字段）。
+    """验证字段名与顺序与规格表格完全一致（14 个字段）。
 
     Returns:
         None；断言失败时由 pytest 报告不一致的字段或顺序。
@@ -119,7 +126,7 @@ def test_payload_is_json_type() -> None:
 
 
 def test_fields_feed_milvus_schema() -> None:
-    """验证字段描述可直接经 MilvusClient.create_schema 构造成功。
+    """验证字段描述与 BM25 函数可直接经 MilvusClient.create_schema 构造成功。
 
     Returns:
         None；构造失败说明描述形式与 MilvusClient 接口不兼容。
@@ -128,9 +135,55 @@ def test_fields_feed_milvus_schema() -> None:
     schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
     for field_name, dtype, field_kwargs in fields:
         schema.add_field(field_name=field_name, datatype=dtype, **field_kwargs)
+    for function in build_ontology_functions():
+        schema.add_function(function)
     assert [field.name for field in schema.fields] == [name for name, _, _ in fields]
     primary_fields = [field for field in schema.fields if field.is_primary]
     assert [field.name for field in primary_fields] == ["id"]
+    assert [function.name for function in schema.functions] == [
+        function.name for function in build_ontology_functions()
+    ]
+
+
+# ===========三、BM25 函数与索引定义==========
+def test_search_text_enables_analyzer_for_bm25() -> None:
+    """验证 search_text 开启分词器（作为 BM25 函数输入）。
+
+    Returns:
+        None；断言失败说明 BM25 输入字段没有分词器。
+    """
+    _, search_kwargs = _fields_by_name()[BM25_TEXT_FIELD]
+    assert search_kwargs["enable_analyzer"] is True
+    assert search_kwargs["analyzer_params"] == {"type": BM25_ANALYZER}
+
+
+def test_bm25_function_and_index_definition() -> None:
+    """验证 BM25 函数输入/输出字段与索引三元组（字段名、类型、度量）。
+
+    Returns:
+        None；断言失败说明函数或索引定义与检索第三路脱节。
+    """
+    functions = build_ontology_functions()
+    assert len(functions) == 1
+    function = functions[0]
+    assert function.input_field_names == [BM25_TEXT_FIELD]
+    assert function.output_field_names == [BM25_SPARSE_FIELD]
+    assert ONTOLOGY_BM25_INDEXES == (
+        (BM25_SPARSE_FIELD, BM25_INDEX_TYPE, BM25_METRIC_TYPE),
+    )
+
+
+def test_fields_without_bm25_match_legacy_spec() -> None:
+    """bm25=False 时返回 13 字段旧规格：search_text 不开分词器、无 bm25_sparse。
+
+    Returns:
+        None；断言失败说明未迁移的旧集合会被新规格拒绝服务。
+    """
+    fields = build_ontology_fields(bm25=False)
+    assert [(name, dtype) for name, dtype, _ in fields] == EXPECTED_FIELDS[:-1]
+    search_kwargs = {name: kwargs for name, _, kwargs in fields}[BM25_TEXT_FIELD]
+    assert "enable_analyzer" not in search_kwargs
+    assert "analyzer_params" not in search_kwargs
 
 
 # ===========四、按项目集合命名==========
@@ -209,6 +262,7 @@ def test_output_fields_are_defined_and_exclude_vectors() -> None:
     assert "search_text" not in ONTOLOGY_OUTPUT_FIELDS
     assert "dense_vector" not in ONTOLOGY_OUTPUT_FIELDS
     assert "sparse_vector" not in ONTOLOGY_OUTPUT_FIELDS
+    assert BM25_SPARSE_FIELD not in ONTOLOGY_OUTPUT_FIELDS
 
 
 def test_definition_fields_cover_all_business_columns() -> None:
@@ -221,7 +275,7 @@ def test_definition_fields_cover_all_business_columns() -> None:
     business_names = [
         name
         for name in names
-        if name not in ("id", "dense_vector", "sparse_vector", "timestamp")
+        if name not in ("id", "dense_vector", "sparse_vector", BM25_SPARSE_FIELD, "timestamp")
     ]
     assert list(DEFINITION_FIELDS) == business_names
 

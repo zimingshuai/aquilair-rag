@@ -19,6 +19,7 @@ from vector_store.collection import (
     CollectionIndexMismatchError,
     CollectionSchemaMismatchError,
     CollectionSpec,
+    VectorCollection,
     build_index_params,
     build_schema,
     check_indexes,
@@ -109,6 +110,7 @@ class _FakeClient:
         self.created: list[dict] = []
         self.created_indexes: list[dict] = []
         self.loaded: list[str] = []
+        self.upserted: list[dict] = []
 
     def has_collection(self, collection_name: str) -> bool:
         """返回集合是否存在的预设状态。"""
@@ -161,6 +163,11 @@ class _FakeClient:
     def load_collection(self, collection_name: str) -> None:
         """记录加载的集合名。"""
         self.loaded.append(collection_name)
+
+    def upsert(self, collection_name: str, data: list[dict]) -> dict:
+        """记录 upsert 调用参数（不提供 insert，调用旧写入方法会直接报错）。"""
+        self.upserted.append({"collection_name": collection_name, "data": list(data)})
+        return {"upsert_count": len(data)}
 
 
 class _ListLogger:
@@ -378,3 +385,15 @@ def test_ensure_collection_existing_schema_drift_raises_without_load() -> None:
     with pytest.raises(CollectionSchemaMismatchError, match="tenant"):
         ensure_collection(client, "unit_collection", SPEC)
     assert client.loaded == []
+
+
+# ===========六、VectorCollection 行级写入==========
+def test_vector_collection_upsert_uses_client_upsert() -> None:
+    """验证 VectorCollection.upsert 走 client.upsert（同主键覆盖，不堆积重复版本）。"""
+    client = _FakeClient()
+    collection = VectorCollection(client, "unit_collection", SPEC)
+    assert collection.upsert([]) == 0
+    assert client.upserted == []
+    rows = [{"id": "row-1"}]
+    assert collection.upsert(rows) == 1
+    assert client.upserted == [{"collection_name": "unit_collection", "data": rows}]

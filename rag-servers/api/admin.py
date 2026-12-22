@@ -14,6 +14,7 @@
 - ``GET  /api/ontology/model``                      查询本体模型同步状态
 - ``GET  /api/ontology/elements``                   列举本体元素（类型/关键字过滤）
 - ``GET  /api/ontology/elements/{ref_code}``        查询单个本体元素全量账本行
+- ``POST /api/ontology/projects``                   注册新本体项目（写配置+后台同步）
 - ``DELETE /api/ontology/projects/{project_id}``    清理已移出配置的项目
 - ``GET  /api/system/overview``                     Milvus 本体库集合摘要与账本统计
 - ``GET  /healthz``                                 存活检查（公开，免鉴权）
@@ -46,7 +47,7 @@ from api.middleware import RequestContextMiddleware
 from api.ontology import create_ontology_router
 from api.system import create_system_router
 from api.v1 import create_v1_router
-from base.config import Config, OntologyConfig
+from base.config import Config, shared_ontology_config
 from base.create_logger import logger
 from vector_store.ontology_store import OntologyStore
 
@@ -54,8 +55,8 @@ from vector_store.ontology_store import OntologyStore
 # ===========一、模块常量==========
 # config：应用配置单例（导入期即 fail-fast 校验 config.ini 合法性）。
 config = Config()
-# ontology_config：本体配置单例（提供项目 ID 列表，供启动期集合就绪检查使用）。
-ontology_config = OntologyConfig()
+# ontology_config：进程内共享本体配置（提供项目 ID 列表，供启动期集合就绪检查使用）。
+ontology_config = shared_ontology_config()
 # ADMIN_API_KEY：管理 Bearer 密钥快照；为空时进入 fail-closed 状态。
 ADMIN_API_KEY = config.ADMIN_API_KEY
 
@@ -168,7 +169,7 @@ admin_app = create_admin_app()
 
 if __name__ == "__main__":
     # 调试入口：uvicorn 启动；监听地址来自 config.ini [app] host，
-    # 管理端口来自 [app] admin_port（默认 8001）。
+    # 管理端口来自 [app] admin_port（默认 9601）。
     import uvicorn
 
     uvicorn.run("api.admin:admin_app", host=config.APP_HOST, port=config.ADMIN_PORT)

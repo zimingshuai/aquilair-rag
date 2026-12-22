@@ -14,27 +14,27 @@ from ontology_store_fakes import (
 
 
 # ===========一、写入与删除==========
-def test_insert_empty_rows_returns_zero_without_touching_client() -> None:
+def test_upsert_empty_rows_returns_zero_without_touching_client() -> None:
     """验证空列表直接返回 0 且不触碰客户端（无写入调用）。
 
     Returns:
         None；断言失败说明空写入会产生多余的 Milvus 交互。
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
-    assert store.insert(STORE_PROJECT_ID, []) == 0
-    assert fake_client.inserted == []
+    assert store.upsert(STORE_PROJECT_ID, []) == 0
+    assert fake_client.upserted == []
 
 
-def test_insert_writes_rows_via_client() -> None:
-    """验证非空列表经 client.insert 写入并返回写入条数。
+def test_upsert_writes_rows_via_client_upsert() -> None:
+    """验证非空列表经 client.upsert 写入并返回写入条数（不调用 insert）。
 
     Returns:
-        None；断言失败说明写入路径或计数不符。
+        None；断言失败说明写入路径或计数不符，或仍走 insert 堆积重复版本。
     """
     store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
     rows = [{"id": "proj-1:entity:e1", "model_id": "proj-1"}]
-    assert store.insert(STORE_PROJECT_ID, rows) == 1
-    assert fake_client.inserted == [rows]
+    assert store.upsert(STORE_PROJECT_ID, rows) == 1
+    assert fake_client.upserted == [rows]
 
 
 def test_delete_by_model_builds_escaped_expression() -> None:

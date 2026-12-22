@@ -110,13 +110,13 @@ def test_failures_stop_downstream_writes(tmp_path) -> None:
     Returns:
         None；失败后继续写库或漏标失败即失败。
     """
-    #   1. 编码失败：delete / insert / replace 全部未发生。
+    #   1. 编码失败：delete / upsert / replace 全部未发生。
     stack = FakeStack(encode_error=RuntimeError("编码失败"))
     _, indexer = _make(tmp_path, stack)
     with pytest.raises(RuntimeError, match="编码失败"):
         indexer.sync()
     _assert_marked_failed(stack)
-    assert stack.inserted_rows is None
+    assert stack.upserted_rows is None
     assert stack.replaced == []
     #   2. 清理旧行失败：新行可能已写入，但不再写账本（旧行回收由下轮重试）。
     stack = FakeStack(delete_error=RuntimeError("删除失败"))
@@ -124,10 +124,10 @@ def test_failures_stop_downstream_writes(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="删除失败"):
         indexer.sync()
     _assert_marked_failed(stack)
-    assert stack.inserted_rows is not None
+    assert stack.upserted_rows is not None
     assert stack.replaced == []
     #   3. 写入失败：不写账本（replace 未发生）。
-    stack = FakeStack(insert_error=RuntimeError("写入失败"))
+    stack = FakeStack(upsert_error=RuntimeError("写入失败"))
     _, indexer = _make(tmp_path, stack)
     with pytest.raises(RuntimeError, match="写入失败"):
         indexer.sync()
@@ -289,7 +289,7 @@ def test_sync_zero_elements_skips_encode_but_replaces(tmp_path) -> None:
     result = indexer.sync()
     assert call_log == [step for step in EXPECTED_INGEST_SEQUENCE if step != "encode"]
     assert stack.batches == []
-    assert stack.inserted_rows == []
+    assert stack.upserted_rows == []
     assert stack.deleted_ids == [MOCK_PROJECT_ID]
     assert stack.replaced[0]["element_count"] == 0
     per_project = result["projects"][MOCK_PROJECT_ID]

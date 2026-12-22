@@ -1,7 +1,8 @@
 """检索过程 trace：一次检索的编码、召回、去重/过滤与返回结果留痕。
 
 主要 Input：查询文本、检索类别与过滤参数，以及各阶段埋点写入的阶段数据。
-主要 Output：``retrieval_trace`` 应用日志行；配置了文件时追加写入 JSONL，
+主要 Output：应用日志中的检索摘要行；配置了 trace_file 时追加写入按本地
+日期分目录的 JSONL（``<trace_file 所在目录>/YYYY-MM-DD/<文件名>``）；
 并可通过 ``get_last_trace_id`` 读取最近一次检索的 trace_id。
 
 职责边界：trace 只记录阶段统计、主键与分数，不记录正文与向量；查询文本
@@ -92,9 +93,24 @@ def start_trace(query: str, kind: str, **filters) -> RetrievalTrace:
     return trace
 
 
+def current_trace_path() -> str:
+    """返回当日 trace JSONL 的路径（按本地日期分目录）；未配置时返回空串。
+
+    Returns:
+        当日 trace 文件绝对路径；``RETRIEVAL_TRACE_FILE`` 为空时返回空串。
+    """
+    base_path = config.RETRIEVAL_TRACE_FILE
+    if not base_path:
+        return ""
+    directory = os.path.dirname(base_path)
+    filename = os.path.basename(base_path)
+    date_text = datetime.now().strftime("%Y-%m-%d")
+    return os.path.join(directory, date_text, filename)
+
+
 def _append_trace_file(payload: dict) -> None:
-    """把一条 trace 追加到 JSONL 文件（未配置时直接返回）。"""
-    file_path = config.RETRIEVAL_TRACE_FILE
+    """把一条 trace 追加到当日 JSONL 文件（未配置时直接返回）。"""
+    file_path = current_trace_path()
     if not file_path:
         return
     directory = os.path.dirname(file_path)
@@ -106,7 +122,7 @@ def _append_trace_file(payload: dict) -> None:
 
 
 def finish_trace(trace: RetrievalTrace) -> None:
-    """结束 trace：写应用日志、可选写 JSONL、恢复上下文。
+    """结束 trace：写应用日志摘要、可选写 JSONL、恢复上下文。
 
     Args:
         trace: ``start_trace`` 返回的 trace 对象。
@@ -116,9 +132,13 @@ def finish_trace(trace: RetrievalTrace) -> None:
     payload = trace.to_dict()
     _last_trace_id.set(trace.trace_id)
     try:
+        error_text = f"，错误 {payload['error']}" if payload["error"] else ""
         logger.info(
-            "retrieval_trace %s",
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            "====检索完成==: trace_id=%s，kind=%s，耗时 %s ms%s",
+            trace.trace_id,
+            trace.kind,
+            payload["total_ms"],
+            error_text,
         )
         try:
             _append_trace_file(payload)

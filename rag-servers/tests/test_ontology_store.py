@@ -11,13 +11,19 @@ from pymilvus import DataType
 from types import SimpleNamespace
 
 from vector_store.collection import DENSE_INDEX_TYPE, SPARSE_INDEX_TYPE
-from vector_store.schemas import SCALAR_INDEX_TYPE, build_ontology_fields
+from vector_store.schemas import (
+    BM25_SPARSE_FIELD,
+    BM25_TEXT_FIELD,
+    SCALAR_INDEX_TYPE,
+    build_ontology_fields,
+)
 from vector_store.ontology_store import (
     OntologyIndexMismatchError,
     OntologySchemaMismatchError,
     OntologyStore,
 )
 from ontology_store_fakes import (
+    BM25_INDEX,
     DENSE_INDEX,
     EXPECTED_INDEXED_FIELDS,
     REQUIRED_FIELD_NAMES,
@@ -121,6 +127,8 @@ def test_ensure_collection_creates_when_missing() -> None:
     assert entries_by_field["dense_vector"]["metric_type"] == STORE_PARAMS["metric_type"]
     assert entries_by_field["sparse_vector"]["index_type"] == SPARSE_INDEX_TYPE
     assert entries_by_field["sparse_vector"]["metric_type"] == "IP"
+    assert entries_by_field[BM25_SPARSE_FIELD]["index_type"] == BM25_INDEX["index_type"]
+    assert entries_by_field[BM25_SPARSE_FIELD]["metric_type"] == BM25_INDEX["metric_type"]
     for scalar_field in ("model_id", "element_type"):
         assert entries_by_field[scalar_field]["index_type"] == SCALAR_INDEX_TYPE
     #   4. 集合完成加载。
@@ -139,6 +147,52 @@ def test_ensure_collection_builds_schema_from_definitions() -> None:
     assert schema.description == "ontology metadata elements (dense+sparse hybrid)"
     for field_name, dtype, field_kwargs in build_ontology_fields():
         assert (field_name, dtype, field_kwargs) in schema.fields
+
+
+def test_ensure_collection_adds_bm25_function() -> None:
+    """验证建表时写入 BM25 函数（search_text → bm25_sparse）。
+
+    Returns:
+        None；断言失败说明检索第三路依赖的函数字段没有随建表写入。
+    """
+    store, fake_client = _patch_env(exists=False)
+    store.ensure_collection(STORE_PROJECT_ID)
+    functions = fake_client.created_collections[0]["schema"].functions
+    assert len(functions) == 1
+    assert functions[0].input_field_names == [BM25_TEXT_FIELD]
+    assert functions[0].output_field_names == [BM25_SPARSE_FIELD]
+
+
+def test_ensure_collection_missing_bm25_index_raises() -> None:
+    """验证现存集合缺少 BM25 稀疏索引时拒绝服务并点名字段。
+
+    Returns:
+        None；断言失败说明缺 BM25 索引会被静默放行（第三路检索会失败）。
+    """
+    details = _consistent_index_details()
+    details.pop(BM25_SPARSE_FIELD)
+    store, _ = _patch_env(exists=True, index_details=details)
+    with pytest.raises(OntologyIndexMismatchError) as exc_info:
+        store.ensure_collection(STORE_PROJECT_ID)
+    assert BM25_SPARSE_FIELD in str(exc_info.value)
+
+
+def test_spec_without_bm25_keeps_legacy_fields() -> None:
+    """bm25_enabled=False 时按 13 字段旧规格建集合（无函数、无 BM25 索引）。
+
+    Returns:
+        None；断言失败说明未迁移的旧集合会被新规格拒绝服务。
+    """
+    store, fake_client = _patch_env(exists=False, bm25_enabled=False)
+    store.ensure_collection(STORE_PROJECT_ID)
+    schema = fake_client.created_collections[0]["schema"]
+    assert {name for name, _, _ in schema.fields} == {
+        name for name, _, _ in build_ontology_fields(bm25=False)
+    }
+    assert schema.functions == []
+    indexed = {entry["field_name"] for entry in fake_client.created_indexes}
+    assert BM25_SPARSE_FIELD not in indexed
+    assert indexed == {"dense_vector", "sparse_vector", "model_id", "element_type"}
 
 
 # ===========三、ensure_collection：字段一致性校验==========
@@ -354,10 +408,13 @@ def test_ensure_collection_rebuilds_only_missing_scalar_indexes() -> None:
     Returns:
         None；断言失败说明半建状态无法自愈或会重建向量索引。
     """
-    # vector_only：仅稠密 + 稀疏两个向量索引（缺标量）。
+    # vector_only：仅稠密 + 稀疏 + BM25 三个向量索引（缺标量）。
     vector_only = {
         "dense_vector": dict(DENSE_INDEX, field_name="dense_vector", index_name="dense_vector"),
         "sparse_vector": dict(SPARSE_INDEX, field_name="sparse_vector", index_name="sparse_vector"),
+        BM25_SPARSE_FIELD: dict(
+            BM25_INDEX, field_name=BM25_SPARSE_FIELD, index_name=BM25_SPARSE_FIELD
+        ),
     }
     store, fake_client = _patch_env(exists=True, index_details=vector_only)
     store.ensure_collection(STORE_PROJECT_ID)

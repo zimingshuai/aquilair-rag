@@ -33,10 +33,10 @@ class _FakeEmbedder:
 
 
 def _trace_file(tmp_path, monkeypatch) -> str:
-    """把 trace 文件重定向到临时路径并返回它。"""
-    path = str(tmp_path / "retrieval_trace.jsonl")
-    monkeypatch.setattr(trace_mod.config, "RETRIEVAL_TRACE_FILE", path)
-    return path
+    """把 trace 基文件重定向到临时目录并返回当日实际文件路径（按日期分目录）。"""
+    base_path = str(tmp_path / "retrieval_trace.jsonl")
+    monkeypatch.setattr(trace_mod.config, "RETRIEVAL_TRACE_FILE", base_path)
+    return trace_mod.current_trace_path()
 
 
 def _read_last(path: str) -> dict:
@@ -65,7 +65,7 @@ def test_trace_writes_log_and_jsonl_and_restores_context(tmp_path, monkeypatch, 
     assert payload["filters"] == {"project_id": "proj-1"}
     assert payload["stages"]["encode"]["elapsed_ms"] == 1.5
     assert any(
-        record.getMessage().startswith("retrieval_trace ")
+        record.getMessage().startswith("====检索完成==")
         and trace.trace_id in record.getMessage()
         for record in caplog.records
     )
@@ -83,13 +83,24 @@ def test_trace_records_failure_summary_but_still_writes(tmp_path, monkeypatch):
 
 # ===========三、各阶段埋点==========
 def test_service_records_encode_and_search_stages(tmp_path, monkeypatch) -> None:
-    """统一检索服务在 trace 中记录编码与混合检索阶段。"""
+    """统一检索服务在 trace 中记录编码、混合检索与分路召回明细阶段。"""
     _trace_file(tmp_path, monkeypatch)
     monkeypatch.setattr(
         service_mod,
         "execute_hybrid_search",
         lambda **kwargs: [{"id": "e1", "score": 0.9, "entity": {}}],
     )
+    captured_paths_call: dict = {}
+
+    def _fake_collect(**kwargs):
+        """记录分路采集参数并返回两路明细。"""
+        captured_paths_call.update(kwargs)
+        return {
+            "dense": [{"id": "e1", "score": 0.8}],
+            "sparse": [{"id": "e1", "score": 0.4}],
+        }
+
+    monkeypatch.setattr(service_mod, "collect_path_hits", _fake_collect)
     service = RetrievalService(embedder=_FakeEmbedder())
     target = RetrievalTarget(
         client=object(),
@@ -105,6 +116,75 @@ def test_service_records_encode_and_search_stages(tmp_path, monkeypatch) -> None
     assert stages["encode"]["sparse_nonzero"] == 1
     assert stages["search"]["returned"] == 1
     assert stages["search"]["hits"] == [{"id": "e1", "raw_score": 0.9}]
+    assert stages["search"]["paths"] == {
+        "dense": [{"id": "e1", "score": 0.8}],
+        "sparse": [{"id": "e1", "score": 0.4}],
+    }
+    assert captured_paths_call["collection_name"] == "elements_demo"
+    assert captured_paths_call["limit"] == 3
+
+
+def test_service_records_path_error_without_hiding_hybrid_hits(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """分路明细采集失败时保留混合检索结果，trace 记 paths_error 并告警。"""
+    _trace_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        service_mod,
+        "execute_hybrid_search",
+        lambda **kwargs: [{"id": "e1", "score": 0.9, "entity": {}}],
+    )
+
+    def _fail_collect(**kwargs):
+        """模拟单路检索失败。"""
+        raise RuntimeError("单路检索失败")
+
+    monkeypatch.setattr(service_mod, "collect_path_hits", _fail_collect)
+    service = RetrievalService(embedder=_FakeEmbedder())
+    target = RetrievalTarget(
+        client=object(),
+        collection_name="elements_demo",
+        output_fields=("name",),
+        metric_type="IP",
+    )
+    trace = start_trace("查询", "ontology")
+    hits = service.retrieve("查询", target, limit=3)
+    finish_trace(trace)
+    assert [hit["id"] for hit in hits] == ["e1"]
+    search_stage = trace.to_dict()["stages"]["search"]
+    assert "paths" not in search_stage
+    assert "RuntimeError: 单路检索失败" in search_stage["paths_error"]
+    assert "====分路召回明细采集失败==" in caplog.text
+
+
+def test_service_skips_path_details_when_disabled(tmp_path, monkeypatch) -> None:
+    """关闭 trace_path_details 时不做单路检索、trace 无 paths 字段。"""
+    _trace_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        service_mod,
+        "execute_hybrid_search",
+        lambda **kwargs: [{"id": "e1", "score": 0.9, "entity": {}}],
+    )
+    called = []
+
+    def _fail_if_called(**kwargs):
+        """若被调用则记录并抛错。"""
+        called.append(kwargs)
+        raise AssertionError("不应调用分路采集")
+
+    monkeypatch.setattr(service_mod, "collect_path_hits", _fail_if_called)
+    service = RetrievalService(embedder=_FakeEmbedder(), trace_path_details=False)
+    target = RetrievalTarget(
+        client=object(),
+        collection_name="elements_demo",
+        output_fields=("name",),
+        metric_type="IP",
+    )
+    trace = start_trace("查询", "ontology")
+    service.retrieve("查询", target, limit=3)
+    finish_trace(trace)
+    assert called == []
+    assert "paths" not in trace.to_dict()["stages"]["search"]
 
 
 def test_ontology_final_stage_lists_top_k_drops(tmp_path, monkeypatch) -> None:

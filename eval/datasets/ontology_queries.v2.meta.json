@@ -1,0 +1,68 @@
+{
+  "dataset_version": "v2",
+  "generated_at": "2026-12-21T06:21:46.663941+00:00",
+  "generator": {
+    "model": "deepseek-v4-1-flash-261214",
+    "temperature": 0.3,
+    "seed": 20261221,
+    "prompt_version": "v1",
+    "llm_calls": 14,
+    "llm_usage": {
+      "prompt_tokens": 12990,
+      "completion_tokens": 3781
+    }
+  },
+  "corpus": {
+    "file": "corpus.v1.json",
+    "exported_at": "2026-12-21T05:23:41.945744+00:00",
+    "element_count": 115,
+    "projects": [
+      "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f",
+      "01a1b05c-36ee-7000-b1a9-1a44242f854e"
+    ]
+  },
+  "counts": {
+    "total": 131,
+    "by_category": {
+      "name": 24,
+      "semantic": 31,
+      "detail": 22,
+      "multi": 7,
+      "refcode": 13,
+      "code": 13,
+      "filtered": 6,
+      "disabled": 3,
+      "isolation": 8,
+      "constraint": 4
+    },
+    "by_project": {
+      "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f": 101,
+      "01a1b05c-36ee-7000-b1a9-1a44242f854e": 30
+    }
+  },
+  "schema": {
+    "fields": [
+      "id",
+      "project_id",
+      "category",
+      "query",
+      "expected_ref_codes",
+      "acceptable_ref_codes",
+      "filters",
+      "forbidden_ref_codes",
+      "notes"
+    ],
+    "categories": {
+      "name": "业务名称直问",
+      "semantic": "自然语言业务语义问法",
+      "detail": "定义细节问法",
+      "multi": "一个查询多个相关元素（Recall/NDCG）",
+      "refcode": "完整 refCode 查询",
+      "code": "编码/入口函数/引用码子串查询（为 BM25 预留）",
+      "filtered": "带元素类型过滤条件的查询",
+      "disabled": "include_disabled=true 的停用元素查询",
+      "isolation": "跨项目隔离（forbidden_ref_codes 不得召回）",
+      "constraint": "过滤类型/停用排除边界（禁止项不得出现）"
+    }
+  }
+}

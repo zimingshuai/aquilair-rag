@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from pymilvus import DataType, MilvusClient
 
 from api.envelope import error, ok
-from base.config import Config, OntologyConfig
+from base.config import Config, shared_ontology_config
 from base.create_logger import logger
 from vector_store.ontology_ledger import OntologyLedger
 
@@ -27,7 +27,7 @@ from vector_store.ontology_ledger import OntologyLedger
 # ===========一、模块常量与可替换依赖==========
 # config / ontology_config：全局配置单例（导入期即 fail-fast 校验配置）。
 config = Config()
-ontology_config = OntologyConfig()
+ontology_config = shared_ontology_config()
 # _ledger：本体账本单例（首次使用时构造；None 表示未构造）。
 _ledger: OntologyLedger | None = None
 

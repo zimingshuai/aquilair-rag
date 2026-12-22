@@ -25,8 +25,10 @@ from base.config_constants import (
 from base.api_keys import parse_api_keys
 from base.ontology_config import (
     OntologyConfig as OntologyConfig,
+    append_project_id_to_config as append_project_id_to_config,
     parse_indexed_element_types as parse_indexed_element_types,
     parse_project_ids as parse_project_ids,
+    shared_ontology_config as shared_ontology_config,
 )
 
 
@@ -42,10 +44,17 @@ EMBEDDING_API_KEY_ENV = "RAG_EMBEDDING_API_KEY"
 ADMIN_API_KEY_ENV = "RAG_ADMIN_API_KEY"
 # API_KEYS_ENV：按调用方 API Key 配置（JSON 数组，/v1 查询接口鉴权）。
 API_KEYS_ENV = "RAG_API_KEYS"
+# LOG_DIR_ENV：日志根目录覆盖（非敏感；非空时覆盖 [logger] log_dir，检索 trace
+# JSONL 一并迁到该目录，用于评估/临时服务与生产日志隔离）。
+LOG_DIR_ENV = "RAG_LOG_DIR"
 
 # ===========一 A、枚举合法取值==========
 # VALID_FUSION_STRATEGIES：[retrieval] fusion_strategy 合法取值。
 VALID_FUSION_STRATEGIES = ("weighted", "rrf")
+# VALID_LOG_LEVELS：日志级别合法取值（[logger] console_level / file_level）。
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# VALID_BOOLEAN_TEXTS：布尔配置项合法文本（[retrieval] trace_path_details）。
+VALID_BOOLEAN_TEXTS = ("true", "false", "1", "0", "yes", "no", "on", "off")
 
 # 模块导入即加载 .env：真实环境变量优先于 .env（可临时覆盖）。
 load_dotenv(DOTENV_PATH, override=False)
@@ -74,9 +83,26 @@ class Config:
         self.cf.read(config_file, encoding="utf-8")
 
         #   1. 日志配置
-        # LOG_FILE：应用日志文件的绝对路径。
-        log_file = self.cf.get("logger", "log_file", fallback="logs/app.log")
-        self.LOG_FILE = os.path.join(PROJECT_ROOT, log_file)
+        # LOG_DIR：日志根目录的绝对路径；运行期按本地日期在其下建
+        # YYYY-MM-DD/ 子目录存放 app.log / access.log / audit.log。
+        # log_dir_override：环境变量 RAG_LOG_DIR 非空时覆盖 [logger] log_dir
+        # （相对路径仍按项目根解析）；未设置或为空白时取配置值。
+        log_dir_override = os.getenv(LOG_DIR_ENV, "").strip()
+        log_dir = log_dir_override or self.cf.get(
+            "logger", "log_dir", fallback="logs"
+        ).strip()
+        self.LOG_DIR = os.path.join(PROJECT_ROOT, log_dir)
+        # CONSOLE_LEVEL / FILE_LEVEL：终端输出级别与文件输出级别（大写）。
+        self.CONSOLE_LEVEL = (
+            self.cf.get("logger", "console_level", fallback="INFO").strip().upper()
+        )
+        self.FILE_LEVEL = (
+            self.cf.get("logger", "file_level", fallback="DEBUG").strip().upper()
+        )
+        # RETENTION_DAYS：日期日志目录保留天数（0 = 永久保留）。
+        self.RETENTION_DAYS = self.cf.getint(
+            "logger", "retention_days", fallback=14
+        )
 
         #   2. Milvus 连接配置
         # MILVUS_HOST / MILVUS_PORT：Milvus 地址与端口（本体库的 database 名在
@@ -133,18 +159,43 @@ class Config:
         self.SPARSE_WEIGHT = self.cf.getfloat(
             "retrieval", "sparse_weight", fallback=0.7
         )
-        # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 追加文件；留空时只写
-        # 应用日志中的 retrieval_trace 行。相对路径按项目根解析。
+        # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 基文件（绝对路径）；
+        # 实际写入 <其所在目录>/YYYY-MM-DD/<其文件名>；留空时只写应用日志
+        # 中的检索摘要行。日志根目录被 RAG_LOG_DIR 覆盖时，trace JSONL 一并
+        # 迁到该目录（只保留配置的文件名）。
         trace_file = self.cf.get("retrieval", "trace_file", fallback="").strip()
-        self.RETRIEVAL_TRACE_FILE = (
-            os.path.join(PROJECT_ROOT, trace_file) if trace_file else ""
+        if not trace_file:
+            self.RETRIEVAL_TRACE_FILE = ""
+        elif log_dir_override:
+            self.RETRIEVAL_TRACE_FILE = os.path.join(
+                self.LOG_DIR, os.path.basename(trace_file)
+            )
+        else:
+            self.RETRIEVAL_TRACE_FILE = os.path.join(PROJECT_ROOT, trace_file)
+        # TRACE_PATH_DETAILS：是否采集分路（稠密/稀疏）召回明细写入 trace；
+        # 开启时额外执行两路单路检索（少量附加延迟）。
+        raw_path_details = (
+            self.cf.get("retrieval", "trace_path_details", fallback="true")
+            .strip()
+            .lower()
         )
+        self.TRACE_PATH_DETAILS = raw_path_details in ("true", "1", "yes", "on")
+        self._raw_trace_path_details = raw_path_details
+        # BM25_ENABLED：是否在混合检索里追加 BM25 第三路（要求元素集合已含
+        # bm25_sparse 函数字段，否则检索会失败）；默认关闭，集合迁移后开启。
+        raw_bm25_enabled = (
+            self.cf.get("retrieval", "bm25_enabled", fallback="false").strip().lower()
+        )
+        self.BM25_ENABLED = raw_bm25_enabled in ("true", "1", "yes", "on")
+        self._raw_bm25_enabled = raw_bm25_enabled
+        # BM25_WEIGHT：BM25 第三路融合权重（仅 weighted 融合生效）。
+        self.BM25_WEIGHT = self.cf.getfloat("retrieval", "bm25_weight", fallback=1.0)
 
         #   5. 应用配置
         # APP_HOST：服务监听地址（api/admin.py 启动参数读取）。
         self.APP_HOST = self.cf.get("app", "host", fallback="0.0.0.0")
         # ADMIN_PORT：内部管理服务监听端口（api/admin.py，独立部署暴露）。
-        self.ADMIN_PORT = self.cf.getint("app", "admin_port", fallback=8001)
+        self.ADMIN_PORT = self.cf.getint("app", "admin_port", fallback=9601)
         # ADMIN_API_KEY：内部管理接口 Bearer 密钥（环境变量优先于配置文件；
         # 为空时 api 层 fail-closed，拒绝所有 /api/* 请求并提示补配）。
         self.ADMIN_API_KEY = os.getenv(
@@ -174,6 +225,34 @@ class Config:
         """
         # violations：全部不合法项，一次性报出便于批量修正。
         violations: list[str] = []
+        if self.CONSOLE_LEVEL not in VALID_LOG_LEVELS:
+            violations.append(
+                f"[logger] console_level={self.CONSOLE_LEVEL!r} 非法，"
+                f"可选：{VALID_LOG_LEVELS}"
+            )
+        if self.FILE_LEVEL not in VALID_LOG_LEVELS:
+            violations.append(
+                f"[logger] file_level={self.FILE_LEVEL!r} 非法，"
+                f"可选：{VALID_LOG_LEVELS}"
+            )
+        if self.RETENTION_DAYS < 0:
+            violations.append(
+                f"[logger] retention_days={self.RETENTION_DAYS} 不可为负"
+            )
+        if self._raw_trace_path_details not in VALID_BOOLEAN_TEXTS:
+            violations.append(
+                f"[retrieval] trace_path_details={self._raw_trace_path_details!r} 非法，"
+                f"可选：{VALID_BOOLEAN_TEXTS}"
+            )
+        if self._raw_bm25_enabled not in VALID_BOOLEAN_TEXTS:
+            violations.append(
+                f"[retrieval] bm25_enabled={self._raw_bm25_enabled!r} 非法，"
+                f"可选：{VALID_BOOLEAN_TEXTS}"
+            )
+        if self.BM25_WEIGHT < 0:
+            violations.append(
+                f"[retrieval] bm25_weight={self.BM25_WEIGHT} 不可为负"
+            )
         if self.FUSION_STRATEGY not in VALID_FUSION_STRATEGIES:
             violations.append(
                 f"[retrieval] fusion_strategy={self.FUSION_STRATEGY!r} 非法，"
@@ -217,7 +296,16 @@ class Config:
 if __name__ == "__main__":
     # config：用于展示解析结果的配置实例，不输出密钥字段。
     config = Config()
-    print("日志文件:", config.LOG_FILE)
+    print("日志目录:", config.LOG_DIR, "保留天数:", config.RETENTION_DAYS)
+    print(
+        "日志级别:",
+        "终端",
+        config.CONSOLE_LEVEL,
+        "文件",
+        config.FILE_LEVEL,
+        "分路明细",
+        config.TRACE_PATH_DETAILS,
+    )
     print("Milvus:", config.MILVUS_HOST, config.MILVUS_PORT)
     print("向量模型:", config.EMBEDDING_MODEL, "维度:", config.EMBEDDING_DIMENSIONS)
     print("稠密/稀疏权重:", config.DENSE_WEIGHT, config.SPARSE_WEIGHT)

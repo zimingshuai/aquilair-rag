@@ -1,0 +1,1805 @@
+{
+  "meta": {
+    "corpus_version": "v1",
+    "exported_at": "2026-12-21T05:23:41.945744+00:00",
+    "source": "Milvus aquilair_data_rag ontology element collections (read-only query)",
+    "projects": [
+      "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f",
+      "01a1b05c-36ee-7000-b1a9-1a44242f854e"
+    ],
+    "element_count": 115
+  },
+  "projects": {
+    "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f": {
+      "collection": "elements_01a19ac6_4c5f_7000_8c2d_4cfe7158ca8f",
+      "ledger": {
+        "status": "ingested",
+        "revision": 31,
+        "element_count": 105,
+        "synced_at": "2026-12-18T09:28:13.745382+00:00"
+      },
+      "elements": [
+        {
+          "ref_code": "ACT_151E45C13A1B4599",
+          "element_type": "action",
+          "name": "为物料缺口分配已确认采购计划",
+          "enabled": true,
+          "code": "action_d3a49ff0",
+          "description": "确认采购计划后，对物料需求进行二次供需分配：为物料缺口分配已确认采购计划",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_B57E9A36E36247FC",
+                "function_name": "已确认采购计划供需分配",
+                "function_version": "v1.1.0",
+                "entry_func": "allocation_purchase_plan_for_net_demand_qty"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_1BD33C955C8D436D",
+          "element_type": "action",
+          "name": "【待处理】订单交货逾期通知",
+          "enabled": true,
+          "code": "action_f824d7a9",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "notification",
+                "name": "发送业务通知",
+                "channel": "dingtalk"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_1C5C60EA19B74415",
+          "element_type": "action",
+          "name": "生成物料需求",
+          "enabled": true,
+          "code": "action_62bdf3e5",
+          "description": "基于输入的根需求（ForecastSalesDemand）和BOM（BOM）拆分成物料需求（MaterialDemand），物料需求是按照根需求-BOM物料维度生成的",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$bom_version"
+            ],
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_6FC403C4DD774E6B",
+                "function_name": "生成物料需求函数",
+                "function_version": "v1.8.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_2DFA547172154786",
+          "element_type": "action",
+          "name": "创建新品上市计划",
+          "enabled": false,
+          "code": "action_df5d84aa",
+          "description": "创建新品上市计划",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$plan_id",
+              "$plan_name",
+              "$dish_id",
+              "$dish_name",
+              "$plan_type",
+              "$plan_ready_date",
+              "$plan_launch_date",
+              "$pre_lead_time",
+              "$post_launch_plan_cycle",
+              "$launch_year",
+              "$launch_month",
+              "$target_sales_qty",
+              "$target_region_ids",
+              "$target_store_count",
+              "$sales_unit_code",
+              "$purchase_budget_qty",
+              "$marketing_budget_qty",
+              "$actual_marketing_budget_qtybud",
+              "$plan_status"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_EEC4903403DF466B",
+                "operation": "create"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_31FA3436B93F4924",
+          "element_type": "action",
+          "name": "计算物料齐套",
+          "enabled": true,
+          "code": "action_798a0756",
+          "description": "计算物料齐套时间与数量",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_C33BAEDFC0E74A7F",
+                "function_name": "计算物料齐套函数",
+                "function_version": "v1.12.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_502B690D1BE54BE5",
+          "element_type": "action",
+          "name": "创建上市风险项",
+          "enabled": true,
+          "code": "action_0d52fc6a",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$risk",
+              "$plan_id",
+              "$risk_type",
+              "$risk_description",
+              "$source_instance_id",
+              "$create_time",
+              "$update_time",
+              "$risk_level",
+              "$owner"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_260D6F7E457C4C9B",
+                "operation": "create"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_538EB12BD2CE4511",
+          "element_type": "action",
+          "name": "计算预测销售需求优先级",
+          "enabled": true,
+          "code": "action_608bc9bd",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_50EA59D56F3345D4",
+                "function_name": "计算预测销售需求优先级",
+                "function_version": "v1.1.0",
+                "entry_func": "calculate_priority"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_53E3A5708F914542",
+          "element_type": "action",
+          "name": "计算采购订单供应优先级",
+          "enabled": true,
+          "code": "action_c9c4fa00",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_AC60701814324260",
+                "function_name": "计算采购订单优先级",
+                "function_version": "v1.1.0",
+                "entry_func": "calculate_priority"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_627BB3D2D433477E",
+          "element_type": "action",
+          "name": "更新冻结BOM实际完成时间",
+          "enabled": true,
+          "code": "action_c1b1a9bb",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_07ABF638A403420C",
+                "operation": "update"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_63FB85B76FC54655",
+          "element_type": "action",
+          "name": "计算批次库存供应优先级",
+          "enabled": true,
+          "code": "action_975a4aa1",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_D29C32811E8F4B18",
+                "function_name": "计算批次库存优先级",
+                "function_version": "v1.0.0",
+                "entry_func": "calculate_priority"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_6E61A7E64CE94975",
+          "element_type": "action",
+          "name": "计算上市计划历史实销",
+          "enabled": true,
+          "code": "action_9e036d76",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_A99A392ADA3F48C5",
+                "function_name": "计算上市计划实际销量",
+                "function_version": "v1.0.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_A8F6AEFC5B2D4BCF",
+          "element_type": "action",
+          "name": "更新参考品季节系数",
+          "enabled": false,
+          "code": "action_8643862d",
+          "description": "根据历史销量更新参考品季节系数",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_DC97BA36D859425D",
+                "function_name": "参考品季节系数计算函数",
+                "function_version": "v1.0.0",
+                "entry_func": "one_plus_one"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_AA29FD016FB449C2",
+          "element_type": "action",
+          "name": "【待处理】采购订单预计到达日期不满足要求交期提醒",
+          "enabled": true,
+          "code": "action_fd5f95a2",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "notification",
+                "name": "发送业务通知",
+                "channel": "dingtalk"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_ADCD944D95A24FBB",
+          "element_type": "action",
+          "name": "推荐新品参考品",
+          "enabled": false,
+          "code": "action_f982e30a",
+          "description": "为新品推荐参考菜品，维护参考品绑定",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_40868B3742EE45D8",
+                "function_name": "新品参考品推荐函数",
+                "function_version": "v1.0.0",
+                "entry_func": "one_plus_one"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_B2B9620033D040C3",
+          "element_type": "action",
+          "name": "更新系统时间",
+          "enabled": true,
+          "code": "action_19015c13",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$sys_time"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_317227751B374B44",
+                "operation": "update"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_B429825A786C44DE",
+          "element_type": "action",
+          "name": "设置BOM状态",
+          "enabled": true,
+          "code": "action_ce426a0c",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$dish_id",
+              "$bom_version",
+              "$status"
+            ],
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_9B0E1516FAA44AA2",
+                "function_name": "设置BOM版本",
+                "function_version": "v1.2.0",
+                "entry_func": "set_bom_status"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_BD41EDDC89FE4EA2",
+          "element_type": "action",
+          "name": "生成采购计划",
+          "enabled": true,
+          "code": "action_a4f2fb7b",
+          "description": "根据物料缺口量生成到供应商的采购计划",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_5B57754CD5514ED5",
+                "function_name": "生成聚合采购计划",
+                "function_version": "v1.5.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_D731C8E19B084BB8",
+          "element_type": "action",
+          "name": "更新检查基础数据实际完成时间",
+          "enabled": true,
+          "code": "action_38ed0ebd",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$time"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_07ABF638A403420C",
+                "operation": "update"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_E512833FE6844BBA",
+          "element_type": "action",
+          "name": "确认采购计划",
+          "enabled": true,
+          "code": "action_64a01b7a",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$flag"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_B82911CFA4124DB9",
+                "operation": "update"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_EB6D25A545BB4DAF",
+          "element_type": "action",
+          "name": "修改饮品上市事项执行状态",
+          "enabled": true,
+          "code": "action_68c681a5",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$execution_status"
+            ],
+            "steps": [
+              {
+                "step_type": "data",
+                "name": "数据执行动作",
+                "target_entity": "OBJ_07ABF638A403420C",
+                "operation": "update"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_ED82BA96A09543AA",
+          "element_type": "action",
+          "name": "生成预测销售需求",
+          "enabled": true,
+          "code": "action_747ce2e5",
+          "description": "基于参考品历史销量占比，对新品上市计划的首月经营目标拆分成计划周期粒度的预测需求",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$wh_code"
+            ],
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_CD1C3C1DDC8B463B",
+                "function_name": "生成预测销售需求函数",
+                "function_version": "v2.4.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "ACT_FB4CFDF037B14F6C",
+          "element_type": "action",
+          "name": "模拟下发采购计划",
+          "enabled": true,
+          "code": "action_e42bd5a5",
+          "description": "传参：采购周期编号，多个编号用\";\"拼接",
+          "details": {
+            "execution_mode": "serial",
+            "parameters": [
+              "$purchase_period_nrs"
+            ],
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_C1B0C0E26C744D7C",
+                "function_name": "模拟下发采购计划",
+                "function_version": "v1.12.0",
+                "entry_func": "main"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_084A60B46A8B4AAC",
+          "element_type": "function",
+          "name": "参考品首月实销计算函数",
+          "enabled": true,
+          "code": "fn_aggregate_reference_launch_sales",
+          "description": "筛选参考品对应上市首月的历史销量，汇总首月及四周销量并保存",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "one_plus_one",
+            "inputs": [
+              "a",
+              "b"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_40868B3742EE45D8",
+          "element_type": "function",
+          "name": "新品参考品推荐函数",
+          "enabled": true,
+          "code": "fn_recommend_reference_dishes",
+          "description": "根据新品信息及推荐条件运行推荐算法，生成或更新参考品绑定记录",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "one_plus_one",
+            "inputs": [
+              "a",
+              "b"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_50EA59D56F3345D4",
+          "element_type": "function",
+          "name": "计算预测销售需求优先级",
+          "enabled": true,
+          "code": "calc_forecast_sales_demand_priority",
+          "description": "",
+          "details": {
+            "status": "published",
+            "version": "v1.1.0",
+            "entry_func": "calculate_priority",
+            "inputs": [
+              "entity_name",
+              "var_lst",
+              "ascending",
+              "priority_field"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_5573CE3C0F664608",
+          "element_type": "function",
+          "name": "生成采购计划函数",
+          "enabled": true,
+          "code": "create_purchase_plan",
+          "description": "根据物料缺口量生成采购计划",
+          "details": {
+            "status": "published",
+            "version": "v1.12.0",
+            "entry_func": "main",
+            "inputs": [
+              "moq_flag"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_5B57754CD5514ED5",
+          "element_type": "function",
+          "name": "生成聚合采购计划",
+          "enabled": true,
+          "code": "create_purchase_plan_by_period",
+          "description": "生成by day/week/month聚合后的采购计划",
+          "details": {
+            "status": "published",
+            "version": "v1.5.0",
+            "entry_func": "main",
+            "inputs": [
+              "moq_flag"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_6FC403C4DD774E6B",
+          "element_type": "function",
+          "name": "生成物料需求函数",
+          "enabled": true,
+          "code": "create_material_demand",
+          "description": "基于输入的根需求（ForecastSalesDemand）和BOM（BOM）拆分成物料需求（MaterialDemand），物料需求是按照根需求-BOM物料维度生成的",
+          "details": {
+            "status": "published",
+            "version": "v1.8.0",
+            "entry_func": "main",
+            "inputs": [
+              "bom_version"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_9B0E1516FAA44AA2",
+          "element_type": "function",
+          "name": "设置BOM版本",
+          "enabled": true,
+          "code": "set_bom_status",
+          "description": "支持设置BOM状态：草稿、发布、冻结，其余状态值无法回写",
+          "details": {
+            "status": "published",
+            "version": "v1.2.0",
+            "entry_func": "set_bom_status",
+            "inputs": [
+              "dish_id",
+              "bom_version",
+              "status"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_A99A392ADA3F48C5",
+          "element_type": "function",
+          "name": "计算上市计划实际销量",
+          "enabled": true,
+          "code": "calc_launch_plan_actual_sales_qty",
+          "description": "",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "main",
+            "inputs": [
+              "ref_plan"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_AC60701814324260",
+          "element_type": "function",
+          "name": "计算采购订单优先级",
+          "enabled": true,
+          "code": "calc_purchase_order_priority",
+          "description": "",
+          "details": {
+            "status": "published",
+            "version": "v1.1.0",
+            "entry_func": "calculate_priority",
+            "inputs": [
+              "entity_name",
+              "var_lst",
+              "ascending",
+              "priority_field"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_B57E9A36E36247FC",
+          "element_type": "function",
+          "name": "已确认采购计划供需分配",
+          "enabled": true,
+          "code": "calc_purchase_plan_allocations",
+          "description": "为已确认的采购计划和物料缺口量生成供需分配和物料齐套数据",
+          "details": {
+            "status": "published",
+            "version": "v1.1.0",
+            "entry_func": "allocation_purchase_plan_for_net_demand_qty"
+          }
+        },
+        {
+          "ref_code": "FUNC_C1B0C0E26C744D7C",
+          "element_type": "function",
+          "name": "模拟下发采购计划",
+          "enabled": true,
+          "code": "send_purchase_plan",
+          "description": "模拟下发采购计划给供应商形成采购订单",
+          "details": {
+            "status": "published",
+            "version": "v1.12.0",
+            "entry_func": "main",
+            "inputs": [
+              "purchase_period_nrs"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_C33BAEDFC0E74A7F",
+          "element_type": "function",
+          "name": "计算物料齐套函数",
+          "enabled": true,
+          "code": "allocate_supply_to_demand",
+          "description": "计算物料齐套时间与数量",
+          "details": {
+            "status": "published",
+            "version": "v1.12.0",
+            "entry_func": "main"
+          }
+        },
+        {
+          "ref_code": "FUNC_CD1C3C1DDC8B463B",
+          "element_type": "function",
+          "name": "生成预测销售需求函数",
+          "enabled": true,
+          "code": "create_forecast_sales_demand",
+          "description": "基于参考品每周销量占比，对新品上市计划的首月目标需求量拆分成周粒度的预测需求。",
+          "details": {
+            "status": "published",
+            "version": "v2.4.0",
+            "entry_func": "main",
+            "inputs": [
+              "new_launch_plan",
+              "ref_launch_plan",
+              "wh_code",
+              "rounding_digits"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_D29C32811E8F4B18",
+          "element_type": "function",
+          "name": "计算批次库存优先级",
+          "enabled": true,
+          "code": "calc_batch_inventory_priority",
+          "description": "",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "calculate_priority",
+            "inputs": [
+              "entity_name",
+              "var_lst",
+              "ascending",
+              "priority_field"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_DC97BA36D859425D",
+          "element_type": "function",
+          "name": "参考品季节系数计算函数",
+          "enabled": true,
+          "code": "fn_calculate_reference_seasonality",
+          "description": "按历史时间窗计算月度季节系数，保存对应参考计划及历史销量记录的系数",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "one_plus_one",
+            "inputs": [
+              "a",
+              "b"
+            ]
+          }
+        },
+        {
+          "ref_code": "RULE_00F0B5E1D8B84CD6",
+          "element_type": "rule",
+          "name": "计算.物料在仓库存.实时库存数量",
+          "enabled": true,
+          "code": "rule_c6f4d4b1",
+          "description": "实时库存数量 = 物料在该仓库下批次库存量汇总",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "实时库存数量",
+            "initialization_strategy": "full_recompute",
+            "expression": "SUM([仓库批次库存.可用库存量])"
+          }
+        },
+        {
+          "ref_code": "RULE_0477D070BC524C41",
+          "element_type": "rule",
+          "name": "计算.BOM.产出数量（基础单位）",
+          "enabled": true,
+          "code": "rule_b2876a9a",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "产出数量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[BOM.产出品数量]/1.0"
+          }
+        },
+        {
+          "ref_code": "RULE_05B15AF524A44208",
+          "element_type": "rule",
+          "name": "计算.参考品绑定.季节系数比值",
+          "enabled": true,
+          "code": "rule_a0618bdb",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "计算.参考品绑定.季节系数比值",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品上市计划.季节系数] / [饮品上市计划.季节系数] "
+          }
+        },
+        {
+          "ref_code": "RULE_0A82175C2DC34940",
+          "element_type": "rule",
+          "name": "计算.参考品绑定.参考品实际营销费用",
+          "enabled": true,
+          "code": "rule_8b1b9162",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "参考品实际营销费用",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品上市计划.实际营销费用]"
+          }
+        },
+        {
+          "ref_code": "RULE_0BE126975FFD43EFA6142114",
+          "element_type": "rule",
+          "name": "联调07-库存跨两跳汇总采购分配",
+          "enabled": true,
+          "code": "rule_007",
+          "description": "从物料在仓库存出发，跨采购计划与供需分配两跳做一对多汇总。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_0EE2ED4BE7314ECD",
+          "element_type": "rule",
+          "name": "计算.物料需求.采购单位",
+          "enabled": true,
+          "code": "rule_3d8256b4",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "采购单位",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料.采购计量单位]"
+          }
+        },
+        {
+          "ref_code": "RULE_1448C769038D42DF",
+          "element_type": "rule",
+          "name": "计算.物料需求.最大齐套时间",
+          "enabled": true,
+          "code": "rule_48b59c92",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最大齐套时间",
+            "initialization_strategy": "full_recompute",
+            "expression": "MAX([物料齐套.齐套时间])"
+          }
+        },
+        {
+          "ref_code": "RULE_17C6D16FC78444BC",
+          "element_type": "rule",
+          "name": "【待处理】计算.采购订单.最晚发货日期",
+          "enabled": true,
+          "code": "rule_7c17bc14",
+          "description": "最晚发货日期 = 要求交货日期 - 运输提前期（日期算术方言支持待引擎验证，见 OQ-08）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最晚发货日期",
+            "initialization_strategy": "full_recompute",
+            "expression": "DATE_ADD([采购订单.要求交货日期] , [采购订单.运输提前期],'day'）"
+          }
+        },
+        {
+          "ref_code": "RULE_18245BA0739E4C83",
+          "element_type": "rule",
+          "name": "【无计算规则方案】计算批次库存供应优先级",
+          "enabled": true,
+          "code": "rule_44041c80",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_1D9648F1C1C44333",
+          "element_type": "rule",
+          "name": "计算.物料在仓库存.未到货采购量",
+          "enabled": true,
+          "code": "rule_15dd6ff6",
+          "description": "发往该仓该物料的实时未到货/在途采购量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未到货采购量",
+            "initialization_strategy": "full_recompute",
+            "expression": "SUM([采购订单.未交货量])"
+          }
+        },
+        {
+          "ref_code": "RULE_1F0AB02A0B7F4229",
+          "element_type": "rule",
+          "name": "计算.物料需求.缺口量（采购单位）",
+          "enabled": true,
+          "code": "rule_64797124",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "缺口量（采购单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料需求.物料需求缺口量]*[物料.采购换算系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_1FA52CCEEB3643E6B6AE8CFF",
+          "element_type": "rule",
+          "name": "联调06-采购计划汇总供需分配数量",
+          "enabled": true,
+          "code": "rule_006",
+          "description": "汇总采购计划关联的多条供需分配，验证一对多聚合外部任务计划。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_21CE5FA92F3149F587ACA0446F92FBD9",
+          "element_type": "rule",
+          "name": "决策-E2E-15-跨规则动态绑定",
+          "enabled": true,
+          "code": "rule_015",
+          "description": "跨规则引用上游数值输出，并在 SUM 内作为动态常量绑定。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_248E6DAC46044E0D",
+          "element_type": "rule",
+          "name": "识别采购订单预计到达日期不满足要求交期",
+          "enabled": false,
+          "code": "rule_cec7d58c",
+          "description": "比较采购订单预计到达日期与要求交货日期，提前识别预计无法满足订单交期的采购供应。",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_29E6502F572E408A",
+          "element_type": "rule",
+          "name": "计算.饮品上市计划.首月需求预测基准值",
+          "enabled": true,
+          "code": "rule_aa99b95e",
+          "description": "基于参考品历史销量预测首月需求基准值",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "首月需求预测基准值",
+            "initialization_strategy": "full_recompute",
+            "expression": "AVG(\n[参考品绑定.预测新品首月均店销量])*\n[饮品上市计划.目标门店数量]"
+          }
+        },
+        {
+          "ref_code": "RULE_2FB8562F8E234B3D",
+          "element_type": "rule",
+          "name": "计算.物料在仓库存.物料需求量",
+          "enabled": true,
+          "code": "rule_fe101856",
+          "description": "该仓库下某物料的物料需求数量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料需求量",
+            "initialization_strategy": "full_recompute",
+            "expression": "SUM([物料需求.物料原始需求])"
+          }
+        },
+        {
+          "ref_code": "RULE_343074F810F34592833A8DBCF26D57BC",
+          "element_type": "rule",
+          "name": "决策-E2E-12-多跳与反向聚合分组",
+          "enabled": true,
+          "code": "rule_012",
+          "description": "验证 2 跳、3 跳及反向遍历的多条路径聚合，不同对象集不会被错误合并。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_34A089C06D874E1A",
+          "element_type": "rule",
+          "name": "获取.物料需求.物料需求日期",
+          "enabled": true,
+          "code": "rule_b45d5c90",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料需求日期",
+            "initialization_strategy": "full_recompute",
+            "expression": "[预测销售需求.需求日期]"
+          }
+        },
+        {
+          "ref_code": "RULE_34A16ECC047E4AB7",
+          "element_type": "rule",
+          "name": "计算.采购计划.剩余采购计划量",
+          "enabled": true,
+          "code": "rule_d0036b7e",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未转采购订单量（采购单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[采购计划.计划采购量（采购单位）]-[采购计划.已转采购订单量]"
+          }
+        },
+        {
+          "ref_code": "RULE_37BE67249F944BF8",
+          "element_type": "rule",
+          "name": "更新检查基础数据实际完成时间",
+          "enabled": false,
+          "code": "rule_31de015d",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_3859BE8E50C346D5",
+          "element_type": "rule",
+          "name": "计算.物料需求.物料需求优先级",
+          "enabled": true,
+          "code": "rule_1526bb70",
+          "description": "物料需求优先级默认取菜品需求优先级",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料需求优先级",
+            "initialization_strategy": "full_recompute",
+            "expression": "[预测销售需求.需求优先级]\n"
+          }
+        },
+        {
+          "ref_code": "RULE_40E295A0E054476D",
+          "element_type": "rule",
+          "name": "饮品上市事项执行状态",
+          "enabled": true,
+          "code": "rule_d794a7b3",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_45A2FFE9487A406F",
+          "element_type": "rule",
+          "name": "【待处理】计算.参考品绑定.价格系数",
+          "enabled": true,
+          "code": "rule_726666d0",
+          "description": "价格系数 = (新品销售定价 ÷ 参考品销售均价) ^ 价格弹性系数。",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "价格系数",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品档案.销售均价] / [参考品绑定.参考品销售均价] + [参考品绑定.价格弹性系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_4BA8009AB7704C2B",
+          "element_type": "rule",
+          "name": "联调02-采购订单未交货量大于零时标记待交货",
+          "enabled": true,
+          "code": "rule_001",
+          "description": "",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_4BD56F5FF72C473B",
+          "element_type": "rule",
+          "name": "获取.物料在仓库存.物料名称",
+          "enabled": true,
+          "code": "rule_d7bd9f4a",
+          "description": "根据关联的物料档案获取物料名称",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料名称",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料.Material名称]"
+          }
+        },
+        {
+          "ref_code": "RULE_4FACA1BF48384ABC",
+          "element_type": "rule",
+          "name": "【无计算规则方案】计算采购订单供应优先级",
+          "enabled": true,
+          "code": "rule_ffe75a05",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_5077933A0856489588B453F430CD26B7",
+          "element_type": "rule",
+          "name": "决策-E2E-11-逐行表达式与函数批量",
+          "enabled": true,
+          "code": "rule_011",
+          "description": "验证 18 个同集合聚合的逐行表达式、四则运算、文本/数学函数及每批 16 个指标的拆批。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_53040099A4FF4E96",
+          "element_type": "rule",
+          "name": "【待讨论】计算.物料在仓库存.Material库存元天",
+          "enabled": true,
+          "code": "rule_00fdd670",
+          "description": "用于衡量当前库存按库存金额加权后的平均持有天数，反映库存资金占用时间及库存老化程度",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "Material库存元天",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料在仓库存.库存金额]*[物料在仓库存.库龄天数]"
+          }
+        },
+        {
+          "ref_code": "RULE_5797288A12D04157",
+          "element_type": "rule",
+          "name": "计算.参考品绑定.参考品销售均价",
+          "enabled": true,
+          "code": "rule_71ca4314",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "参考品销售均价",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品档案.销售均价]"
+          }
+        },
+        {
+          "ref_code": "RULE_58208B24A61A480A",
+          "element_type": "rule",
+          "name": "【待处理】计算.参考品绑定.营销费用系数",
+          "enabled": true,
+          "code": "rule_7602f86b",
+          "description": "营销费用系数 = 1 + 0.4 × LN(新品营销预算 ÷ 参考品营销费用)。",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "营销费用系数",
+            "initialization_strategy": "full_recompute",
+            "expression": "1.0 + 0.4 * ([饮品上市计划.营销预算] /[参考品绑定.参考品实际营销费用] )"
+          }
+        },
+        {
+          "ref_code": "RULE_5D4B19F3C1DE402E",
+          "element_type": "rule",
+          "name": "计算.采购计划.采购计划量（基础单位）",
+          "enabled": true,
+          "code": "rule_d5069fb8",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未转采购量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[采购计划.计划采购量（采购单位）]/[物料.采购换算系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_5F67344684ED43F0",
+          "element_type": "rule",
+          "name": "计算.物料需求.最小齐套时间",
+          "enabled": true,
+          "code": "rule_1da56c15",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最小齐套时间",
+            "initialization_strategy": "full_recompute",
+            "expression": "MIN([物料齐套.齐套时间])"
+          }
+        },
+        {
+          "ref_code": "RULE_6016CC4623864AAB",
+          "element_type": "rule",
+          "name": "计算.采购计划.采购单位",
+          "enabled": true,
+          "code": "rule_a7e6b8a6",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "采购单位",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料.采购计量单位]"
+          }
+        },
+        {
+          "ref_code": "RULE_612F41559B2046F5",
+          "element_type": "rule",
+          "name": "计算.批次库存.可用量（基础单位）",
+          "enabled": true,
+          "code": "rule_0c221ad8",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "可用量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[仓库批次库存.可用库存量]/[物料.库存换算系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_62EC96518C264C0C",
+          "element_type": "rule",
+          "name": "【待处理】计算.采购订单.发货提醒日",
+          "enabled": true,
+          "code": "rule_2f478c00",
+          "description": "发货提醒日 = 最晚发货日 - 配置的需要提前几天提醒",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "发货提醒日",
+            "initialization_strategy": "full_recompute",
+            "expression": "DATE_ADD([采购订单.最晚发货日期],2,'day'）"
+          }
+        },
+        {
+          "ref_code": "RULE_64AD1394E0FF4DA0",
+          "element_type": "rule",
+          "name": "计算.物料在仓库存.库存金额",
+          "enabled": true,
+          "code": "rule_31d1da3b",
+          "description": "持有库存金额 = 单位库存成本（元）*实时库存数量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "库存金额",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料在仓库存.单位库存成本]*[物料在仓库存.实时库存数量]"
+          }
+        },
+        {
+          "ref_code": "RULE_69C4ADE56D7648D1",
+          "element_type": "rule",
+          "name": "联调01-采购订单有取消标记时返回已取消",
+          "enabled": true,
+          "code": "rule_002",
+          "description": "",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_78DE324B444D42E5B495212D97E8C94A",
+          "element_type": "rule",
+          "name": "决策-E2E-17-当前属性动态绑定",
+          "enabled": true,
+          "code": "rule_017",
+          "description": "验证当前决策对象属性在聚合内作为动态常量参与逐行计算。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_7924127E9FA54C59",
+          "element_type": "rule",
+          "name": "计算.物料需求.最大采购提前期",
+          "enabled": true,
+          "code": "rule_7fdc8cdf",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最大采购提前期",
+            "initialization_strategy": "full_recompute",
+            "expression": "MAX([物料供应商.提前期天数])"
+          }
+        },
+        {
+          "ref_code": "RULE_79C04626501E4DDD",
+          "element_type": "rule",
+          "name": "计算.参考品绑定.参考品上市实际均店销量",
+          "enabled": true,
+          "code": "rule_906e991d",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "参考品上市实际均店销量",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品上市计划.上市实际均店销量]"
+          }
+        },
+        {
+          "ref_code": "RULE_7D594C856D5041D3",
+          "element_type": "rule",
+          "name": "【无计算规则方案】预测销售需求.优先级",
+          "enabled": true,
+          "code": "rule_abaf4e52",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_80CED815F05F496F",
+          "element_type": "rule",
+          "name": "计算.上市事项.物料最晚下发采购日期",
+          "enabled": true,
+          "code": "rule_b708bced",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料最晚下发采购日期",
+            "initialization_strategy": "full_recompute",
+            "expression": "MAX([物料需求.最晚下发采购日期])"
+          }
+        },
+        {
+          "ref_code": "RULE_8E664A9601E940E3",
+          "element_type": "rule",
+          "name": "计算.采购订单.未到货量（基础单位）",
+          "enabled": true,
+          "code": "rule_6b792e11",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未交货量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[采购订单.未交货量]/\n[物料.采购换算系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_908B6B443D1A4633",
+          "element_type": "rule",
+          "name": "【待处理】计算.采购订单.当前交货逾期天数",
+          "enabled": true,
+          "code": "rule_c2691c7e",
+          "description": "当前逾期天数 = MAX(0，当前日期 -要求交货日期)",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "当前交货逾期天数",
+            "initialization_strategy": "full_recompute",
+            "expression": "COALESCE( DAYS_BETWEEN([采购订单.预计到达日期],[采购订单.要求交货日期]),0)"
+          }
+        },
+        {
+          "ref_code": "RULE_908D9449629B448796CBD17E42DE2E8F",
+          "element_type": "rule",
+          "name": "决策-E2E-10-单值关联属性多跳",
+          "enabled": true,
+          "code": "rule_010",
+          "description": "验证单值关联属性 readProperty：1 跳、2 跳、3 跳及混合方向，未关联时返回可空 null。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_9342D418F0BB48559937B565",
+          "element_type": "rule",
+          "name": "联调04-同一规则上下游节点依赖",
+          "enabled": true,
+          "code": "rule_004",
+          "description": "先计算交付状态，再让下游节点引用上游决策结果。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_935427A471594F7E9848958B2FDBC494",
+          "element_type": "rule",
+          "name": "决策-E2E-14-上游数值输出",
+          "enabled": true,
+          "code": "rule_014",
+          "description": "供跨规则引用的单节点决策：输出计划采购总量。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_97BE1DDE2A7542E3",
+          "element_type": "rule",
+          "name": "计算.物料需求.齐套量",
+          "enabled": true,
+          "code": "rule_94833906",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "齐套量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "SUM([物料齐套.齐套量])"
+          }
+        },
+        {
+          "ref_code": "RULE_AFA0637068D54F35",
+          "element_type": "rule",
+          "name": "计算.物料需求.计划周期编号",
+          "enabled": true,
+          "code": "rule_c0930ea6",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "计划周期编号",
+            "initialization_strategy": "full_recompute",
+            "expression": "[预测销售需求.计划周期编号]"
+          }
+        },
+        {
+          "ref_code": "RULE_B86E790E60C847F8",
+          "element_type": "rule",
+          "name": "计算.物料需求.物料缺口量",
+          "enabled": true,
+          "code": "rule_b7d0919d",
+          "description": "物料缺口需求量 = 物料原始需求 - 总齐套量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "缺口量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料需求.物料原始需求（基础单位）]-[物料需求.齐套量（基础单位）]"
+          }
+        },
+        {
+          "ref_code": "RULE_C5533C12FA6F46DB",
+          "element_type": "rule",
+          "name": "计算.饮品上市计划.上市实际均店销量",
+          "enabled": true,
+          "code": "rule_1a183f7e",
+          "description": "上市实际均店销量 = 首月实销 / 目标门店数量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "上市实际均店销量",
+            "initialization_strategy": "full_recompute",
+            "expression": "[饮品上市计划.首月实销] / [饮品上市计划.目标门店数量]"
+          }
+        },
+        {
+          "ref_code": "RULE_CAE8BCB2FDC84B7D",
+          "element_type": "rule",
+          "name": "【待处理】上市事项逾期未完成-创建风险",
+          "enabled": true,
+          "code": "rule_10aff692",
+          "description": "已超过该事项的计划完成时间，且本次事项仍未完成",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_CF3576CD12584C31ABB274060140F313",
+          "element_type": "rule",
+          "name": "决策-E2E-13-同规则上游动态绑定",
+          "enabled": true,
+          "code": "rule_013",
+          "description": "同规则两个节点：上游输出计划总量，下游在 SUM 内引用上游输出作为动态常量。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_D106C1119EE347AE",
+          "element_type": "rule",
+          "name": "采购订单交货逾期检查",
+          "enabled": true,
+          "code": "rule_67251940",
+          "description": "采购订单逾期，通知业务人员",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_D5194A61BABE40EF",
+          "element_type": "rule",
+          "name": "计算.参考品绑定.预测新品首月均店销量",
+          "enabled": true,
+          "code": "rule_a2a9a6b9",
+          "description": "预测新品首月均店销量 = 参考品上市实际均店销量 × 参考品季节系数 × 价格系数 × 门店系数 × 营销费用系数。",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "预测新品首月均店销量",
+            "initialization_strategy": "full_recompute",
+            "expression": " [参考品绑定.参考品上市实际均店销量]* [饮品上市计划.季节系数] * [参考品绑定.价格系数] * [参考品绑定.门店系数] * [参考品绑定.营销费用系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_D789F0D38F204B5991A2ECA7",
+          "element_type": "rule",
+          "name": "联调03-取消优先并区分待交货",
+          "enabled": true,
+          "code": "rule_003",
+          "description": "同时检查取消标记与未交货量，验证多输入列及多条件优先级。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_DBFB3C92663D4C47",
+          "element_type": "rule",
+          "name": "更新冻结BOM实际完成时间",
+          "enabled": true,
+          "code": "rule_8cb3ba30",
+          "description": "",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_DECDFA6EBDD548B8",
+          "element_type": "rule",
+          "name": "计算.物料需求.采购单位换算系数",
+          "enabled": true,
+          "code": "rule_ac0b1102",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "采购单位换算系数",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料.采购换算系数]"
+          }
+        },
+        {
+          "ref_code": "RULE_E0F72C2EA8AE471E",
+          "element_type": "rule",
+          "name": "【待处理】计算.采购订单.预计到达日期",
+          "enabled": true,
+          "code": "rule_8cdeb756",
+          "description": "采购订单预计到达日期 = 采购订单日期 + 提前期天数（日期算术方言支持待引擎验证，见 OQ-08）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "预计到达日期",
+            "initialization_strategy": "full_recompute",
+            "expression": "DATE_ADD([采购订单.采购订单日期] ,[采购订单.提前期天数],'day')"
+          }
+        },
+        {
+          "ref_code": "RULE_E6CBC1F621EB4A65",
+          "element_type": "rule",
+          "name": "决策-E2E-09-聚合九指标与空集全空",
+          "enabled": true,
+          "code": "rule_009",
+          "description": "依据采购计划关联的供需分配汇总九类指标，判断分配状态。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_E7F36F0816254D31BA84E87C1574F4DD",
+          "element_type": "rule",
+          "name": "决策-E2E-16-条件分支外部取数",
+          "enabled": true,
+          "code": "rule_016",
+          "description": "验证 IF 未选中的聚合分支仍会触发外部取数，选中分支结果正常进入 DMN。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_EA3B0584DC6F49DF",
+          "element_type": "rule",
+          "name": "计算.物料在仓库存.库存健康度总指数（DII）",
+          "enabled": true,
+          "code": "rule_eefc9180",
+          "description": "库存健康度总指数（DII）= 实时库存数量 / 日出库量",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "库存健康度总指数（DII）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料在仓库存.实时库存数量]/[物料在仓库存.日出库量]"
+          }
+        },
+        {
+          "ref_code": "RULE_EBE52EC1ADA945BA",
+          "element_type": "rule",
+          "name": "物料缺口逾期未落实-创建风险项",
+          "enabled": true,
+          "code": "rule_bfdd6181",
+          "description": "物料需求仍存在缺口，且已超过最晚采购日期或物料需求日期，生成物料缺口逾期未落实风险。",
+          "details": {
+            "rule_type": "trigger"
+          }
+        },
+        {
+          "ref_code": "RULE_F34DFCE62B0E4FD7",
+          "element_type": "rule",
+          "name": "计算.采购计划.已转采购订单量",
+          "enabled": true,
+          "code": "rule_bbce4602",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "已转采购订单量",
+            "initialization_strategy": "full_recompute",
+            "expression": "SUM([采购订单.订单总量])"
+          }
+        },
+        {
+          "ref_code": "RULE_F8D3E28432C04B4B",
+          "element_type": "rule",
+          "name": "计算.物料需求.最晚下发采购日期",
+          "enabled": true,
+          "code": "rule_514cb338",
+          "description": "最晚下发采购日期 = 物料需求日期 - 最大采购提前期",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最晚下发采购日期",
+            "initialization_strategy": "full_recompute",
+            "expression": "DATE_ADD([物料需求.物料需求日期],-[物料需求.最大采购提前期],'day')"
+          }
+        },
+        {
+          "ref_code": "RULE_F93904A99B3F46418EF37D45",
+          "element_type": "rule",
+          "name": "联调08-跨规则复用取消判断",
+          "enabled": true,
+          "code": "rule_008",
+          "description": "复用联调03的决策节点输出，验证跨规则引用及依赖执行。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_FD4AC0ED3D084759A4852F80",
+          "element_type": "rule",
+          "name": "联调05-采购订单反查采购计划",
+          "enabled": true,
+          "code": "rule_005",
+          "description": "决策对象是采购计划，调用起点为采购订单，通过 n:1 关系定位后取计划属性。",
+          "details": {
+            "rule_type": "decision"
+          }
+        },
+        {
+          "ref_code": "RULE_FEE68E2027424420",
+          "element_type": "rule",
+          "name": "计算.BOM.物料投料数量（基础单位）",
+          "enabled": true,
+          "code": "rule_9d27f5ab",
+          "description": "",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "物料投料数量（基础单位）",
+            "initialization_strategy": "full_recompute",
+            "expression": "[BOM.物料投料数量]/[物料.BOM换算系数]"
+          }
+        }
+      ]
+    },
+    "01a1b05c-36ee-7000-b1a9-1a44242f854e": {
+      "collection": "elements_01a1b05c_36ee_7000_b1a9_1a44242f854e",
+      "ledger": {
+        "status": "ingested",
+        "revision": 0,
+        "element_count": 10,
+        "synced_at": "2026-12-18T09:28:15.140287+00:00"
+      },
+      "elements": [
+        {
+          "ref_code": "ACT_C68C4A122729446B",
+          "element_type": "action",
+          "name": "BOM点检",
+          "enabled": true,
+          "code": "action_001",
+          "description": "",
+          "details": {
+            "execution_mode": "serial",
+            "steps": [
+              {
+                "step_type": "function",
+                "name": "函数执行动作",
+                "function_ref": "FUNC_B6BED2F32B474BB3",
+                "function_name": "BOM点检",
+                "function_version": "v1.0.0",
+                "entry_func": "bom_check"
+              }
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_B6BED2F32B474BB3",
+          "element_type": "function",
+          "name": "BOM点检",
+          "enabled": true,
+          "code": "function_001",
+          "description": "",
+          "details": {
+            "status": "published",
+            "version": "v1.0.0",
+            "entry_func": "bom_check",
+            "inputs": [
+              "base_bom_code",
+              "target_bom_code"
+            ]
+          }
+        },
+        {
+          "ref_code": "FUNC_D8076531082341E5",
+          "element_type": "function",
+          "name": "物料需求",
+          "enabled": true,
+          "code": "function_002",
+          "description": "",
+          "details": {
+            "status": "draft"
+          }
+        },
+        {
+          "ref_code": "RULE_468BD34898B644F7",
+          "element_type": "rule",
+          "name": "库存风险金额计算",
+          "enabled": true,
+          "code": "rule_f0572368",
+          "description": "风险金额 = 风险量 × 单位成本，取绝对值。计价口径（OQ-004 裁决）：呆滞按涉及批次数量加权平均实际成本，缺口按物料标准成本",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "风险金额",
+            "initialization_strategy": "full_recompute",
+            "expression": "[库存风险.风险量] * [库存风险.单位成本]"
+          }
+        },
+        {
+          "ref_code": "RULE_514EE28FEE2E469C",
+          "element_type": "rule",
+          "name": "销售订单未交付量计算",
+          "enabled": true,
+          "code": "rule_514ffbb9",
+          "description": "未交付量 = 订单总量 − 已交付量；毛需求计算的根需求来源（需求5规则1）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未交付量",
+            "initialization_strategy": "full_recompute",
+            "expression": "[销售订单.订单总量] - [销售订单.已交付量]"
+          }
+        },
+        {
+          "ref_code": "RULE_766CE3E5485D4C74",
+          "element_type": "rule",
+          "name": "物料需求最终剩余缺口计算",
+          "enabled": true,
+          "code": "rule_485f61d5",
+          "description": "最终剩余缺口 = MAX(0, 毛需求 − 可用库存 − 在途 − 替代消耗折算主料量)。单层口径展开净缺口（平台不支持链式衍生）；即仍需采购的主料数量（需求7）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "最终剩余缺口",
+            "initialization_strategy": "full_recompute",
+            "expression": "MAX(0, [物料需求.毛需求量] - [物料需求.可用库存量] - [物料需求.在途采购量] - [物料需求.替代消耗折算主料量])"
+          }
+        },
+        {
+          "ref_code": "RULE_8AC0D91E4E9E42E8",
+          "element_type": "rule",
+          "name": "物料需求总可用供给计算",
+          "enabled": true,
+          "code": "rule_7b59698d",
+          "description": "总可用供给 = 本行分到的现货 + 在途；两项都来自供需分配账本，天然不重复占用同一份供给（需求6）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "总可用供给",
+            "initialization_strategy": "full_recompute",
+            "expression": "[物料需求.可用库存量] + [物料需求.在途采购量]"
+          }
+        },
+        {
+          "ref_code": "RULE_9A97BE2F423E4834",
+          "element_type": "rule",
+          "name": "采购订单未交货量计算",
+          "enabled": true,
+          "code": "rule_a71b256c",
+          "description": "未交货量 = 订单总量 − 已交货量；在途供给取此字段（假设A3：文档未标衍生，按字段语义推断）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "未交货量",
+            "initialization_strategy": "full_recompute",
+            "expression": "[采购订单.订单总量] - [采购订单.已交货量]"
+          }
+        },
+        {
+          "ref_code": "RULE_A444B5357A9F4CAE",
+          "element_type": "rule",
+          "name": "物料需求主料净缺口计算",
+          "enabled": true,
+          "code": "rule_6e9a2138",
+          "description": "主料净缺口 = MAX(0, 毛需求 − 可用库存 − 在途)。单层口径：只引用非衍生字段（平台规则不支持链式衍生，2026-10-22 按调拨示例规则写法重写）；语义同需求7规则1",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "净缺口量",
+            "initialization_strategy": "full_recompute",
+            "expression": "MAX(0, [物料需求.毛需求量] - [物料需求.可用库存量] - [物料需求.在途采购量])"
+          }
+        },
+        {
+          "ref_code": "RULE_B79294C51DD84CC6",
+          "element_type": "rule",
+          "name": "BOM明细含损耗用量计算",
+          "enabled": true,
+          "code": "rule_baade690",
+          "description": "每父件实际需领用量 = 基准用量 ×（1 + 损耗率）。每父件口径，不直接参与毛需求公式——毛需求按需求5逐层独立计损（冲突C3处理约定）",
+          "details": {
+            "rule_type": "calculation",
+            "output_property_name": "含损耗用量",
+            "initialization_strategy": "full_recompute",
+            "expression": "[BOM明细行.基准用量] *(1 + [BOM明细行.损耗率])"
+          }
+        }
+      ]
+    }
+  }
+}

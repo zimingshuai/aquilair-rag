@@ -12,7 +12,12 @@ config.ini，不出现在代码与测试中）。
 
 import pytest
 
-from base.config import OntologyConfig
+import base.ontology_config as ontology_config_mod
+from base.config import (
+    OntologyConfig,
+    append_project_id_to_config,
+    shared_ontology_config,
+)
 
 
 # ===========一、测试常量==========
@@ -482,3 +487,170 @@ def test_parse_indexed_element_types_raw() -> None:
 
     assert parse_indexed_element_types("") == ()
     assert parse_indexed_element_types(" , ") == ()
+
+
+# ===========七、项目追加与共享配置==========
+def test_append_project_id_preserves_other_lines_and_returns_tuple(tmp_path) -> None:
+    """追加项目 ID：仅改目标行值，其它段 / 注释 / 行顺序原样保留并返回新元组。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；返回值、其他行内容或注释被改动即失败。
+    """
+    path = tmp_path / "config.ini"
+    # original：含多段、注释与空行的完整配置原文（LF 换行）。
+    original = (
+        "; 顶部注释\n"
+        "[logger]\n"
+        "log_dir = logs\n\n"
+        "[ontology]\n"
+        "; 项目列表注释\n"
+        f"project_ids = {MOCK_PROJECT_ID}\n"
+        "indexed_element_types = rule,action,function\n"
+        "[app]\n"
+        "host = 0.0.0.0\n"
+    )
+    path.write_bytes(original.encode("utf-8"))
+    result = append_project_id_to_config(MOCK_PROJECT_ID_2, str(path))
+    assert result == (MOCK_PROJECT_ID, MOCK_PROJECT_ID_2)
+    expected = original.replace(
+        f"project_ids = {MOCK_PROJECT_ID}\n",
+        f"project_ids = {MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}\n",
+    )
+    assert path.read_bytes().decode("utf-8") == expected
+
+
+def test_append_project_id_rejects_duplicate(tmp_path) -> None:
+    """追加已在列表内的项目 ID 抛 ValueError 且文件保持不变。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；重复项目被再次写入或未抛错即失败。
+    """
+    path = tmp_path / "config.ini"
+    original = f"[ontology]\nproject_ids = {MOCK_PROJECT_ID}\n"
+    path.write_bytes(original.encode("utf-8"))
+    with pytest.raises(ValueError, match="已在配置"):
+        append_project_id_to_config(MOCK_PROJECT_ID, str(path))
+    assert path.read_bytes().decode("utf-8") == original
+
+
+def test_append_project_id_rewrites_legacy_key(tmp_path) -> None:
+    """仅有旧键 project_id 时改写为 project_ids 并追加新 ID（保留缩进与分隔风格）。"""
+    path = tmp_path / "config.ini"
+    path.write_bytes(b"[ontology]\n  project_id = old-id\n")
+    result = append_project_id_to_config("new-id", str(path))
+    assert result == ("old-id", "new-id")
+    assert path.read_bytes().decode("utf-8") == (
+        "[ontology]\n  project_ids = old-id,new-id\n"
+    )
+
+
+def test_append_project_id_preserves_inline_comment(tmp_path) -> None:
+    """行尾注释在追加后保留在值末尾（不丢失注释文本）。"""
+    path = tmp_path / "config.ini"
+    path.write_bytes(b"[ontology]\nproject_ids = old-id ; keep comment\n")
+    result = append_project_id_to_config("new-id", str(path))
+    assert result == ("old-id", "new-id")
+    assert path.read_bytes().decode("utf-8") == (
+        "[ontology]\nproject_ids = old-id,new-id ; keep comment\n"
+    )
+
+
+def test_append_project_id_missing_file_section_or_key(tmp_path) -> None:
+    """文件不存在、缺 [ontology] 段或段内缺键时一律抛 ValueError。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；任一场景未抛 ValueError 即失败。
+    """
+    with pytest.raises(ValueError, match="不存在"):
+        append_project_id_to_config(MOCK_PROJECT_ID_2, str(tmp_path / "missing.ini"))
+    no_section = tmp_path / "no_section.ini"
+    no_section.write_bytes(b"[logger]\nlog_dir = logs\n")
+    with pytest.raises(ValueError, match=r"缺少 \[ontology\] 段"):
+        append_project_id_to_config(MOCK_PROJECT_ID_2, str(no_section))
+    no_key = tmp_path / "no_key.ini"
+    no_key.write_bytes(b"[ontology]\nplatform_base_url = https://x.example.com\n")
+    with pytest.raises(ValueError, match="缺少 project_ids"):
+        append_project_id_to_config(MOCK_PROJECT_ID_2, str(no_key))
+
+
+def test_append_project_id_preserves_crlf(tmp_path) -> None:
+    """原文为 CRLF 时写回仍为 CRLF（不引入裸 LF，不改变换行风格）。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；换行风格被改变即失败。
+    """
+    path = tmp_path / "config.ini"
+    original = (
+        f"[ontology]\r\nproject_ids = {MOCK_PROJECT_ID}\r\nmetric_type = IP\r\n"
+    )
+    path.write_bytes(original.encode("utf-8"))
+    result = append_project_id_to_config(MOCK_PROJECT_ID_2, str(path))
+    assert result == (MOCK_PROJECT_ID, MOCK_PROJECT_ID_2)
+    assert path.read_bytes().decode("utf-8") == (
+        f"[ontology]\r\nproject_ids = {MOCK_PROJECT_ID},{MOCK_PROJECT_ID_2}\r\n"
+        "metric_type = IP\r\n"
+    )
+
+
+def test_append_project_id_keeps_original_on_replace_failure(tmp_path, monkeypatch) -> None:
+    """原子替换失败时原文件不被破坏且临时文件被清理，异常原样上抛。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 属性替换工具（注入 os.replace 故障）。
+    Returns:
+        None；原文件被改坏或残留临时文件即失败。
+    """
+    path = tmp_path / "config.ini"
+    original = f"[ontology]\nproject_ids = {MOCK_PROJECT_ID}\n"
+    path.write_bytes(original.encode("utf-8"))
+
+    def _boom(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(ontology_config_mod.os, "replace", _boom)
+    with pytest.raises(OSError, match="replace failed"):
+        append_project_id_to_config(MOCK_PROJECT_ID_2, str(path))
+    assert path.read_bytes().decode("utf-8") == original
+    assert [item.name for item in tmp_path.iterdir()] == ["config.ini"]
+
+
+def test_reload_refreshes_instance_in_place(tmp_path) -> None:
+    """reload 原地刷新同一实例的 PROJECT_IDS 并保留 CONFIG_FILE。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；对象身份、路径或刷新结果不符即失败。
+    """
+    path = _write_ini(tmp_path, f"project_ids = {MOCK_PROJECT_ID}", project_id=None)
+    config = OntologyConfig(path)
+    append_project_id_to_config(MOCK_PROJECT_ID_2, path)
+    config.reload()
+    assert config.CONFIG_FILE == path
+    assert config.PROJECT_IDS == (MOCK_PROJECT_ID, MOCK_PROJECT_ID_2)
+
+
+def test_shared_ontology_config_caches_single_instance(tmp_path, monkeypatch) -> None:
+    """shared_ontology_config 首次构造后缓存，后续调用返回同一实例。
+
+    Args:
+        tmp_path: pytest 临时目录。
+        monkeypatch: pytest 属性替换工具（重置共享缓存避免受其它用例影响）。
+    Returns:
+        None；返回不同实例或路径不符即失败。
+    """
+    monkeypatch.setattr(ontology_config_mod, "_SHARED_ONTOLOGY_CONFIG", None)
+    path = _write_ini(tmp_path, "")
+    first = shared_ontology_config(path)
+    second = shared_ontology_config(str(tmp_path / "other.ini"))
+    assert second is first
+    assert first.CONFIG_FILE == path
