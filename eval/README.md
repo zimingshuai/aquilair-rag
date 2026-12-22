@@ -111,7 +111,7 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 | ② 上下文检索 | Hit@K、Recall@K、FullRecall@K |
 | ③ 平衡性 | Precision@K、噪声率@K、平均返回条数、平均上下文 payload 字节、每相关命中 payload 字节（本体元素不可切分，检索范围旋钮是 top_k / 过滤 / 阈值） |
 | ④ 准确率与召回率 | Precision@K、Recall@K、Accuracy@1 |
-| 分路召回 | 各分路 Hit@1 / Hit@K / Recall@K / MRR@10 / 独占命中率@K |
+| 分路召回 | 各路 Hit@1 / Hit@K / Recall@K / MRR@10 / 独占命中率@K（dense / sparse，启用 BM25 时多 bm25） |
 | 边界与稳定性 | forbidden 泄漏率、过滤违规数、跨项目违规数、错误率、空结果率 |
 | 延迟 | 客户端总延迟 / 服务端总耗时 / 编码 / 混合检索 / 分路采集的均值与 P50、P95、P99 |
 
@@ -168,6 +168,27 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 
 **基线解读**：自然语言/名称/细节类命中率高（Hit@5 基本 1.0）；完整引用码与编码子串明显偏弱（Hit@1 0.385 / 0.538），这是后续加入 BM25 三路召回最直接的收益切入点。`multi` 每条期望 4 个元素：Hit@5=1.0 说明至少命中一条，但 FullRecall@5 只有 0.286，说明四条全到齐的情况少——上下文完整性不足，调大 `top_k` / `recall_ratio` 或做多查询扩展时应重点看这个指标。
 
+## BM25 第三路：方案实测与选型（2026-12-22）
+
+在临时集合上用评估集 v2（131 条）对比三种方案，只读生产数据、不改生产集合；base 与上面的生产基线逐项一致，说明实验口径可靠。
+
+| 方案 | Hit@1 | Hit@5 | Recall@5 | MRR@10 | refcode Hit@1/5 | code Hit@1/5 | semantic Hit@1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| base 两路（现状） | 0.832 | 0.933 | 0.908 | 0.878 | 0.385 / 0.615 | 0.538 / 0.769 | 0.935 |
+| **A：BM25 on 完整 `search_text`**（chinese 分词，查询用原文） | **0.924** | **0.992** | **0.967** | **0.955** | 0.692 / **1.000** | **0.923** / 0.923 | **1.000** |
+| B：BM25 on 自身编码 4-gram（standard 分词，查询侧 4-gram 展开） | 0.866 | 0.966 | 0.942 | 0.909 | 0.615 / 0.769 | 0.692 / 0.923 | 0.903 |
+| C：A + 自身编码 4-gram 拼进同一字段 | 0.891 | 0.975 | 0.950 | 0.927 | 0.615 / 0.846 | 0.769 / 0.923 | 0.968 |
+
+**选型结论：A**。三种方案下约束（forbidden / 过滤 / 跨项目）都是 0 违规，混合检索延迟基本不变（均值 18~33ms）；A 方案里 BM25 单路 Hit@5=1.000、Recall@5=0.974，词法路本身很强。
+
+服务侧实现（分支 `feat/bm25-third-path`）：
+- 集合：`search_text` 开启 chinese 分词器，新增 `bm25_sparse`（BM25 函数输出）及其 `SPARSE_INVERTED_INDEX / BM25` 索引（共 14 字段）；入库链路不变（`search_text` 未变，双向量照旧）。
+- 检索：`[retrieval] bm25_enabled=true` 时追加第三个 `AnnSearchRequest`（数据为原始 query、`metric_type=BM25`）；RRF 天然支持三路，`weighted` 用 `bm25_weight`；trace 的 `paths` 多一路 `bm25`，阶段带 `bm25: true`。
+- 闸门：默认 `bm25_enabled=false` → 按 13 字段旧规格工作，现有集合不受影响；开启前需迁移集合（`rag-servers/scripts/migrate_bm25_collections.py` 复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。
+- 用真实服务代码在临时集合上复验：三路 Hit@1 0.9244 / Hit@5 0.9916，与离线实验一致。
+
+迁移后重跑评估：评估实例与生产共用 `config.ini`，改完 `bm25_enabled=true` 后重启评估实例再跑 `run_eval.py`，报告会自动多出 `bm25` 分路列；与迁移前的报告做 `--baseline` 对比（同一评估集 v2，可比）。
+
 ## 可观测性：怎么看、怎么用
 
 一次检索的观测信息分布在三个地方，分工不同：
@@ -218,7 +239,7 @@ filters: {"project_id": "…", "top_k": 5}
 | --- | --- |
 | `query` / `filters` | 查询文本（截断 200 字符）与入口参数（项目、top_k、阈值、元素类型过滤等） |
 | `stages.encode` | 查询编码耗时、稠密维度、稀疏非零项数；失败时带 `error` |
-| `stages.search` | 集合名、召回上限 `limit`（= top_k × recall_ratio）、融合命中的 `{id, raw_score}`；`paths` 为分路召回明细（dense / sparse 各自按名次排的 `{id, score}`），`paths_elapsed_ms` 为采集耗时，`paths_error` 为采集失败摘要 |
+| `stages.search` | 集合名、召回上限 `limit`（= top_k × recall_ratio）、融合命中的 `{id, raw_score}`；`bm25` 标记是否走了第三路；`paths` 为分路召回明细（dense / sparse，启用 BM25 时多一路 bm25，各自按名次排的 `{id, score}`），`paths_elapsed_ms` 为采集耗时，`paths_error` 为采集失败摘要 |
 | `stages.final` | 归一化后保留、阈值淘汰、top_k 淘汰的元素主键与分数 |
 | `error` / `total_ms` | 整次检索失败摘要 / 全链路耗时 |
 

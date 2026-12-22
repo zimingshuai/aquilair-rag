@@ -12,7 +12,7 @@
 | --- | --- |
 | 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；database `aquilair_data_rag`：每个项目一个独立集合 `elements_<项目ID规范化>` + 共享账本 `ledger` |
 | Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；requests 直连 `/embeddings/multimodal`、逐条并发调用，客户端 L2 归一化后写入） |
-| 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒为 `fusion_normalized` |
+| 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；BM25 第三路可选（`[retrieval] bm25_enabled`，默认关闭，开启需迁移集合）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒为 `fusion_normalized` |
 | 对外接口 | 共享查询服务 `retrieval/ontology.py` + FastAPI 应用：`/v1/*` 查询接口（按调用方 API Key 鉴权与限流）；`/api/*` 管理接口（管理密钥鉴权） |
 
 **核心边界**：
@@ -79,6 +79,8 @@ rag-servers/
     ├── v1_catalog.py           # 知识库目录与规范 ID 编解码
     ├── v1_retrieval.py         # 检索与条目详情读取
     └── v1_deps.py              # /v1 共享依赖（本体配置、账本）
+├── scripts/                    # 运维脚本（一次性迁移等）
+│   └── migrate_bm25_collections.py  # 元素集合迁移到含 BM25 的新 schema（复制行，不重新编码）
 ```
 
 ## 配置速查
@@ -120,7 +122,9 @@ rag-servers/
 | `fusion_strategy` | `rrf`（默认，倒数排名融合）或 `weighted`（加权分数融合） |
 | `dense_weight` / `sparse_weight` / `rrf_k` | 仅对应策略生效；默认 1.0 / 0.7 / 60 |
 | `trace_file` | 检索过程 trace JSONL 的基文件（相对项目根；实际按日写入其目录下 `YYYY-MM-DD/<文件名>`）；留空只写应用日志摘要 |
-| `trace_path_details` | 是否采集分路（稠密/稀疏）召回明细写入 trace；默认 `true`（额外两路单路检索，约 +10~20ms） |
+| `trace_path_details` | 是否采集分路（稠密/稀疏/BM25）召回明细写入 trace；默认 `true`（每路一次单路检索，约 +10~20ms） |
+| `bm25_enabled` | 是否在混合检索里追加 BM25 第三路；默认 `false`。开启要求元素集合已按新 schema 建好（`search_text` 分词器 + `bm25_sparse` 函数字段），否则启动校验或检索会失败；迁移见 `scripts/migrate_bm25_collections.py` |
+| `bm25_weight` | 仅 `weighted` 融合生效的第三路权重；默认 1.0 |
 
 ### 4) 服务与凭据（`[app]` 段与 `.env`）
 
@@ -190,11 +194,11 @@ logs/2026-12-21/
 | `trace_id` / `request_id` / `kind` | 检索 trace 标识、HTTP 请求标识（非 HTTP 调用为 `-`）、固定为 `ontology` |
 | `query` / `filters` | 查询文本（截断 200 字符）与入口参数（项目、top_k、阈值等） |
 | `stages.encode` | 查询编码耗时、稠密向量维度、稀疏非零项数 |
-| `stages.search` | 混合检索耗时、集合名、召回上限、融合命中的 `{id, raw_score}`；`paths` 为分路召回明细（dense / sparse 各自按排名排列的 `{id, score}`，`trace_path_details=true` 时采集），`paths_elapsed_ms` 为分路采集耗时，`paths_error` 为采集失败摘要（失败不影响混合检索结果，记警告日志） |
+| `stages.search` | 混合检索耗时、集合名、召回上限、融合命中的 `{id, raw_score}`；`bm25` 标记本次是否走了第三路；`paths` 为分路召回明细（dense / sparse，启用 BM25 时多一路 bm25，各自按排名排列的 `{id, score}`，`trace_path_details=true` 时采集），`paths_elapsed_ms` 为分路采集耗时，`paths_error` 为采集失败摘要（失败不影响混合检索结果，记警告日志） |
 | `stages.final` | 归一化后保留与被 top_k 淘汰的元素主键与分数 |
 | `error` / `total_ms` | 检索失败时的异常摘要 / 全链路耗时 |
 
-trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvus `hybrid_search` 只返回融合结果，分路明细由 `collect_path_hits` 额外执行两路单路 `search` 采集（默认开启，实测附加约 14ms P50）；后续加入 BM25 第三路时在 `collect_path_hits` 的 `path_specs` 扩展即可同步进入 trace 与评估报告。
+trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvus `hybrid_search` 只返回融合结果，分路明细由 `collect_path_hits` 额外执行各路单路 `search` 采集（默认开启，实测附加约 14ms P50）；启用 BM25（`bm25_enabled=true`）时 `paths` 多一路 `bm25`，评估报告（`../eval/`）会自动多出 bm25 分路列。
 
 **怎么看**：终端会打印摘要行 `====检索完成==: trace_id=…`；响应体只带 `trace_ids` / `request_id`（响应头 `X-Request-ID`），**分路明细不在响应体里**。用 trace_id 到 `logs/YYYY-MM-DD/retrieval_trace.jsonl` 查，或用只读工具 `python ../eval/scripts/show_trace.py --trace-id <id>`（`--last N` 看最近几条，会标出每条融合命中在各分路的名次）；评估报告（`../eval/README.md`）按 trace 自动汇总分路指标。
 
@@ -202,7 +206,8 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 407 项通过；覆盖率门槛 75%（当前约 90%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 6 项指标/数据集单测，见 `../eval/README.md`。
+- 测试：`uv run pytest -q` 当前 433 项通过；覆盖率门槛 75%（当前约 90%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 13 项指标/数据集/工具单测，见 `../eval/README.md`。
+- BM25 第三路：已实现但默认关闭（`[retrieval] bm25_enabled=false`），现有 13 字段集合继续按两路工作；开启前用 `scripts/migrate_bm25_collections.py` 迁移集合（复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。实测（评估集 v2，临时集合）：Hit@1 0.832→0.924、Hit@5 0.933→0.992，refcode Hit@5 0.615→1.000、code Hit@1 0.538→0.923。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 巡检、pre-commit、Dockerfile / compose，CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus 端口可达 + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志。
 - 已知限制：
@@ -210,6 +215,7 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
   - 调用方 API Key 与限流状态都在单个进程内（增改 Key 需重启生效）。
   - 元素写入与账本写入不是原子操作（Milvus 没有事务）；靠 upsert 覆盖同主键 + 先写新后删旧、失败标记保证一致。
   - 没有针对真实 Milvus 的自动化集成测试，涉及集合结构或检索参数的改动需在真实服务上验证一次。
+  - 已有集合不能追加 BM25 函数字段（Milvus 3.0.7 需 StorageV3），只能新建集合并迁移（`scripts/migrate_bm25_collections.py`）。
 
 ## 快速开始
 

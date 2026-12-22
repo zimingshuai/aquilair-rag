@@ -48,8 +48,8 @@ ingestion/ontology/       接口 JSON 数据处理（metadata_client/model/valid
 - **向量库**：Milvus standalone v3.0.7（`192.168.1.150:19530`），配套 SDK pymilvus 3.0.4（`MilvusClient` 接口）。本体知识库用独立 database `aquilair_data_rag`：**每个项目一个独立元素集合** `elements_<项目ID规范化>`（不同本体物理隔离，不混检）+ 共享账本集合 `ledger`（每项目一行）。全部读写检索统一走 `MilvusClient`；集合建表、字段 / 索引漂移校验与集合就绪在共享底座 `vector_store/collection.py`；稠密索引固定 `AUTOINDEX`（度量 `metric_type` 可配，默认 IP）、稀疏 `SPARSE_INVERTED_INDEX + IP`、`model_id` / `element_type` 标量 `INVERTED`；无 ORM、无索引调参项。
 - **账本**：本体账本 `vector_store/ontology_ledger.py`，继承 `vector_store/ledger.py` 的 `MilvusLedgerBase`（惰性客户端、建集合、字段 / 维度一致性校验）。Milvus 3.0.7 约束：集合必须带向量字段（账本带 2 维占位向量 `placeholder_vector`，固定 `[0.0, 0.0]`，FLAT + IP）；VARCHAR 按 UTF-8 字节计长度且不接受空值（缺失写空串）；没有事务、外键、主键外唯一约束——靠顺序写、失败标记、幂等覆盖、`upsert(partial_update=True)` 只写变更字段保证一致。账本读操作传 `consistency_level="Strong"`。本体账本不存快照原文，只存快照哈希（`content_hash`）做变更检测。
 - **Embedding**：火山方舟 `doubao-embedding-vision-251215`（`https://ark.cn-beijing.volces.com/api/v3`，多模态向量 HTTP 接口 `/embeddings/multimodal`，requests 直连），稠密 1024 + 稀疏恒开；一次请求只处理一条文本、同时返回该条的稠密 + 稀疏向量，批量逐条并发 `max_workers`；客户端 L2 归一化后写入。单条查询编码走 LRU 缓存（`[embedding] query_cache_size`，默认 256，0 = 禁用；批量写入不缓存）。密钥取 `RAG_EMBEDDING_API_KEY`，留空回退方舟账号级 `RAG_ARK_API_KEY`。
-- **检索**：查询编码与混合检索统一由 `retrieval/service.py` 执行，查询编码失败直接抛错（不静默返回空结果）。**没有重排层**：排序由 Milvus 混合检索融合分决定（默认 `rrf`（k=60）/ `weighted` 可配），归一化后 `score_source` 恒为 `fusion_normalized`。不做查询处理层（无 LLM 策略选择、查询改写、子查询）。`MAX_TOP_K` 为 20。
-- **可观测与日志**：日志按本地日期目录分文件（`logs/YYYY-MM-DD/{app.log, access.log, audit.log}`，保留 `[logger] retention_days` 天）；终端只显示 app + audit（`console_level`），access 只落文件；检索 trace 每日写 `logs/YYYY-MM-DD/retrieval_trace.jsonl`，其中 `stages.search.paths` 记录稠密/稀疏分路召回明细（`[retrieval] trace_path_details` 默认开启，额外约 +10~20ms）；环境变量 `RAG_LOG_DIR` 非空时覆盖日志根目录（trace JSONL 一并迁移），用于评估/临时服务与生产日志隔离。**独立评估模块在仓库根 `eval/`**（不进服务运行时；指标与运行脚本纯标准库，`export_corpus.py` 需 rag-servers .venv）：评估集 v2（131 条，deepseek-v4-1-flash-261214 生成）、语料快照只读导出、确定性指标与运行脚本、分路指标与基线结果见 `eval/README.md` 与 `eval/METRICS.md`；评估默认指向评估实例（`eval/scripts/start_eval_service.ps1`，端口 9609，`RAG_LOG_DIR=eval/reports/logs`），不污染 8001 生产日志。
+- **检索**：查询编码与混合检索统一由 `retrieval/service.py` 执行，查询编码失败直接抛错（不静默返回空结果）。**没有重排层**：排序由 Milvus 混合检索融合分决定（默认 `rrf`（k=60）/ `weighted` 可配），归一化后 `score_source` 恒为 `fusion_normalized`。不做查询处理层（无 LLM 策略选择、查询改写、子查询）。`MAX_TOP_K` 为 20。**BM25 第三路**（2026-12-22 实现，默认关闭）：`[retrieval] bm25_enabled=true` 时混合检索追加一路 BM25——`search_text` 开启 chinese 分词器、由 BM25 函数生成 `bm25_sparse` 稀疏字段，查询用原始 query；RRF 天然支持三路，`weighted` 用 `bm25_weight`。元素集合须为 14 字段新 schema（`build_ontology_fields(bm25=True)`），开关关闭时按 13 字段旧规格工作、与现有集合兼容；评估集 v2 实测 Hit@1 0.832→0.924、Hit@5 0.933→0.992。
+- **可观测与日志**：日志按本地日期目录分文件（`logs/YYYY-MM-DD/{app.log, access.log, audit.log}`，保留 `[logger] retention_days` 天）；终端只显示 app + audit（`console_level`），access 只落文件；检索 trace 每日写 `logs/YYYY-MM-DD/retrieval_trace.jsonl`，其中 `stages.search.paths` 记录各分路（稠密/稀疏/BM25）召回明细（`[retrieval] trace_path_details` 默认开启，额外约 +10~20ms）；环境变量 `RAG_LOG_DIR` 非空时覆盖日志根目录（trace JSONL 一并迁移），用于评估/临时服务与生产日志隔离。**独立评估模块在仓库根 `eval/`**（不进服务运行时；指标与运行脚本纯标准库，`export_corpus.py` 需 rag-servers .venv）：评估集 v2（131 条，deepseek-v4-1-flash-261214 生成）、语料快照只读导出、确定性指标与运行脚本、分路指标与基线结果见 `eval/README.md` 与 `eval/METRICS.md`；评估默认指向评估实例（`eval/scripts/start_eval_service.ps1`，端口 9609，`RAG_LOG_DIR=eval/reports/logs`），不污染 8001 生产日志。
 - **依赖管理**：uv 项目（`pyproject.toml` + `uv.lock`，`.python-version` 锚 3.12），依赖事实源只有 `pyproject.toml` + `uv.lock`；默认依赖只含 Web 框架、pymilvus、requests、python-dotenv、prometheus-client，没有可选依赖组；dev 组含 pytest / pytest-cov / ruff / pre-commit / httpx / pip-audit / cyclonedx-bom。日常命令全部 `uv run`，CI 见 `.github/workflows/ci.yml`（ruff + 覆盖率门禁 + 依赖审计巡检 + 镜像构建），部署见 `rag-servers/Dockerfile` / `docker-compose.yml`。
 - **本体知识库（核心）**（`rag-servers/ingestion/ontology/` 包；配置速查见 README）：
   - **数据源**是本体管理平台的工作区模型接口 `getWorkspaceModel`（不是导出的 yaml）。平台根地址与**项目 ID 列表**（`[ontology] project_ids`，逗号分隔；旧键 `project_id` 单值兼容）配在 `config.ini [ontology]`，是必填业务值、代码无默认值；接口令牌在 `.env RAG_METADATA_API_TOKEN`（登录态 JWT，约 12 小时过期，过期需换），配置期不校验，同步时缺失即鉴权失败。
@@ -64,14 +64,16 @@ ingestion/ontology/       接口 JSON 数据处理（metadata_client/model/valid
 - **账本无事务 / 外键 / 唯一约束**：一致性靠顺序写、失败标记、幂等覆盖（同主键 upsert）与 `upsert(partial_update=True)`；元素写入与账本写入仍非原子。
 - **多副本与跨进程仍然受限**：本体同步的后台线程与互斥锁均为进程内，容器的 uvicorn 固定 `--workers 1`；多副本前需引入共享锁。
 - **查询接口的 Key 与限流是进程内状态**：API Key 配置在环境变量 `RAG_API_KEYS`（增改后需重启生效），限流是单进程滑动窗口（`api/rate_limit.py`）；多副本前需网关层全局限流。多个项目一起检索时各项目分数各自归一化、跨项目不可比（同分按请求中 `knowledge_ids` 的先后排序），分数与位次会随 `top_k` 变化（召回量 = `top_k` × `recall_ratio`）。
-- **分路召回明细依赖额外单路检索**：Milvus `hybrid_search` 只返回融合结果；trace 的 `stages.search.paths` 由 `collect_path_hits` 额外执行稠密/稀疏两路单路 `search` 采集（默认 `trace_path_details=true`，约 +10~20ms）；采集失败记 `paths_error` 与警告日志、不影响混合检索返回。加入 BM25 第三路时在同一处 `path_specs` 扩展即可。
+- **分路召回明细依赖额外单路检索**：Milvus `hybrid_search` 只返回融合结果；trace 的 `stages.search.paths` 由 `collect_path_hits` 额外执行各路单路 `search` 采集（默认 `trace_path_details=true`，约 +10~20ms）；采集失败记 `paths_error` 与警告日志、不影响混合检索返回。启用 BM25 时 `paths` 多一路 `bm25`，阶段带 `bm25: true`。
+- **已有集合不能追加 BM25 函数字段**：Milvus 3.0.7 加函数字段需 StorageV3；只能新建集合并复制迁移（`rag-servers/scripts/migrate_bm25_collections.py`，复制行、不重新编码），迁移前保持 `bm25_enabled=false`。
 - **没有真实 Milvus 的自动化集成测试**：替身测试不校验服务端约束（维度范围、字段可空性、`group_by` 是否生效等），涉及集合结构或检索参数的改动要在真实服务上验一次。
 - 改体量较大的文件（如 `ingestion/ontology/validate.py`、`vector_store/ontology_ledger.py`、`tests/ontology_*_fakes.py`）之前先看纯代码行数，贴近单文件 300 行上限时先拆分。
 
 ## 5. 关键文档索引
 
 - `rag-servers/README.md` — 项目定位、目录结构、配置速查、接口说明、快速开始，**最准**
-- `eval/README.md` — 独立评估模块：评估集 v1 设计与格式、指标定义、运行方式、基线结果、与 trace 分路观测的衔接
+- `eval/README.md` — 独立评估模块：评估集 v2 设计与格式、指标定义、运行方式、基线结果、与 trace 分路观测的衔接
+- `rag-servers/scripts/migrate_bm25_collections.py` — 元素集合迁移到含 BM25 的新 schema（复制行，不重新编码）
 - `rag-servers/ingestion/ontology/` — 本体平台接口 JSON 的解析 / 校验 / 单元化 / 同步
 - `rag-servers/vector_store/` — 集合底座与 `VectorCollection`、本体集合适配、`schemas.py`、账本、编码
 - `rag-servers/api/` — 应用装配、本体管理端点、系统总览、`/v1` 查询接口与鉴权
