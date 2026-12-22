@@ -144,7 +144,7 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 - 有查询请求失败（网络/HTTP 错误）时 runner 以退出码 1 结束并打印警告。
 - 要评估 8001 生产服务：`--base-url http://127.0.0.1:8001 --trace-dir ../rag-servers/logs`（注意评估产生的 trace 会写进生产当日日志）。
 
-## 基线结果（2026-12-21，评估集 v2，131 条，top_k=5，模板版 search_text）
+## 两路基线结果（2026-12-21，迁移前，评估集 v2，131 条，top_k=5，模板版 search_text）
 
 | 指标 | 数值 |
 | --- | --- |
@@ -170,11 +170,11 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 
 ## BM25 第三路：方案实测与选型（2026-12-22）
 
-在临时集合上用评估集 v2（131 条）对比三种方案，只读生产数据、不改生产集合；base 与上面的生产基线逐项一致，说明实验口径可靠。
+在临时集合上用评估集 v2（131 条）对比三种方案，只读生产数据、不改生产集合；base 与上面的两路基线逐项一致，说明实验口径可靠。
 
 | 方案 | Hit@1 | Hit@5 | Recall@5 | MRR@10 | refcode Hit@1/5 | code Hit@1/5 | semantic Hit@1 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| base 两路（现状） | 0.832 | 0.933 | 0.908 | 0.878 | 0.385 / 0.615 | 0.538 / 0.769 | 0.935 |
+| base 两路（迁移前） | 0.832 | 0.933 | 0.908 | 0.878 | 0.385 / 0.615 | 0.538 / 0.769 | 0.935 |
 | **A：BM25 on 完整 `search_text`**（chinese 分词，查询用原文） | **0.924** | **0.992** | **0.967** | **0.955** | 0.692 / **1.000** | **0.923** / 0.923 | **1.000** |
 | B：BM25 on 自身编码 4-gram（standard 分词，查询侧 4-gram 展开） | 0.866 | 0.966 | 0.942 | 0.909 | 0.615 / 0.769 | 0.692 / 0.923 | 0.903 |
 | C：A + 自身编码 4-gram 拼进同一字段 | 0.891 | 0.975 | 0.950 | 0.927 | 0.615 / 0.846 | 0.769 / 0.923 | 0.968 |
@@ -184,10 +184,10 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 服务侧实现（分支 `feat/bm25-third-path`）：
 - 集合：`search_text` 开启 chinese 分词器，新增 `bm25_sparse`（BM25 函数输出）及其 `SPARSE_INVERTED_INDEX / BM25` 索引（共 14 字段）；入库链路不变（`search_text` 未变，双向量照旧）。
 - 检索：`[retrieval] bm25_enabled=true` 时追加第三个 `AnnSearchRequest`（数据为原始 query、`metric_type=BM25`）；RRF 天然支持三路，`weighted` 用 `bm25_weight`；trace 的 `paths` 多一路 `bm25`，阶段带 `bm25: true`。
-- 闸门：默认 `bm25_enabled=false` → 按 13 字段旧规格工作，现有集合不受影响；开启前需迁移集合（`rag-servers/scripts/migrate_bm25_collections.py` 复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。
+- 闸门：代码缺省 `bm25_enabled=false` → 按 13 字段旧规格工作，与旧集合兼容；开启需迁移集合（`rag-servers/scripts/migrate_bm25_collections.py` 复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。**2026-12-22 生产已迁移并启用**：`collection_prefix = elements_bm25`、`bm25_enabled = true`，旧 `elements_*` 已删除，8001 与 9609 已重启。
 - 用真实服务代码在临时集合上复验：三路 Hit@1 0.9244 / Hit@5 0.9916，与离线实验一致。
 
-迁移后重跑评估：评估实例与生产共用 `config.ini`，改完 `bm25_enabled=true` 后重启评估实例再跑 `run_eval.py`，报告会自动多出 `bm25` 分路列；与迁移前的报告做 `--baseline` 对比（同一评估集 v2，可比）。
+生产迁移后已重跑评估（2026-12-22，评估实例 9609，报告 `eval/reports/report-20261222-113850.json`，与上表 A 方案一致）：Hit@1 0.9244 / Hit@5 0.9916 / Recall@5 0.9672 / FullRecall@5 0.9496 / MRR@10 0.9552 / NDCG@5 0.9524 / MAP@5 0.9385；分类别 `refcode` 0.692 / 1.000、`code` 0.923 / 0.923、`semantic` 1.000 / 1.000；分路 bm25 Hit@1 0.866 / Hit@5 1.000 / Recall@5 0.974 / 独占命中率 0.042，dense 0.857 / 0.933，sparse 0.781 / 0.899；边界约束 0 违规、错误 0；与两路基线对比无退化指标。`run_eval.py --baseline` 与同一评估集 v2 的历史报告仍可直接对比。
 
 ## 可观测性：怎么看、怎么用
 

@@ -10,9 +10,9 @@
 
 | 关注点 | 选型 |
 | --- | --- |
-| 向量库 | Milvus 3.0.7（稠密 + 稀疏混合检索，`MilvusClient` 接口）；database `aquilair_data_rag`：每个项目一个独立集合 `elements_<项目ID规范化>` + 共享账本 `ledger` |
+| 向量库 | Milvus 3.0.7（稠密 + 稀疏 + BM25 三路混合检索，`MilvusClient` 接口）；database `aquilair_data_rag`：每个项目一个独立集合 `<collection_prefix>_<项目ID规范化>`（当前 `elements_bm25_*`） + 共享账本 `ledger` |
 | Embedding | 火山方舟豆包 `doubao-embedding-vision-251215`（多模态向量接口：稠密 1024 维 + 稀疏；requests 直连 `/embeddings/multimodal`、逐条并发调用，客户端 L2 归一化后写入） |
-| 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；BM25 第三路可选（`[retrieval] bm25_enabled`，默认关闭，开启需迁移集合）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒为 `fusion_normalized` |
+| 索引 / 融合 | 稠密索引固定 `AUTOINDEX`（度量默认 IP）；稀疏 `SPARSE_INVERTED_INDEX + IP`；BM25 稀疏字段 `bm25_sparse` 为 `SPARSE_INVERTED_INDEX + BM25`（`[retrieval] bm25_enabled` 当前启用，代码缺省 `false`，开启需 14 字段新集合）；融合默认 RRF（k=60）、weighted 可配；无重排层，`score_source` 恒为 `fusion_normalized` |
 | 对外接口 | 共享查询服务 `retrieval/ontology.py` + FastAPI 应用：`/v1/*` 查询接口（按调用方 API Key 鉴权与限流）；`/api/*` 管理接口（管理密钥鉴权） |
 
 **核心边界**：
@@ -123,7 +123,7 @@ rag-servers/
 | `dense_weight` / `sparse_weight` / `rrf_k` | 仅对应策略生效；默认 1.0 / 0.7 / 60 |
 | `trace_file` | 检索过程 trace JSONL 的基文件（相对项目根；实际按日写入其目录下 `YYYY-MM-DD/<文件名>`）；留空只写应用日志摘要 |
 | `trace_path_details` | 是否采集分路（稠密/稀疏/BM25）召回明细写入 trace；默认 `true`（每路一次单路检索，约 +10~20ms） |
-| `bm25_enabled` | 是否在混合检索里追加 BM25 第三路；默认 `false`。开启要求元素集合已按新 schema 建好（`search_text` 分词器 + `bm25_sparse` 函数字段），否则启动校验或检索会失败；迁移见 `scripts/migrate_bm25_collections.py` |
+| `bm25_enabled` | 是否在混合检索里追加 BM25 第三路；代码缺省 `false`、当前配置已设为 `true`（配合 `collection_prefix = elements_bm25`）。开启要求元素集合已按新 schema 建好（`search_text` 分词器 + `bm25_sparse` 函数字段），否则启动校验或检索会失败；迁移见 `scripts/migrate_bm25_collections.py` |
 | `bm25_weight` | 仅 `weighted` 融合生效的第三路权重；默认 1.0 |
 
 ### 4) 服务与凭据（`[app]` 段与 `.env`）
@@ -207,7 +207,7 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 - 测试：`uv run pytest -q` 当前 433 项通过；覆盖率门槛 75%（当前约 90%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 13 项指标/数据集/工具单测，见 `../eval/README.md`。
-- BM25 第三路：已实现但默认关闭（`[retrieval] bm25_enabled=false`），现有 13 字段集合继续按两路工作；开启前用 `scripts/migrate_bm25_collections.py` 迁移集合（复制行、不重新编码），再改 `[ontology] collection_prefix` 与 `bm25_enabled` 并重启。实测（评估集 v2，临时集合）：Hit@1 0.832→0.924、Hit@5 0.933→0.992，refcode Hit@5 0.615→1.000、code Hit@1 0.538→0.923。
+- BM25 第三路：已实现并在生产启用（2026-12-22 迁移：`scripts/migrate_bm25_collections.py` 复制行到 14 字段新集合 `elements_bm25_*`、删除旧 `elements_*`；`config.ini` 的 `collection_prefix = elements_bm25`、`bm25_enabled = true`）。代码缺省 `bm25_enabled=false` 时仍按 13 字段旧规格工作。评估集 v2 实测（生产三路）：Hit@1 0.832→0.924、Hit@5 0.933→0.992，refcode Hit@5 0.615→1.000、code Hit@1 0.538→0.923；报告 `eval/reports/report-20261222-113850.json`。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 巡检、pre-commit、Dockerfile / compose，CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus 端口可达 + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志。
 - 已知限制：
