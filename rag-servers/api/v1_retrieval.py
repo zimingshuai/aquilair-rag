@@ -12,8 +12,10 @@ top_k。单项目失败不阻断其它项目，结果的 ``errors`` 列出失败
 时抛 502。各项目分数各自归一化、跨项目不可比，仅作排序参考。
 """
 
+import contextvars
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from api import v1_catalog, v1_deps
 from api.v1_models import (
@@ -27,9 +29,14 @@ from api.v1_models import (
     V1Error,
 )
 from base.api_keys import ApiKeyContext
+from base.config import shared_config
 from base.create_logger import get_request_id, logger
 from retrieval import ontology as ontology_service
 from retrieval.trace import get_last_trace_id
+
+
+# _config：共享配置实例（多项目并发度与参数上限动态读取）。
+_config = shared_config()
 
 
 def _coerce_payload(value):
@@ -76,6 +83,23 @@ def _select_knowledge_ids(
             raise V1Error(400, f"未知知识库: {knowledge_id}")
         selected.append(knowledge_id)
     return selected
+
+
+def _run_ontology_search(
+    project_id: str,
+    query: str,
+    request: RetrievalSearchRequest,
+) -> tuple[dict, str]:
+    """执行单项目本体检索并返回结果与 trace_id（可在工作线程中运行）。"""
+    payload = ontology_service.search_ontology(
+        query,
+        top_k=request.top_k,
+        element_type=request.filters.element_types,
+        score_threshold=request.score_threshold,
+        include_disabled=request.filters.include_disabled,
+        project_id=project_id,
+    )
+    return payload, get_last_trace_id()
 
 
 def _ontology_item(
@@ -134,44 +158,84 @@ def search_unified(
     query = request.query.strip()
     if not query:
         raise V1Error(400, "query 不能为空")
+    if len(query) > _config.MAX_QUERY_CHARS:
+        raise V1Error(400, f"查询长度超过上限 {_config.MAX_QUERY_CHARS} 字符")
+    if len(request.knowledge_ids) > _config.MAX_KNOWLEDGE_IDS:
+        raise V1Error(
+            400, f"knowledge_ids 数量不能超过 {_config.MAX_KNOWLEDGE_IDS}"
+        )
     selected = _select_knowledge_ids(request.knowledge_ids, context)
-    results: list[RetrievalItem] = []
+    # decoded：校验通过的知识库 ID 与项目 ID 配对（保持请求顺序）。
+    decoded = [
+        (knowledge_id, _decode_or_400(knowledge_id))
+        for knowledge_id in selected
+    ]
+    success_payloads: list[tuple[str, str, dict]] = []
     errors: list[RetrievalIssue] = []
     trace_ids: list[str] = []
-    succeeded = 0
-    for knowledge_id in selected:
-        project_id = _decode_or_400(knowledge_id)
-        try:
-            payload = ontology_service.search_ontology(
-                query,
-                top_k=request.top_k,
-                element_type=request.filters.element_types,
-                score_threshold=request.score_threshold,
-                include_disabled=request.filters.include_disabled,
-                project_id=project_id,
-            )
-            records = payload.get("elements") or []
-            results.extend(
-                _ontology_item(record, project_id, knowledge_id, request)
-                for record in records
-            )
-        except ValueError as exc:
+    max_workers = min(_config.MAX_CONCURRENT_PROJECTS, len(decoded))
+
+    def _handle_failure(knowledge_id: str, exc: Exception) -> None:
+        """记录单项目失败：ValueError 归参数错误 400，其余记入部分错误。"""
+        if isinstance(exc, ValueError):
             raise V1Error(400, str(exc)) from exc
-        except Exception:
-            logger.exception("====v1 本体检索失败==: %s", knowledge_id)
-            errors.append(
-                RetrievalIssue(
-                    knowledge_id=knowledge_id,
-                    message="知识库检索失败，请查看服务日志",
-                )
+        logger.exception("====v1 本体检索失败==: %s", knowledge_id)
+        errors.append(
+            RetrievalIssue(
+                knowledge_id=knowledge_id,
+                message="知识库检索失败，请查看服务日志",
             )
-            continue
-        succeeded += 1
-        trace_id = get_last_trace_id()
-        if trace_id:
-            trace_ids.append(trace_id)
-    if succeeded == 0:
+        )
+
+    if max_workers > 1:
+        # 多项目并发检索：每个工作线程复制当前上下文（request_id 日志关联）。
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="v1-search"
+        ) as pool:
+            futures = [
+                (
+                    knowledge_id,
+                    project_id,
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        _run_ontology_search,
+                        project_id,
+                        query,
+                        request,
+                    ),
+                )
+                for knowledge_id, project_id in decoded
+            ]
+            for knowledge_id, project_id, future in futures:
+                try:
+                    payload, trace_id = future.result()
+                except Exception as exc:
+                    _handle_failure(knowledge_id, exc)
+                    continue
+                success_payloads.append((knowledge_id, project_id, payload))
+                if trace_id:
+                    trace_ids.append(trace_id)
+    else:
+        for knowledge_id, project_id in decoded:
+            try:
+                payload, trace_id = _run_ontology_search(
+                    project_id, query, request
+                )
+            except Exception as exc:
+                _handle_failure(knowledge_id, exc)
+                continue
+            success_payloads.append((knowledge_id, project_id, payload))
+            if trace_id:
+                trace_ids.append(trace_id)
+    if not success_payloads:
         raise V1Error(502, "所有知识库检索失败，请查看服务日志")
+    results: list[RetrievalItem] = []
+    for knowledge_id, project_id, payload in success_payloads:
+        records = payload.get("elements") or []
+        results.extend(
+            _ontology_item(record, project_id, knowledge_id, request)
+            for record in records
+        )
     # order：项目在本次检索顺序中的位次——各项目分数各自归一化、跨项目不可比，
     # 同分时按调用方在 knowledge_ids 中声明的先后排，而不是按知识库 ID 字母序。
     order = {knowledge_id: index for index, knowledge_id in enumerate(selected)}

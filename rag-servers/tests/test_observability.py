@@ -53,6 +53,7 @@ def test_request_id_correlates_access_and_audit_logs(client, caplog) -> None:
     ]
     assert any(message.startswith("access ") for message in messages)
     assert any(message.startswith("audit ") for message in messages)
+    assert any("caller=admin" in message for message in messages)
 
 
 # ===========二、指标端点==========
@@ -101,3 +102,56 @@ def test_readiness_checks_report_unreachable_and_missing(monkeypatch) -> None:
     monkeypatch.setattr(health_mod.config, "EMBEDDING_API_KEY", "")
     assert health_mod._check_milvus() == "error"
     assert health_mod._check_embedding() == "missing"
+
+
+# ===========四、访问日志调用方与安全/压缩==========
+def test_v1_access_log_records_caller_name(monkeypatch, caplog) -> None:
+    """v1 请求的访问日志记录鉴权得到的调用方名称。"""
+    from tests.v1_test_support import build_v1_env, install_api_key
+
+    env = build_v1_env(monkeypatch)
+    headers = install_api_key(monkeypatch, "caller-key", name="caller-app")
+    caplog.set_level("INFO", logger="rag-servers")
+    response = env.client.get("/v1/knowledge-bases", headers=headers)
+    assert response.status_code == 200
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("access ")
+    ]
+    assert any("caller=caller-app" in message for message in messages)
+
+
+def test_gzip_compresses_large_response(client) -> None:
+    """大响应在客户端声明接受 GZip 时返回压缩内容。"""
+    response = client.get(
+        "/openapi.json", headers={"Accept-Encoding": "gzip"}
+    )
+    assert response.status_code == 200
+    assert response.headers.get("content-encoding") == "gzip"
+
+
+def test_docs_can_be_disabled(monkeypatch) -> None:
+    """docs_enabled=false 时 /docs、/redoc 与 /openapi.json 均不公开。"""
+    monkeypatch.setattr(admin_mod.config, "DOCS_ENABLED", False)
+    disabled_client = TestClient(create_admin_app())
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert disabled_client.get(path).status_code == 404
+
+
+def test_unhandled_exception_returns_unified_envelope() -> None:
+    """未预期异常统一返回 500 JSON 信封而非纯文本。"""
+    application = create_admin_app()
+
+    @application.get("/__boom")
+    def _boom():
+        raise RuntimeError("boom")
+
+    failing_client = TestClient(application, raise_server_exceptions=False)
+    response = failing_client.get("/__boom")
+    assert response.status_code == 500
+    assert response.json() == {
+        "code": 500,
+        "message": "服务内部错误",
+        "data": None,
+    }

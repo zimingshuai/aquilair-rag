@@ -34,9 +34,8 @@ jobs:
         run: uv run pytest -q --cov --cov-report=term-missing --cov-fail-under=75
 
   dependency-audit:
-    # 漏洞库依赖外网可达；先作为非阻塞巡检，基线清理后再改为阻塞门禁。
+    # 依赖漏洞审计为阻塞门禁：发现已知漏洞需处理或记录豁免后再合入。
     runs-on: ubuntu-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: rag-servers
@@ -51,7 +50,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --dev
       - name: Audit dependencies
-        run: uv run pip-audit
+        # orjson 3.13.0（pymilvus 传递依赖）当前无修复版本，跟踪的 4 个漏洞 ID
+        # 在此显式豁免；其余新漏洞仍阻塞门禁，待上游修复后删除豁免参数。
+        run: >-
+          uv run pip-audit
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
 
   docker-build:
     runs-on: ubuntu-latest

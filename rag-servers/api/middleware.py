@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 
+from base.config import reload_shared_config_if_changed
 from base.create_logger import (
     LOG_CATEGORY_ACCESS,
     LOG_CATEGORY_AUDIT,
@@ -65,6 +66,8 @@ class RequestContextMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # 热加载配置：配置文件变化时在每个请求入口刷新共享运行期配置。
+        reload_shared_config_if_changed()
         headers = _headers_dict(scope)
         incoming = headers.get("x-request-id", "")
         # request_id：调用方传入的合法请求标识；缺失或非法时生成 32 位新标识。
@@ -95,28 +98,36 @@ class RequestContextMiddleware:
             status = status_holder["status"]
             client = scope.get("client")
             client_host = client[0] if client else "-"
+            request_path = str(scope.get("path", "-"))
+            # caller：调用方身份（v1 由鉴权依赖写入；管理接口成功鉴权后记为 admin）。
+            state = scope.get("state") or {}
+            caller = state.get("caller")
+            if not caller and request_path.startswith("/api/") and status not in (401, 403):
+                caller = "admin"
+            caller = caller or "-"
             observe_http_request(method, route_path, status, duration)
             logger.info(
-                "access method=%s path=%s route=%s status=%s duration_ms=%.2f client=%s",
+                "access method=%s path=%s route=%s status=%s duration_ms=%.2f "
+                "client=%s caller=%s",
                 method,
-                scope.get("path", "-"),
+                request_path,
                 route_path,
                 status,
                 duration * 1000,
                 client_host,
+                caller,
                 extra={"log_category": LOG_CATEGORY_ACCESS},
             )
             # 写操作审计日志：只记录管理接口的写请求，不记录请求体与密钥。
-            if method in MUTATING_METHODS and str(scope.get("path", "")).startswith(
-                "/api/"
-            ):
+            if method in MUTATING_METHODS and request_path.startswith("/api/"):
                 logger.info(
-                    "audit method=%s path=%s status=%s duration_ms=%.2f client=%s",
+                    "audit method=%s path=%s status=%s duration_ms=%.2f client=%s caller=%s",
                     method,
-                    scope.get("path", "-"),
+                    request_path,
                     status,
                     duration * 1000,
                     client_host,
+                    caller,
                     extra={"log_category": LOG_CATEGORY_AUDIT},
                 )
             reset_request_id(token)

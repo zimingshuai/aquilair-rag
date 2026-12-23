@@ -9,10 +9,31 @@
 
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-# MAX_TOP_K：单次检索返回条数上限（读取 config.ini [retrieval] max_top_k）。
-from retrieval.service import MAX_TOP_K
+from base.config import register_reload_callback, shared_config
+
+
+# _config：共享配置实例（校验失败时直接读取最新限额）。
+_config = shared_config()
+# MAX_TOP_K：单次检索返回条数上限（读取 config.ini [retrieval] max_top_k；
+# 保留模块级别名兼容既有引用，热加载时同步更新）。
+MAX_TOP_K = _config.MAX_TOP_K
+
+
+def _apply_v1_models_config(conf) -> None:
+    """配置热加载后刷新单次返回条数上限快照。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global MAX_TOP_K
+    MAX_TOP_K = conf.MAX_TOP_K
+
+
+register_reload_callback(_apply_v1_models_config)
 
 
 T = TypeVar("T")
@@ -77,19 +98,21 @@ class RetrievalFilters(BaseModel):
 class RetrievalSearchRequest(BaseModel):
     """按项目检索本体知识库的请求。"""
 
-    query: str = Field(min_length=1, description="查询文本（去空白后为空返回 400）")
+    query: str = Field(
+        min_length=1,
+        description="查询文本（去空白后为空返回 400；长度上限读取配置 max_query_chars）",
+    )
     knowledge_ids: list[str] = Field(
         min_length=1,
         description=(
             "目标本体项目列表（必填，至少 1 项），每项写 ontology:<项目ID>；"
-            "不指定则整个请求被拒绝，不做任何默认检索"
+            "不指定则整个请求被拒绝，不做任何默认检索；数量上限读取配置 max_knowledge_ids"
         ),
     )
     top_k: int = Field(
         default=5,
         ge=1,
-        le=MAX_TOP_K,
-        description=f"最终返回条数上限（1~{MAX_TOP_K}，默认 5）",
+        description="最终返回条数上限（1~配置 max_top_k，默认 5）",
     )
     score_threshold: float = Field(
         default=0.0,
@@ -101,6 +124,33 @@ class RetrievalSearchRequest(BaseModel):
     include_payload: bool = Field(
         default=True, description="是否返回元素完整结构化 payload（默认返回）"
     )
+
+    @field_validator("query")
+    @classmethod
+    def _validate_query_length(cls, value: str) -> str:
+        """校验查询文本长度不超过配置上限。"""
+        max_chars = _config.MAX_QUERY_CHARS
+        if len(value) > max_chars:
+            raise ValueError(f"query 长度不能超过 {max_chars} 字符")
+        return value
+
+    @field_validator("knowledge_ids")
+    @classmethod
+    def _validate_knowledge_ids_count(cls, value: list[str]) -> list[str]:
+        """校验知识库列表数量不超过配置上限。"""
+        max_ids = _config.MAX_KNOWLEDGE_IDS
+        if len(value) > max_ids:
+            raise ValueError(f"knowledge_ids 数量不能超过 {max_ids}")
+        return value
+
+    @field_validator("top_k")
+    @classmethod
+    def _validate_top_k_limit(cls, value: int) -> int:
+        """校验 top_k 不超过配置的单次返回上限。"""
+        max_top_k = _config.MAX_TOP_K
+        if value > max_top_k:
+            raise ValueError(f"top_k 不能超过 {max_top_k}")
+        return value
 
 
 class RetrievalItem(BaseModel):

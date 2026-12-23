@@ -3,14 +3,24 @@
 主要 Input：本体账本模型行与配置中的项目列表。
 主要 Output：``KnowledgeBaseItem`` 列表、规范 ID 编解码与可用 ID 集合。
 
-规范 ID：本体库 ``ontology:<项目ID>``。
+规范 ID：本体库 ``ontology:<项目ID>``。目录列表带短 TTL 进程内缓存
+（``[app] catalog_cache_ttl_seconds``，0 = 禁用），避免每次请求查询 Milvus。
 """
+
+import threading
+import time
 
 from api import v1_deps
 from api.v1_models import KnowledgeBaseItem
+from base.config import shared_config
 
 
 ONTOLOGY_PREFIX = "ontology:"
+# _config：共享配置实例（目录缓存 TTL 来源）。
+_config = shared_config()
+# _CACHE_LOCK / _CACHE：目录缓存互斥锁与最近一次缓存条目。
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict | None = None
 
 
 def ontology_knowledge_id(project_id: str) -> str:
@@ -59,15 +69,41 @@ def _ontology_entry(project_id: str, row: dict) -> KnowledgeBaseItem:
 
 
 def list_catalog_entries() -> list[KnowledgeBaseItem]:
-    """按配置中的项目顺序列出全部本体项目的目录条目。"""
+    """按配置中的项目顺序列出全部本体项目的目录条目（带短 TTL 缓存）。"""
+    global _CACHE
+    ledger = v1_deps.ontology_ledger
+    project_ids = tuple(v1_deps.ontology_config.PROJECT_IDS)
+    ttl = float(_config.CATALOG_CACHE_TTL_SECONDS)
+    now = time.monotonic()
+    if ttl > 0:
+        with _CACHE_LOCK:
+            cached = _CACHE
+            if (
+                cached is not None
+                and cached["ledger"] is ledger
+                and cached["project_ids"] == project_ids
+                and now < cached["expires_at"]
+            ):
+                return [
+                    entry.model_copy(deep=True) for entry in cached["entries"]
+                ]
     rows = {
         str(row.get("id")): row
-        for row in v1_deps.ontology_ledger.list_models()
+        for row in ledger.list_models()
     }
-    return [
+    entries = [
         _ontology_entry(project_id, rows.get(project_id, {}))
-        for project_id in v1_deps.ontology_config.PROJECT_IDS
+        for project_id in project_ids
     ]
+    if ttl > 0:
+        with _CACHE_LOCK:
+            _CACHE = {
+                "ledger": ledger,
+                "project_ids": project_ids,
+                "expires_at": time.monotonic() + ttl,
+                "entries": entries,
+            }
+    return [entry.model_copy(deep=True) for entry in entries]
 
 
 def list_available_knowledge_ids() -> list[str]:
@@ -78,7 +114,9 @@ def list_available_knowledge_ids() -> list[str]:
     ]
 
 
-def filter_entries_for_context(entries: list[KnowledgeBaseItem], context) -> list[KnowledgeBaseItem]:
+def filter_entries_for_context(
+    entries: list[KnowledgeBaseItem], context
+) -> list[KnowledgeBaseItem]:
     """按 API Key 的 knowledge_ids 允许范围过滤目录条目（None 表示全部）。"""
     if context.knowledge_ids is None:
         return entries

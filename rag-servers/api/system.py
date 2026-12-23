@@ -14,19 +14,21 @@
 from collections.abc import Callable
 from typing import Any
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pymilvus import DataType, MilvusClient
 
 from api.envelope import error, ok
-from base.config import Config, shared_ontology_config
+from base.config import shared_config, shared_ontology_config
 from base.create_logger import logger
+from base.token_expiry import token_expiry_status
 from vector_store.ontology_ledger import OntologyLedger
 
 
 # ===========一、模块常量与可替换依赖==========
-# config / ontology_config：全局配置单例（导入期即 fail-fast 校验配置）。
-config = Config()
+# config / ontology_config：共享配置实例（热加载后原地刷新）。
+config = shared_config()
 ontology_config = shared_ontology_config()
 # _ledger：本体账本单例（首次使用时构造；None 表示未构造）。
 _ledger: OntologyLedger | None = None
@@ -142,10 +144,16 @@ def _database_overview(host: str, port: int, db_name: str) -> dict:
         ``{name, collections}``（collections 逐集合摘要）。
     """
     client = _get_milvus_client(host, port, db_name)
-    collections = [
-        _describe_collection(client, collection_name)
-        for collection_name in client.list_collections()
-    ]
+    try:
+        collections = [
+            _describe_collection(client, collection_name)
+            for collection_name in client.list_collections()
+        ]
+    finally:
+        # 关闭每次总览查询创建的客户端连接，避免长生命周期进程连接泄漏。
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
     return {"name": db_name, "collections": collections}
 
 
@@ -206,7 +214,13 @@ def create_system_router(require_admin: Callable[[], None]) -> APIRouter:
         return ok(
             {
                 "milvus": {"host": host, "port": port, "databases": [database]},
-                "ontology": ontology,
+                "ontology": {
+                    **ontology,
+                    "metadata_token": token_expiry_status(
+                        getattr(ontology_config, "API_TOKEN", ""),
+                        int(getattr(ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
+                    ),
+                },
             }
         )
 
