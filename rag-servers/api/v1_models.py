@@ -12,8 +12,13 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel, Field, field_validator
 
 from base.config import register_reload_callback, shared_config
+from vector_store.schemas import ID_MAX_LENGTH, MODEL_ID_MAX_LENGTH
 
 
+# KNOWLEDGE_ID_MAX_LENGTH：规范知识库 ID 长度上限（"ontology:" 前缀 + 项目 ID 上限）。
+KNOWLEDGE_ID_MAX_LENGTH = MODEL_ID_MAX_LENGTH + len("ontology:")
+# ITEM_ID_MAX_LENGTH：条目 ID 长度上限沿用元素主键 id 的 Milvus VARCHAR 上限。
+ITEM_ID_MAX_LENGTH = ID_MAX_LENGTH
 # _config：共享配置实例（校验失败时直接读取最新限额）。
 _config = shared_config()
 # MAX_TOP_K：单次检索返回条数上限（读取 config.ini [retrieval] max_top_k；
@@ -143,6 +148,17 @@ class RetrievalSearchRequest(BaseModel):
             raise ValueError(f"knowledge_ids 数量不能超过 {max_ids}")
         return value
 
+    @field_validator("knowledge_ids")
+    @classmethod
+    def _validate_knowledge_ids_length(cls, value: list[str]) -> list[str]:
+        """逐项校验知识库 ID 长度不超过规范 ID 上限。"""
+        for item in value:
+            if len(item) > KNOWLEDGE_ID_MAX_LENGTH:
+                raise ValueError(
+                    f"knowledge_ids 单项长度不能超过 {KNOWLEDGE_ID_MAX_LENGTH} 字符"
+                )
+        return value
+
     @field_validator("top_k")
     @classmethod
     def _validate_top_k_limit(cls, value: int) -> int:
@@ -199,8 +215,15 @@ class RetrievalSearchData(BaseModel):
 class RetrievalFetchRequest(BaseModel):
     """按知识库 + 条目 ID 读取完整定义。"""
 
-    knowledge_id: str = Field(description="规范知识库 ID（ontology:<项目ID>）")
-    item_id: str = Field(min_length=1, description="检索结果中的 item_id（或本体 ref_code）")
+    knowledge_id: str = Field(
+        max_length=KNOWLEDGE_ID_MAX_LENGTH,
+        description="规范知识库 ID（ontology:<项目ID>）",
+    )
+    item_id: str = Field(
+        min_length=1,
+        max_length=ITEM_ID_MAX_LENGTH,
+        description="检索结果中的 item_id（或本体 ref_code）",
+    )
 
 
 class RetrievalFetchData(BaseModel):

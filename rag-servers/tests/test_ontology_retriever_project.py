@@ -11,8 +11,12 @@ ensure 一次、list/get 的全项目与单项目语义的断言结果。
 配置与项目 ID 均为假值常量（真实值只进 config.ini，不出现在代码中）。
 """
 
+import threading
+import time
+
 import pytest
 
+import retrieval.ontology as ontology_mod
 from test_ontology_retriever import (
     MOCK_PROJECT_ID,
     MOCK_PROJECT_ID_2,
@@ -172,3 +176,35 @@ def test_list_and_get_default_none_means_all_projects(tmp_path) -> None:
     assert ledger.list_args == (None, None, False)
     retriever.get_element("REF_A")
     assert ledger.get_args == (None, "REF_A")
+
+
+# ===========四、懒加载单例线程安全==========
+def test_get_ontology_retriever_constructs_once_under_concurrency(monkeypatch) -> None:
+    """并发首次调用只构造一个检索器单例（双重检查锁）。"""
+    monkeypatch.setattr(ontology_mod, "_ontology_retriever", None)
+    created = []
+
+    class _SlowRetriever:
+        """构造耗时替身：放大并发竞态窗口。"""
+
+        def __init__(self, config):
+            """模拟构造耗时并记录实例。"""
+            time.sleep(0.05)
+            created.append(self)
+
+    monkeypatch.setattr(ontology_mod, "OntologyRetriever", _SlowRetriever)
+    barrier = threading.Barrier(8)
+    results = []
+
+    def worker():
+        """等待全部线程就绪后同时请求单例。"""
+        barrier.wait()
+        results.append(ontology_mod._get_ontology_retriever())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(created) == 1
+    assert all(result is created[0] for result in results)

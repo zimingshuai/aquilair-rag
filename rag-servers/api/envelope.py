@@ -75,8 +75,9 @@ def auth_failure(
         )
         return error(
             401,
-            "服务端未配置 RAG_ADMIN_API_KEY，"
-            "请在 config.ini [app] admin_api_key 补配后重启",
+            "服务端未配置管理密钥，请在 config.ini [app] admin_api_key 补配"
+            "（支持热加载生效；或设置环境变量 RAG_ADMIN_API_KEY 覆盖，"
+            "环境变量覆盖需重启进程）",
         )
     if not hmac.compare_digest(token.encode("utf-8"), admin_api_key.encode("utf-8")):
         return error(401, "鉴权失败")

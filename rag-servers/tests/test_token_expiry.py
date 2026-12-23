@@ -4,6 +4,7 @@
 主要 Output：状态字典、日志事件、Prometheus 指标与 MetadataClient 鉴权失败断言。
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -105,3 +106,72 @@ def test_metadata_client_rejects_expired_jwt_without_http_request(
     )
     with pytest.raises(MetadataAuthError, match="已过期"):
         MetadataClient(config).fetch_workspace_model()
+
+
+# ===========四、周期令牌巡检任务==========
+def test_lifespan_periodic_token_check_runs_and_cancels(monkeypatch) -> None:
+    """lifespan 启动周期巡检任务、按间隔调用并在退出时取消清理。"""
+    import api.admin as admin_mod
+
+    token = _make_jwt(1_800_000_000)
+    calls: list[tuple[str, int, object]] = []
+
+    def fake_check(token_value, warn_seconds, logger=None, now=None):
+        calls.append((token_value, warn_seconds, logger))
+        return {"expired": False}
+
+    async def _run() -> tuple[list, list]:
+        async with admin_mod._lifespan(object()):
+            await asyncio.sleep(0.05)
+            before = [
+                task for task in asyncio.all_tasks()
+                if task is not asyncio.current_task() and not task.done()
+            ]
+        after = [
+            task for task in asyncio.all_tasks()
+            if task is not asyncio.current_task() and not task.done()
+        ]
+        return before, after
+
+    monkeypatch.setattr(admin_mod, "_prepare_runtime", lambda: None)
+    monkeypatch.setattr(admin_mod, "check_token_expiry", fake_check)
+    monkeypatch.setattr(admin_mod.ontology_config, "API_TOKEN", token)
+    monkeypatch.setattr(admin_mod.ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 3600)
+    monkeypatch.setattr(admin_mod.config, "TOKEN_CHECK_INTERVAL_SECONDS", 0.01)
+    before, after = asyncio.run(_run())
+    assert len(calls) >= 1
+    assert calls[0][0] == token
+    assert calls[0][1] == 3600
+    assert calls[0][2] is admin_mod.logger
+    assert len(before) == 1
+    assert after == []
+
+
+def test_lifespan_periodic_token_check_continues_after_error(
+    monkeypatch, caplog
+) -> None:
+    """单次巡检异常只记日志，不终止周期任务，也不阻断服务生命周期。"""
+    import api.admin as admin_mod
+
+    calls: list[int] = []
+
+    def flaky_check(token_value, warn_seconds, logger=None, now=None):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("temporary check failure")
+        return {"expired": False}
+
+    async def _run() -> None:
+        async with admin_mod._lifespan(object()):
+            for _ in range(100):
+                if len(calls) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(admin_mod, "_prepare_runtime", lambda: None)
+    monkeypatch.setattr(admin_mod, "check_token_expiry", flaky_check)
+    monkeypatch.setattr(admin_mod.config, "TOKEN_CHECK_INTERVAL_SECONDS", 0.01)
+    caplog.set_level(logging.ERROR, logger="rag-servers")
+    asyncio.run(_run())
+    assert len(calls) >= 2
+    assert "====令牌周期巡检失败==" in caplog.text

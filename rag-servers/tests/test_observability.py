@@ -104,6 +104,120 @@ def test_readiness_checks_report_unreachable_and_missing(monkeypatch) -> None:
     assert health_mod._check_embedding() == "missing"
 
 
+class _FakeHealthConfig:
+    """就绪检查配置替身（连接地址与超时为假值）。"""
+
+    MILVUS_HOST = "milvus.example.test"
+    MILVUS_PORT = "29531"
+    READINESS_TIMEOUT_SECONDS = 1.5
+    EMBEDDING_API_KEY = ""
+
+
+class _FakeOntologyConfig:
+    """本体配置替身（目标 database 与账本集合名为假值）。"""
+
+    DATABASE_NAME = "db-health-test"
+    LEDGER_COLLECTION_NAME = "ledger-health-test"
+
+
+class _FakeMilvusClient:
+    """MilvusClient 替身：记录账本探测调用，可模拟集合缺失或 RPC 异常。"""
+
+    def __init__(self, has_ledger=True, error=None):
+        """保存探测结果与故障异常。"""
+        self.has_ledger = has_ledger
+        self.error = error
+        self.has_calls = []
+        self.load_calls = []
+        self.closed = False
+
+    def has_collection(self, collection_name):
+        """记录集合存在性查询，异常时抛出预设故障。"""
+        self.has_calls.append(collection_name)
+        if self.error is not None:
+            raise self.error
+        return self.has_ledger
+
+    def load_collection(self, collection_name):
+        """记录集合加载调用。"""
+        self.load_calls.append(collection_name)
+
+    def close(self):
+        """标记客户端已关闭。"""
+        self.closed = True
+
+
+def _install_milvus_client(monkeypatch, stub):
+    """替换 MilvusClient 工厂并返回构造参数记录列表。"""
+    calls = []
+
+    def factory(**kwargs):
+        """记录构造参数并返回替身客户端。"""
+        calls.append(kwargs)
+        return stub
+
+    monkeypatch.setattr(health_mod, "MilvusClient", factory)
+    return calls
+
+
+def _install_health_configs(monkeypatch):
+    """安装假配置并跳过真实 TCP 探测。"""
+    monkeypatch.setattr(health_mod, "config", _FakeHealthConfig())
+    monkeypatch.setattr(health_mod, "ontology_config", _FakeOntologyConfig())
+    monkeypatch.setattr(health_mod, "_tcp_reachable", lambda host, port: True)
+
+
+def test_milvus_probe_uses_target_database_and_loads_ledger(monkeypatch) -> None:
+    """探测连接目标本体 database，确认账本集合存在并加载后关闭客户端。"""
+    _install_health_configs(monkeypatch)
+    stub = _FakeMilvusClient(has_ledger=True)
+    calls = _install_milvus_client(monkeypatch, stub)
+    assert health_mod._check_milvus() == "ok"
+    assert calls == [
+        {
+            "uri": f"http://{_FakeHealthConfig.MILVUS_HOST}:{_FakeHealthConfig.MILVUS_PORT}",
+            "db_name": _FakeOntologyConfig.DATABASE_NAME,
+            "timeout": _FakeHealthConfig.READINESS_TIMEOUT_SECONDS,
+        }
+    ]
+    assert stub.has_calls == [_FakeOntologyConfig.LEDGER_COLLECTION_NAME]
+    assert stub.load_calls == [_FakeOntologyConfig.LEDGER_COLLECTION_NAME]
+    assert stub.closed is True
+
+
+def test_milvus_probe_uses_module_readiness_timeout(monkeypatch) -> None:
+    """RPC 探测客户端超时统一取自模块 READINESS_TIMEOUT_SECONDS 快照。"""
+    _install_health_configs(monkeypatch)
+    monkeypatch.setattr(health_mod, "READINESS_TIMEOUT_SECONDS", 2.75)
+    stub = _FakeMilvusClient(has_ledger=True)
+    calls = _install_milvus_client(monkeypatch, stub)
+    assert health_mod._milvus_rpc_reachable() is True
+    assert calls[0]["timeout"] == 2.75
+
+
+def test_readyz_reports_error_when_target_ledger_missing(monkeypatch) -> None:
+    """目标 database 缺少账本集合时未就绪，不触发加载并关闭客户端。"""
+    _install_health_configs(monkeypatch)
+    stub = _FakeMilvusClient(has_ledger=False)
+    _install_milvus_client(monkeypatch, stub)
+    assert health_mod._check_milvus() == "error"
+    assert stub.load_calls == []
+    assert stub.closed is True
+
+
+def test_readyz_reports_error_and_logs_when_rpc_raises(monkeypatch, caplog) -> None:
+    """账本探测抛异常时返回 False，记录中文警告（类型与消息）并关闭客户端。"""
+    _install_health_configs(monkeypatch)
+    caplog.set_level("WARNING")
+    stub = _FakeMilvusClient(error=RuntimeError("rpc timeout"))
+    _install_milvus_client(monkeypatch, stub)
+    assert health_mod._milvus_rpc_reachable() is False
+    assert "====就绪检查失败==" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "rpc timeout" in caplog.text
+    assert stub.closed is True
+
+
 # ===========四、访问日志调用方与安全/压缩==========
 def test_v1_access_log_records_caller_name(monkeypatch, caplog) -> None:
     """v1 请求的访问日志记录鉴权得到的调用方名称。"""

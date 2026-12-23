@@ -5,22 +5,40 @@
 
 查询编码缓存：单条文本（查询）编码经 LRU 缓存（``[embedding]
 query_cache_size``，0=禁用）；命中时不发起编码请求。批量编码（写入侧）不查
-不写缓存，恒走并发直编路径。传输层用 requests 直连方舟
-``/embeddings/multimodal``，不引入官方 SDK（避免牵入 volcengine SDK 全家桶）。
+不写缓存，恒走并发直编路径。批量编码复用受锁保护的共享有界线程池（按当前
+``max_workers`` 懒创建，热加载变更并发数时安全替换旧线程池），``close()``
+关闭线程池与传输客户端，关闭后继续编码抛 ``RuntimeError``。传输层用
+requests 直连方舟 ``/embeddings/multimodal``，不引入官方 SDK（避免牵入
+volcengine SDK 全家桶）。
 """
 
 import functools
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
-from base.config import register_reload_callback, shared_config
+from base.config import (
+    register_reload_callback,
+    register_reload_validator,
+    shared_config,
+)
 from base.create_logger import logger
 from base.metrics import observe_embedding_cache, observe_embedding_request
 from vector_store.ark_http_client import ArkHttpClient as _ArkHttpClient
 from vector_store.collection import DENSE_DIM
-from vector_store.embedding_config import apply_embedding_config
+from vector_store.embedding_config import (
+    apply_embedding_config,
+    apply_embedding_config_state,
+    close_embedding_client,
+    close_embedding_client_with_pending,
+    release_embedding_pending,
+    reset_embedding_executor,
+    restore_embedding_state,
+    snapshot_embedding_request,
+    submit_embedding_batch,
+    validate_embedding_conf,
+)
 from vector_store.embedding_singleflight import SingleFlightTextEncoder
 
 
@@ -42,7 +60,8 @@ class EmbeddingClient:
         client: 注入的 SDK 客户端（测试替身）；为 None 时首次编码惰性创建 Ark。
     Return:
         提供 encode 批量双向量编码与 encode_dense 纯稠密向量编码能力；
-        单条编码按 LRU 缓存命中并做并发单飞，结果为全新可变结构、与缓存隔离。
+        单条编码按 LRU 缓存命中并做并发单飞，结果为全新可变结构、与缓存隔离；
+        close() 关闭共享线程池与传输客户端，关闭后 encode 明确抛 RuntimeError。
     """
 
     def __init__(
@@ -168,13 +187,19 @@ class EmbeddingClient:
         # dense_dim：稠密向量维度，与 Milvus 集合字段维度一致。
         self.dense_dim = dimensions
         self.logger = logger
-        # _api_key：方舟鉴权密钥；_client：传输客户端；_client_lock：惰性创建互斥锁。
+        # _api_key：方舟鉴权密钥；_client：传输客户端；_state_lock：客户端状态锁。
         self._api_key = api_key
         self._client = client
         self._injected_client = client is not None
-        self._client_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         # _semaphore：跨调用全局在途请求并发上限（覆盖单条与批量路径）。
         self._semaphore = threading.Semaphore(max_workers)
+        # _executor_lock / _executor / _executor_workers：共享批量线程池及其并发数。
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_workers: int | None = None
+        # _closed：关闭标记；关闭后拒绝继续编码。
+        self._closed = False
         # _single_flight：单条文本并发编码单飞合并器。
         self._single_flight = SingleFlightTextEncoder()
         #   3. 构建查询编码 LRU 缓存包装（lru_cache 自带线程安全锁）：
@@ -203,7 +228,41 @@ class EmbeddingClient:
         """
         apply_embedding_config(self, conf)
 
-    # ===========四、向量编码==========
+    # ===========四、线程池与关闭==========
+    def _submit_batch(self, texts: list[str]) -> list:
+        """在共享线程池中提交整批编码任务（持锁确保不使用已关闭执行器）。
+
+        Args:
+            texts: 待编码文本列表。
+        Returns:
+            与输入顺序一致的 Future 列表。
+        Raises:
+            RuntimeError: 客户端已关闭时抛出。
+            Exception: 旧线程池关闭失败时抛出。
+        """
+        return submit_embedding_batch(self, texts)
+
+    def _reset_executor(self) -> None:
+        """丢弃旧共享线程池并清空引用（下次批量编码按新并发数懒创建）。
+
+        Returns:
+            None。
+        Raises:
+            Exception: 旧线程池关闭失败时抛出。
+        """
+        reset_embedding_executor(self)
+
+    def close(self) -> None:
+        """关闭共享线程池与传输客户端（幂等；关闭后 encode 抛 RuntimeError）。
+
+        Returns:
+            None。
+        Raises:
+            RuntimeError: 线程池或传输客户端关闭失败时抛出（全部尝试关闭后汇总）。
+        """
+        close_embedding_client(self)
+
+    # ===========五、向量编码==========
     def _get_client(self) -> Any:
         """返回传输客户端；未注入时首次调用校验密钥并惰性创建 HTTP 客户端。
 
@@ -211,10 +270,11 @@ class EmbeddingClient:
             注入的客户端或新建的 ``_ArkHttpClient`` 实例。
         Raises:
             ValueError: 未注入客户端且鉴权密钥为空时抛出。
+            RuntimeError: 客户端已关闭时抛出。
         """
-        if self._client is not None:
-            return self._client
-        with self._client_lock:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("EmbeddingClient 已关闭，禁止继续编码")
             if self._client is None:
                 if not self._api_key:
                     raise ValueError(
@@ -228,7 +288,7 @@ class EmbeddingClient:
                     max_retries=self.max_retries,
                     retry_backoff_seconds=self.retry_backoff_seconds,
                 )
-        return self._client
+            return self._client
 
     def _embed_one(self, text: str) -> tuple[list[float], dict[int, float]]:
         """编码单条文本并校验返回的稠密与稀疏向量。
@@ -240,15 +300,16 @@ class EmbeddingClient:
         Raises:
             RuntimeError: 服务调用异常、稠密维度不符、稀疏缺失或零向量时抛出。
         """
-        client = self._get_client()
+        # 状态锁内取一致运行态快照，避免热加载半更新时混用新旧配置/资源。
+        client, model, dimensions, semaphore = snapshot_embedding_request(self)
         request_started = time.perf_counter()
         try:
             # 全局信号量限制跨调用在途请求总数不超过 max_workers。
-            with self._semaphore:
+            with semaphore:
                 response = client.multimodal_embeddings.create(
-                    model=self.model,
+                    model=model,
                     input=[{"type": "text", "text": text}],
-                    dimensions=self.dimensions,
+                    dimensions=dimensions,
                     sparse_embedding={"type": "enabled"},
                 )
             observe_embedding_request(
@@ -370,6 +431,8 @@ class EmbeddingClient:
             RuntimeError: 任一条编码失败或响应校验失败时抛出（整批失败）。
             ValueError: 未注入客户端且鉴权密钥为空时抛出。
         """
+        if self._closed:
+            raise RuntimeError("EmbeddingClient 已关闭，禁止继续编码")
         if isinstance(texts, str):
             texts = [texts]
         if not texts:
@@ -379,12 +442,13 @@ class EmbeddingClient:
         if len(texts) == 1:
             return self._encode_single(texts[0])
 
-        #   2. 批量文本走并发直编路径（信号量在 _embed_one 内统一限流）。
+        #   2. 批量文本走共享线程池并发直编（信号量在 _embed_one 内统一限流）。
         started = time.monotonic()
         # workers：实际并发数，不超过配置上限与待编码条数。
         workers = min(self.max_workers, len(texts))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(self._embed_one, texts))
+        futures = self._submit_batch(texts)
+        wait(futures)
+        results = [future.result() for future in futures]
         self.logger.info(
             "====向量编码完成==: %s 条，并发 %s，耗时 %.2f 秒",
             len(texts),
@@ -410,23 +474,103 @@ class EmbeddingClient:
         return dense_vectors
 
 
-# ===========五、模块导出与调试入口==========
+# ===========六、模块导出与热加载注册==========
 # 包级单例：进程内复用（构造不发网络请求、不校验密钥，首次编码惰性创建 SDK 客户端）
 embedding_client = EmbeddingClient()
 
 
+class _PendingReloadSnapshot:
+    """保存待回滚的旧向量客户端状态（__slots__ 避免被配置快照提前覆盖）。"""
+
+    __slots__ = ("snapshot",)
+
+    def __init__(self) -> None:
+        """初始化空快照占位。"""
+        self.snapshot: dict | None = None
+
+
+# _pending_reload_snapshot：最近一次 embedding 回调应用后的旧状态快照。
+_pending_reload_snapshot = _PendingReloadSnapshot()
+
+
+def _validate_embedding_reload(fresh_config, fresh_ontology_config) -> None:
+    """热加载提交前预校验向量配置（非法时抛 ValueError 拒绝热加载）。
+
+    Args:
+        fresh_config: 新构造的共享 Config 实例。
+        fresh_ontology_config: 新构造的本体配置或 None（本校验不使用）。
+    Returns:
+        None。
+    Raises:
+        ValueError: 向量配置字段非法时抛出。
+    """
+    validate_embedding_conf(fresh_config)
+
+
 def _apply_embedding_config(conf) -> None:
-    """配置热加载后刷新共享向量客户端参数。
+    """配置热加载后刷新共享向量客户端参数并记录旧状态快照。
 
     Args:
         conf: 刷新后的共享配置实例。
     Returns:
         None。
     """
-    embedding_client.apply_config(conf)
+    _pending_reload_snapshot.snapshot = None
+    _pending_reload_snapshot.snapshot = apply_embedding_config_state(
+        embedding_client, conf
+    )
 
 
-register_reload_callback(_apply_embedding_config)
+def _rollback_embedding_config(old_config, old_ontology_config) -> None:
+    """后续回调失败时按旧状态快照恢复共享向量客户端（不关闭旧资源）。
+
+    Args:
+        old_config: 已回滚的旧共享 Config 实例（本恢复使用快照）。
+        old_ontology_config: 已回滚的旧本体配置（本恢复不使用）。
+    Returns:
+        None。
+    Raises:
+        RuntimeError: 回滚释放新资源失败时抛出。
+    """
+    snapshot = _pending_reload_snapshot.snapshot
+    _pending_reload_snapshot.snapshot = None
+    if snapshot is not None:
+        restore_embedding_state(embedding_client, snapshot)
+
+
+def _commit_embedding_config() -> None:
+    """配置提交后释放被替换旧资源并清空 pending 快照。
+
+    Returns:
+        None。
+    Raises:
+        RuntimeError: 旧资源释放失败时抛出（配置不回滚，由事务层记录错误）。
+    """
+    snapshot = _pending_reload_snapshot.snapshot
+    _pending_reload_snapshot.snapshot = None
+    if snapshot is not None:
+        release_embedding_pending(snapshot.get("pending_cleanup") or [])
+
+
+def close_embedding_runtime() -> None:
+    """关闭共享向量客户端并释放未提交的 pending 旧资源（lifespan 退出调用）。
+
+    Returns:
+        None。
+    Raises:
+        RuntimeError: 客户端或 pending 资源关闭失败时抛出（全部尝试后汇总）。
+    """
+    snapshot = _pending_reload_snapshot.snapshot
+    _pending_reload_snapshot.snapshot = None
+    close_embedding_client_with_pending(embedding_client, snapshot)
+
+
+register_reload_callback(
+    _apply_embedding_config,
+    rollback=_rollback_embedding_config,
+    commit=_commit_embedding_config,
+)
+register_reload_validator(_validate_embedding_reload)
 
 
 if __name__ == "__main__":

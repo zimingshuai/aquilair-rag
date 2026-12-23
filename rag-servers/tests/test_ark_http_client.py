@@ -99,3 +99,75 @@ def test_create_retries_request_exception_then_raises(monkeypatch) -> None:
         client.create(model="fake-model", input=[{"type": "text", "text": "x"}])
     assert len(session.calls) == 2
     assert sleeps == [0.5]
+
+
+def test_sessions_are_thread_local_and_close_closes_all_created(monkeypatch) -> None:
+    """线程本地复用 Session；close 关闭全部已创建 Session 并清空登记。"""
+    import threading
+
+    created: list = []
+
+    class _ClosingSession:
+        """记录关闭状态的 Session 替身。"""
+
+        def __init__(self) -> None:
+            self.closed = False
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(ark_http_client.requests, "Session", _ClosingSession)
+    client = ark_http_client.ArkHttpClient(
+        "https://ark.example/api/v3", "fake-key", timeout=5
+    )
+    main_session = client._get_session()
+    assert client._get_session() is main_session
+    barrier = threading.Barrier(3)
+    worker_sessions: list = []
+
+    def _worker() -> None:
+        barrier.wait(timeout=2)
+        worker_sessions.append(client._get_session())
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=2)
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(created) == 3
+    assert len({id(session) for session in worker_sessions}) == 2
+    assert all(session is not main_session for session in worker_sessions)
+
+    client.close()
+    assert client._sessions == set()
+    assert all(session.closed for session in created)
+    # close 后再次使用按需新建 Session，不复用已关闭对象。
+    rebuilt = client._get_session()
+    assert rebuilt is not main_session
+    assert rebuilt.closed is False
+    client.close()
+    assert rebuilt.closed is True
+
+
+def test_close_failure_raises_after_attempting_all_sessions(monkeypatch) -> None:
+    """Session 关闭失败不吞错：全部尝试后汇总抛 RuntimeError。"""
+    closed_attempts: list = []
+
+    class _FailingSession:
+        """close 抛错的 Session 替身。"""
+
+        def close(self) -> None:
+            closed_attempts.append(True)
+            raise OSError("session close boom")
+
+    monkeypatch.setattr(ark_http_client.requests, "Session", _FailingSession)
+    client = ark_http_client.ArkHttpClient(
+        "https://ark.example/api/v3", "fake-key", timeout=5
+    )
+    client._get_session()
+    with pytest.raises(RuntimeError, match="关闭失败"):
+        client.close()
+    assert closed_attempts == [True]
+    assert client._sessions == set()

@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from datetime import datetime, timedelta
 
 from base.config import register_reload_callback, shared_config
@@ -114,7 +115,8 @@ class _DailyDirectoryFileHandler(logging.Handler):
         log_dir: 日志根目录（绝对路径）；filename: 日期目录内文件名；
         level: 处理器最低级别；retention_days: 日期目录保留天数（0=不清理）；
         encoding: 文件编码；max_file_bytes: 单文件大小轮转上限（0=不轮转）；
-        backup_count: 轮转保留的历史备份文件数（至少 1）。
+        backup_count: 轮转保留的历史备份文件数（至少 1）；
+        flush_interval_seconds: 延迟 flush 间隔秒数（0=每条立即 flush）。
     Return:
         作为 ``logging.Handler`` 挂到记录器；``emit`` 时按当日日期切换文件，
         超过大小上限时轮转为 ``<filename>.1`` 等备份文件。
@@ -129,6 +131,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
         encoding: str = "utf-8",
         max_file_bytes: int = 0,
         backup_count: int = 3,
+        flush_interval_seconds: float = 0.0,
     ) -> None:
         """保存日志目录、文件名与保留天数，并立即清理一次过期日期目录。
 
@@ -140,6 +143,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
             encoding: 文件编码。
             max_file_bytes: 单文件大小上限（字节；0 = 不按大小轮转）。
             backup_count: 轮转备份文件数（至少 1）。
+            flush_interval_seconds: 延迟 flush 间隔秒数（0 = 每条立即 flush）。
         Returns:
             None。
         """
@@ -151,10 +155,14 @@ class _DailyDirectoryFileHandler(logging.Handler):
         # max_file_bytes / backup_count：单文件大小轮转配置（0 表示关闭轮转）。
         self.max_file_bytes = max_file_bytes
         self.backup_count = backup_count
+        # flush_interval_seconds：延迟 flush 间隔（0 表示每条日志立即落盘）。
+        self.flush_interval_seconds = max(0.0, float(flush_interval_seconds))
         # _current_date / _stream / _stream_size：当前日期、追加流与当前文件字节数。
         self._current_date: str | None = None
         self._stream = None
         self._stream_size = 0
+        # _flush_timer：延迟 flush 定时器（非 None 表示存在待落盘日志）。
+        self._flush_timer: threading.Timer | None = None
         os.makedirs(log_dir, exist_ok=True)
         self._prune_old_directories()
 
@@ -164,6 +172,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
         retention_days: int,
         max_file_bytes: int,
         backup_count: int,
+        flush_interval_seconds: float = 0.0,
     ) -> None:
         """热加载时更新日志目录、保留天数与轮转参数（关闭旧流，下次写入重开）。
 
@@ -172,6 +181,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
             retention_days: 新的日期目录保留天数（0 = 不清理）。
             max_file_bytes: 新的单文件大小上限（0 = 不轮转）。
             backup_count: 新的轮转备份文件数。
+            flush_interval_seconds: 新的延迟 flush 间隔秒数（0 = 每条立即 flush）。
         Returns:
             None。
         """
@@ -181,7 +191,9 @@ class _DailyDirectoryFileHandler(logging.Handler):
             self.retention_days = retention_days
             self.max_file_bytes = max_file_bytes
             self.backup_count = backup_count
+            self.flush_interval_seconds = max(0.0, float(flush_interval_seconds))
             if self._stream is not None:
+                self._flush_stream()
                 self._stream.close()
                 self._stream = None
             self._current_date = None
@@ -228,6 +240,28 @@ class _DailyDirectoryFileHandler(logging.Handler):
         self._stream_size = os.fstat(self._stream.fileno()).st_size
         self._current_date = date_text
 
+    def _cancel_flush_timer(self) -> None:
+        """取消尚未触发的延迟 flush 定时器（锁内调用）。"""
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+
+    def _flush_stream(self) -> None:
+        """立即把当前流的缓冲落盘并取消延迟 flush 定时器（锁内调用）。"""
+        self._cancel_flush_timer()
+        if self._stream is not None:
+            self._stream.flush()
+
+    def _on_flush_timer(self) -> None:
+        """定时器回调：锁内把延迟缓冲写入磁盘（失败抛给线程异常钩子，不静默）。"""
+        self.acquire()
+        try:
+            self._flush_timer = None
+            if self._stream is not None:
+                self._stream.flush()
+        finally:
+            self.release()
+
     def _switch_date(self, date_text: str) -> None:
         """切换到指定日期文件（关闭旧流、清理过期目录、打开新追加流）。
 
@@ -237,6 +271,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
             None。
         """
         if self._stream is not None:
+            self._flush_stream()
             self._stream.close()
             self._stream = None
         self._prune_old_directories()
@@ -251,6 +286,7 @@ class _DailyDirectoryFileHandler(logging.Handler):
             None。
         """
         if self._stream is not None:
+            self._flush_stream()
             self._stream.close()
             self._stream = None
         directory = os.path.join(self.log_dir, date_text)
@@ -289,21 +325,47 @@ class _DailyDirectoryFileHandler(logging.Handler):
                 self._rotate(date_text)
             self._stream.write(line)
             self._stream_size += line_size
-            self._stream.flush()
+            if self.flush_interval_seconds <= 0:
+                self._flush_stream()
+            elif self._flush_timer is None:
+                timer = threading.Timer(
+                    self.flush_interval_seconds, self._on_flush_timer
+                )
+                timer.daemon = True
+                self._flush_timer = timer
+                timer.start()
         except Exception:
             self.handleError(record)
 
-    def close(self) -> None:
-        """关闭已打开的日志流并释放处理器资源。
+    def flush(self) -> None:
+        """显式 flush：立即把缓冲落盘（取消待触发的延迟 flush 定时器）。
 
         Returns:
             None。
         """
-        if self._stream is not None:
-            try:
-                self._stream.close()
-            finally:
-                self._stream = None
+        self.acquire()
+        try:
+            self._flush_stream()
+        finally:
+            self.release()
+
+    def close(self) -> None:
+        """关闭已打开的日志流并释放处理器资源（关闭前先落盘缓冲）。
+
+        Returns:
+            None。
+        """
+        self.acquire()
+        try:
+            self._cancel_flush_timer()
+            if self._stream is not None:
+                try:
+                    self._stream.flush()
+                finally:
+                    self._stream.close()
+                    self._stream = None
+        finally:
+            self.release()
         super().close()
 
 
@@ -331,6 +393,7 @@ def _build_handlers(
     retention_days: int,
     max_file_bytes: int = 0,
     backup_count: int = 3,
+    flush_interval_seconds: float = 0.0,
 ) -> list[logging.Handler]:
     """构造控制台与分类文件处理器（全部共享格式与请求标识过滤器）。
 
@@ -341,6 +404,7 @@ def _build_handlers(
         retention_days: 日期目录保留天数。
         max_file_bytes: 单文件大小轮转上限（0 = 不轮转）。
         backup_count: 轮转备份文件数。
+        flush_interval_seconds: 延迟 flush 间隔秒数（0 = 每条立即 flush）。
     Returns:
         处理器列表：终端（app + audit）、app.log、access.log、audit.log。
     """
@@ -373,6 +437,7 @@ def _build_handlers(
             retention_days=retention_days,
             max_file_bytes=max_file_bytes,
             backup_count=backup_count,
+            flush_interval_seconds=flush_interval_seconds,
         )
         file_handler.setFormatter(formatter)
         file_handler.addFilter(_RequestIdFilter())
@@ -389,6 +454,7 @@ def setup_logger(
     retention_days: int = 14,
     max_file_bytes: int = 0,
     backup_count: int = 3,
+    flush_interval_seconds: float = 0.0,
 ) -> logging.Logger:
     """创建控制台与按日期分文件日志记录器。
 
@@ -400,6 +466,7 @@ def setup_logger(
         retention_days: 日期目录保留天数（0 = 不清理）。
         max_file_bytes: 单文件大小轮转上限（0 = 不轮转）。
         backup_count: 轮转备份文件数。
+        flush_interval_seconds: 延迟 flush 间隔秒数（0 = 每条立即 flush）。
     Returns:
         已设置级别与处理器的记录器（已有处理器时不重复挂载）。
     Raises:
@@ -417,6 +484,7 @@ def setup_logger(
             retention_days,
             max_file_bytes=max_file_bytes,
             backup_count=backup_count,
+            flush_interval_seconds=flush_interval_seconds,
         ):
             app_logger.addHandler(handler)
     return app_logger
@@ -440,6 +508,7 @@ def _apply_logger_config(config) -> None:
                 retention_days=config.RETENTION_DAYS,
                 max_file_bytes=config.LOG_MAX_FILE_BYTES,
                 backup_count=config.LOG_BACKUP_COUNT,
+                flush_interval_seconds=config.LOG_FLUSH_INTERVAL_SECONDS,
             )
         else:
             handler.setLevel(console_level)
@@ -456,5 +525,6 @@ logger = setup_logger(
     retention_days=_config.RETENTION_DAYS,
     max_file_bytes=_config.LOG_MAX_FILE_BYTES,
     backup_count=_config.LOG_BACKUP_COUNT,
+    flush_interval_seconds=_config.LOG_FLUSH_INTERVAL_SECONDS,
 )
 register_reload_callback(_apply_logger_config)

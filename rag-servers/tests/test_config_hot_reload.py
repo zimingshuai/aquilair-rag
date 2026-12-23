@@ -160,3 +160,4 @@ def test_retrieval_service_apply_config_refreshes_only_config_driven_fields() ->
     explicit.apply_config(conf)
     assert explicit.fusion_strategy == "rrf"
     assert explicit.rrf_k == 60 and explicit.bm25_enabled is True
+

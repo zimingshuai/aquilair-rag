@@ -18,9 +18,23 @@ from base.config import shared_config
 ONTOLOGY_PREFIX = "ontology:"
 # _config：共享配置实例（目录缓存 TTL 来源）。
 _config = shared_config()
-# _CACHE_LOCK / _CACHE：目录缓存互斥锁与最近一次缓存条目。
+# _CACHE_LOCK / _CACHE / _CACHE_GENERATION：目录缓存互斥锁、缓存条目与失效代际
+# （代际用于阻止并发中的旧查询在失效后回写陈旧条目）。
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict | None = None
+_CACHE_GENERATION = 0
+
+
+def invalidate_catalog_cache() -> None:
+    """清空知识库目录缓存（同步收尾、项目注册 / 删除后调用；TTL 仍作兜底）。
+
+    Returns:
+        None。
+    """
+    global _CACHE, _CACHE_GENERATION
+    with _CACHE_LOCK:
+        _CACHE = None
+        _CACHE_GENERATION += 1
 
 
 def ontology_knowledge_id(project_id: str) -> str:
@@ -75,8 +89,10 @@ def list_catalog_entries() -> list[KnowledgeBaseItem]:
     project_ids = tuple(v1_deps.ontology_config.PROJECT_IDS)
     ttl = float(_config.CATALOG_CACHE_TTL_SECONDS)
     now = time.monotonic()
+    generation = 0
     if ttl > 0:
         with _CACHE_LOCK:
+            generation = _CACHE_GENERATION
             cached = _CACHE
             if (
                 cached is not None
@@ -97,12 +113,13 @@ def list_catalog_entries() -> list[KnowledgeBaseItem]:
     ]
     if ttl > 0:
         with _CACHE_LOCK:
-            _CACHE = {
-                "ledger": ledger,
-                "project_ids": project_ids,
-                "expires_at": time.monotonic() + ttl,
-                "entries": entries,
-            }
+            if _CACHE_GENERATION == generation:
+                _CACHE = {
+                    "ledger": ledger,
+                    "project_ids": project_ids,
+                    "expires_at": time.monotonic() + ttl,
+                    "entries": entries,
+                }
     return [entry.model_copy(deep=True) for entry in entries]
 
 

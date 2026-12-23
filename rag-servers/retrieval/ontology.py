@@ -23,6 +23,7 @@ from retrieval.ontology_scoring import score_and_build
 from retrieval.service import RetrievalService, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
 from retrieval.trace import finish_trace, start_trace
+from ingestion.ontology.sync_state import is_active as is_sync_active
 from retrieval.validation import normalize_element_types, validate_project_id
 from base.config import (
     OntologyConfig,
@@ -165,6 +166,7 @@ class OntologyRetriever:
                 f"查询长度超过上限 {_app_config.MAX_QUERY_CHARS} 字符"
             )
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         if element_types is not None:
             invalid_types = [
                 t for t in element_types if t not in self.config.INDEXED_ELEMENT_TYPES
@@ -242,6 +244,7 @@ class OntologyRetriever:
                 f"{list(self.config.INDEXED_ELEMENT_TYPES)}"
             )
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         if limit is not None and (
             not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
         ):
@@ -293,6 +296,7 @@ class OntologyRetriever:
         if ref_code is None or not str(ref_code).strip():
             raise ValueError("ref_code 不可为空（去空白后为空串）")
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         self._ensure_collection()
         return self.ledger.get_element(project_id, str(ref_code).strip())
 
@@ -311,6 +315,26 @@ class OntologyRetriever:
             raise ValueError(
                 f"project_id={project_id!r} 不在本体配置项目内，可选：{self.project_ids}"
             )
+
+    def _check_not_syncing(self, project_id: str | None) -> None:
+        """同步中的项目拒绝检索（避免暴露新旧混合行）。
+
+        Args:
+            project_id: 目标项目 ID；None 表示全部配置项目（需逐个检查）。
+        Returns:
+            None。
+        Raises:
+            RuntimeError: 任一目标项目正在同步时抛出（消息含项目 ID）。
+        """
+        # target_ids：本次检索实际会访问的项目列表（None = 全部配置项目）。
+        target_ids = (
+            [project_id] if project_id is not None else list(self.project_ids)
+        )
+        for target_id in target_ids:
+            if is_sync_active(target_id):
+                raise RuntimeError(
+                    f"本体项目 {target_id} 正在同步，暂不可检索，请等待同步完成后重试"
+                )
 
     @staticmethod
     def _build_store(config: OntologyConfig) -> OntologyStore:
@@ -386,10 +410,12 @@ ontology_config = shared_ontology_config()
 # _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、不连接任何
 # 服务，首次经 _get_ontology_retriever 构建后进程内复用。
 _ontology_retriever = None
+# _ontology_retriever_lock：检索器单例首次构造的互斥锁（双重检查锁，避免并发重复构造）。
+_ontology_retriever_lock = threading.Lock()
 
 
 def _get_ontology_retriever():
-    """取本体检索器单例（首次调用构造并缓存，懒就绪）。
+    """取本体检索器单例（双重检查锁，首次调用构造并缓存，懒就绪）。
 
     测试通过替换本函数注入替身（不触碰真实 Milvus/本体平台）。
 
@@ -398,7 +424,9 @@ def _get_ontology_retriever():
     """
     global _ontology_retriever
     if _ontology_retriever is None:
-        _ontology_retriever = OntologyRetriever(ontology_config)
+        with _ontology_retriever_lock:
+            if _ontology_retriever is None:
+                _ontology_retriever = OntologyRetriever(ontology_config)
     return _ontology_retriever
 
 

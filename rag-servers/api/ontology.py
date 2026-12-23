@@ -30,12 +30,15 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from api import v1_catalog
 from api.envelope import error, ok
 from api.ontology_project_validation import validate_new_project_id
 from base.create_logger import bind_request_id, get_request_id, logger
 from base.config import (
     append_project_id_to_config,
+    config_reload_lock,
     register_reload_callback,
+    reload_ontology_config_atomic,
     shared_config,
     shared_ontology_config,
 )
@@ -213,6 +216,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 observe_job("ontology", "error")
                 logger.exception("====触发式本体同步失败==: 配置项目 %s", ontology_config.PROJECT_IDS)
             finally:
+                v1_catalog.invalidate_catalog_cache()
                 _ONTOLOGY_SYNC_LOCK.release()
 
         #   2. 投递后台线程：indexer 自带失败记账与实例锁，此处只投递意图。
@@ -253,14 +257,16 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         #   2. 非阻塞获取同步锁：拿不到说明已有同步在执行（不写配置）。
         if not _ONTOLOGY_SYNC_LOCK.acquire(blocking=False):
             return error(409, "已有一轮本体同步在执行，请稍后再触发")
-        #   3. 持久化到 config.ini 并刷新进程内共享配置（失败释放锁返回 500）。
+        #   3. 持配置重载锁写 config.ini 并原子刷新共享本体配置（失败释放锁返回 500）。
         try:
-            append_project_id_to_config(project_id, ontology_config.CONFIG_FILE)
-            ontology_config.reload()
+            with config_reload_lock():
+                append_project_id_to_config(project_id, ontology_config.CONFIG_FILE)
+                reload_ontology_config_atomic(ontology_config, logger)
         except Exception as exc:
             _ONTOLOGY_SYNC_LOCK.release()
             logger.exception("====新项目注册失败==: 项目 %s", project_id)
             return error(500, f"新项目注册失败：{exc}")
+        v1_catalog.invalidate_catalog_cache()
         request_id = get_request_id()
 
         def _run() -> None:
@@ -283,6 +289,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 observe_job("ontology", "error")
                 logger.exception("====新项目注册同步失败==: 项目 %s", project_id)
             finally:
+                v1_catalog.invalidate_catalog_cache()
                 _ONTOLOGY_SYNC_LOCK.release()
 
         #   4. 投递后台线程：立即返回注册回执，进度经模型状态端点轮询。
@@ -466,6 +473,8 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         except Exception:
             logger.exception("====本体项目清理失败==: 项目 %s", project_id)
             return error(500, "本体项目清理失败，请检查 Milvus 可用性")
+        finally:
+            v1_catalog.invalidate_catalog_cache()
         logger.info(
             "====本体项目清理完成==: 项目 %s，集合删除=%s", project_id, dropped
         )

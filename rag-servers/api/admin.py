@@ -52,7 +52,10 @@ from api.v1 import create_v1_router
 from base.config import register_reload_callback, shared_config, shared_ontology_config
 from base.create_logger import logger
 from base.token_expiry import check_token_expiry
-from vector_store.ontology_ledger import OntologyLedger
+from ingestion.ontology.sync_state import mark_started as mark_sync_started
+from retrieval.trace import close_trace_writer
+from vector_store.embedding_client import close_embedding_runtime
+from vector_store.ontology_ledger import ONTOLOGY_STATUS_SYNCING, OntologyLedger
 from vector_store.ontology_store import OntologyStore
 
 
@@ -65,6 +68,19 @@ ontology_config = shared_ontology_config()
 ADMIN_API_KEY = config.ADMIN_API_KEY
 
 
+def _check_token_expiry_now() -> None:
+    """读取当前共享本体配置并检查平台令牌有效期（不记录令牌原文）。
+
+    Returns:
+        None。
+    """
+    check_token_expiry(
+        getattr(ontology_config, "API_TOKEN", ""),
+        int(getattr(ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
+        logger=logger,
+    )
+
+
 def _apply_admin_config(conf) -> None:
     """配置热加载后刷新管理密钥快照并复查平台令牌有效期。
 
@@ -75,11 +91,7 @@ def _apply_admin_config(conf) -> None:
     """
     global ADMIN_API_KEY
     ADMIN_API_KEY = conf.ADMIN_API_KEY
-    check_token_expiry(
-        getattr(ontology_config, "API_TOKEN", ""),
-        int(getattr(ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
-        logger=logger,
-    )
+    _check_token_expiry_now()
 
 
 register_reload_callback(_apply_admin_config)
@@ -159,22 +171,43 @@ def _prepare_runtime() -> None:
         Exception: Milvus 连接或集合准备失败时透传对应异常。
     """
     # ledger：确保共享账本集合存在（项目元素集合逐项目就绪）。
-    OntologyLedger().ensure_collection()
+    ledger = OntologyLedger()
+    ledger.ensure_collection()
+    # 崩溃恢复：上一进程留下的 syncing 账本行表示同步被中断，重新注册为
+    # active 让检索侧拒绝该项目，直到下次同步完整跑完释放。
+    for model_row in ledger.list_models():
+        if model_row.get("status") == ONTOLOGY_STATUS_SYNCING:
+            mark_sync_started(str(model_row.get("id")))
     # store：本体存储层（按本体配置连接本体 database，缺失的项目集合自动创建）。
     store = OntologyStore.from_config(ontology_config)
     for project_id in ontology_config.PROJECT_IDS:
         store.ensure_collection(project_id)
-    check_token_expiry(
-        getattr(ontology_config, "API_TOKEN", ""),
-        int(getattr(ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
-        logger=logger,
-    )
+    _check_token_expiry_now()
     logger.info("====管理接口运行时就绪==: 本体项目 %s", ontology_config.PROJECT_IDS)
+
+
+async def _token_check_loop() -> None:
+    """按配置间隔周期执行令牌巡检（读取配置与检查均在 try 内，单次失败继续）。
+
+    Returns:
+        None。
+    Raises:
+        asyncio.CancelledError: 任务被取消时透传以完成清理。
+    """
+    while True:
+        try:
+            interval = float(config.TOKEN_CHECK_INTERVAL_SECONDS)
+            await asyncio.sleep(interval)
+            await asyncio.to_thread(_check_token_expiry_now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("====令牌周期巡检失败==")
 
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """FastAPI lifespan：线程池执行运行时准备，退出不做清理。
+    """FastAPI lifespan：线程池执行运行时准备并启动令牌周期巡检，退出等待清理。
 
     Args:
         app: 正在启动的应用实例（未使用，签名占位）。
@@ -182,7 +215,30 @@ async def _lifespan(app: FastAPI):
         None（服务就绪信号）。
     """
     await asyncio.to_thread(_prepare_runtime)
-    yield
+    token_check_task = asyncio.create_task(
+        _token_check_loop(), name="ontology-token-expiry-check"
+    )
+    logger.info(
+        "====令牌周期巡检任务已启动==: 间隔 %s 秒",
+        config.TOKEN_CHECK_INTERVAL_SECONDS,
+    )
+    try:
+        yield
+    finally:
+        token_check_task.cancel()
+        try:
+            await token_check_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("====令牌周期巡检任务已停止==")
+        try:
+            await asyncio.to_thread(close_embedding_runtime)
+        except Exception:
+            logger.exception("====向量客户端关闭失败==")
+        try:
+            close_trace_writer()
+        except Exception:
+            logger.exception("====检索 trace 关闭失败==")
 
 
 def create_admin_app() -> FastAPI:

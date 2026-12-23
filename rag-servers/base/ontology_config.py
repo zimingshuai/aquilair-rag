@@ -21,6 +21,7 @@ Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
 """
 
 import configparser
+import logging
 import os
 import re
 import tempfile
@@ -28,11 +29,18 @@ import tempfile
 # VALID_METRIC_TYPES：度量枚举，本段 metric_type 与全局 [retrieval] 复用同一份
 # 合法取值；resolve_config_path：配置文件路径解析（显式 > RAG_CONFIG_FILE > 默认）。
 from base.config_constants import VALID_METRIC_TYPES, resolve_config_path
+from base.config_reload import (
+    RELOAD_STRUCTURAL_ONTOLOGY_FIELDS,
+    config_reload_lock,
+    ensure_structural_unchanged,
+)
 
 
 # ===========一、模块常量==========
 # METADATA_API_TOKEN_ENV：本体平台接口令牌的环境变量名。
 METADATA_API_TOKEN_ENV = "RAG_METADATA_API_TOKEN"
+# _ontology_logger：本体配置模块日志器（与项目统一日志器同名）。
+_ontology_logger = logging.getLogger("rag-servers")
 
 
 # ===========一 A、项目 ID 解析==========
@@ -223,9 +231,17 @@ class OntologyConfig:
         Raises:
             ValueError: 重新读取的配置校验不通过时抛出。
         """
-        # fresh：按同一配置文件路径重新构造的配置（校验失败直接抛出）。
-        fresh = OntologyConfig(self.CONFIG_FILE)
-        self.__dict__.update(fresh.__dict__)
+        with config_reload_lock():
+            # fresh：按同一配置文件路径重新构造的配置（校验失败直接抛出）。
+            fresh = OntologyConfig(self.CONFIG_FILE)
+            ensure_structural_unchanged(
+                self,
+                fresh,
+                RELOAD_STRUCTURAL_ONTOLOGY_FIELDS,
+                _ontology_logger,
+                self.CONFIG_FILE,
+            )
+            self.__dict__ = dict(fresh.__dict__)
 
     # ===========三、配置校验==========
     def _validate(self) -> None:

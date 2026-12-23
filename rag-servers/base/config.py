@@ -17,7 +17,6 @@ import configparser
 import hashlib
 import logging
 import os
-import threading
 from collections.abc import Callable
 
 from base.api_keys import parse_api_keys
@@ -28,6 +27,14 @@ from base.config_constants import (
     VALID_LOG_LEVELS as VALID_LOG_LEVELS,
     VALID_METRIC_TYPES as VALID_METRIC_TYPES,
     resolve_config_path,
+)
+from base.config_reload import (
+    RELOAD_STRUCTURAL_CONFIG_FIELDS as RELOAD_STRUCTURAL_CONFIG_FIELDS,
+    RELOAD_STRUCTURAL_ONTOLOGY_FIELDS as RELOAD_STRUCTURAL_ONTOLOGY_FIELDS,
+    config_reload_lock,
+    ensure_structural_unchanged,
+    reload_ontology_config_atomic as reload_ontology_config_atomic,
+    run_reload_transaction,
 )
 from base.config_validation import validate_config
 from base.ontology_config import (
@@ -142,6 +149,14 @@ class Config:
         # TRACE_QUERY_MAX_CHARS：trace JSONL 中 query 文本的最大保留字符数。
         self.TRACE_QUERY_MAX_CHARS = self.cf.getint(
             "logger", "trace_query_max_chars", fallback=200
+        )
+        # LOG_FLUSH_INTERVAL_SECONDS：日志落盘 flush 间隔（秒，0=每条立即 flush）。
+        self.LOG_FLUSH_INTERVAL_SECONDS = self.cf.getfloat(
+            "logger", "flush_interval_seconds", fallback=1.0
+        )
+        # TRACE_BUFFER_SIZE：trace 写入缓冲条数（至少 1）。
+        self.TRACE_BUFFER_SIZE = self.cf.getint(
+            "logger", "trace_buffer_size", fallback=32
         )
 
         #   2. Milvus 连接配置
@@ -299,9 +314,17 @@ class Config:
         self._raw_docs_enabled = raw_docs_enabled
         # GZIP_MIN_SIZE：HTTP 响应启用 GZip 压缩的最小字节数（0 表示全部压缩）。
         self.GZIP_MIN_SIZE = self.cf.getint("app", "gzip_min_size", fallback=1024)
+        # MAX_REQUEST_BODY_BYTES：请求体大小上限（字节，必须为正数）。
+        self.MAX_REQUEST_BODY_BYTES = self.cf.getint(
+            "app", "max_request_body_bytes", fallback=1048576
+        )
         # CATALOG_CACHE_TTL_SECONDS：知识库目录缓存 TTL 秒数（0 = 禁用缓存）。
         self.CATALOG_CACHE_TTL_SECONDS = self.cf.getfloat(
             "app", "catalog_cache_ttl_seconds", fallback=5.0
+        )
+        # TOKEN_CHECK_INTERVAL_SECONDS：令牌周期巡检间隔（秒，必须为正数）。
+        self.TOKEN_CHECK_INTERVAL_SECONDS = self.cf.getfloat(
+            "app", "token_check_interval_seconds", fallback=300.0
         )
         # API_KEYS：按调用方 API Key 配置（环境变量 RAG_API_KEYS 优先，其次
         # config.ini [app] api_keys 的 JSON；配置期 fail-fast）。
@@ -336,15 +359,26 @@ class Config:
             ValueError: 新配置校验失败时抛出。
         """
         fresh = Config(self.CONFIG_FILE)
-        self.__dict__.update(fresh.__dict__)
+        ensure_structural_unchanged(
+            self,
+            fresh,
+            RELOAD_STRUCTURAL_CONFIG_FIELDS,
+            _config_logger,
+            self.CONFIG_FILE,
+        )
+        self.__dict__ = dict(fresh.__dict__)
 
     # ===========二 B、热加载与共享配置==========
 # _SHARED_CONFIG：进程内共享配置实例（首次调用构造并缓存；热加载原地刷新）。
 _SHARED_CONFIG: Config | None = None
 # _RELOAD_CALLBACKS：配置热加载成功后的回调列表（各模块据此刷新运行期快照）。
 _RELOAD_CALLBACKS: list[Callable[[Config], None]] = []
-# _RELOAD_LOCK：共享配置构造与热加载的互斥锁（可重入，回调内可再取共享配置）。
-_RELOAD_LOCK = threading.RLock()
+# _RELOAD_VALIDATORS：提交共享配置前执行的预校验（接收 fresh 配置与本体配置）。
+_RELOAD_VALIDATORS: list[Callable[[Config, OntologyConfig | None], None]] = []
+# _RELOAD_ROLLBACKS：回调可选回滚函数映射（callback id -> 接收旧配置的回滚）。
+_RELOAD_ROLLBACKS: dict[int, Callable[[Config, OntologyConfig], None]] = {}
+# _RELOAD_COMMITS：回调可选提交钩子映射（callback id -> 成功提交后执行）。
+_RELOAD_COMMITS: dict[int, Callable[[], None]] = {}
 # _FAILED_RELOAD_SIGNATURE：最近一次热加载失败的配置文件指纹（避免每请求重复报错）。
 _FAILED_RELOAD_SIGNATURE: tuple[int, int, str] | None = None
 
@@ -362,52 +396,79 @@ def shared_config(config_file: str | None = None) -> Config:
     """
     global _SHARED_CONFIG
     if _SHARED_CONFIG is None:
-        with _RELOAD_LOCK:
+        with config_reload_lock():
             if _SHARED_CONFIG is None:
                 _SHARED_CONFIG = Config(config_file)
     return _SHARED_CONFIG
 
 
-def register_reload_callback(callback: Callable[[Config], None]) -> None:
-    """注册配置热加载成功后的刷新回调。
+def register_reload_callback(
+    callback: Callable[[Config], None],
+    *,
+    rollback: Callable[[Config, OntologyConfig], None] | None = None,
+    commit: Callable[[], None] | None = None,
+) -> None:
+    """注册配置热加载成功后的刷新回调（兼容原单参数签名）。
 
     Args:
         callback: 接收刷新后的共享 ``Config`` 实例的回调函数。
+        rollback: 可选回滚函数，后续回调失败时接收回滚后的旧配置与本体配置。
+        commit: 可选提交钩子，全部回调成功后执行（释放被替换资源/清理待办）。
     Returns:
         None。
     """
-    with _RELOAD_LOCK:
+    with config_reload_lock():
         _RELOAD_CALLBACKS.append(callback)
+        if rollback is not None:
+            _RELOAD_ROLLBACKS[id(callback)] = rollback
+        if commit is not None:
+            _RELOAD_COMMITS[id(callback)] = commit
+
+
+def register_reload_validator(
+    validator: Callable[[Config, OntologyConfig | None], None],
+) -> None:
+    """注册热加载提交前的预校验函数（抛异常即拒绝本次热加载）。
+
+    Args:
+        validator: 接收 fresh Config 与 fresh OntologyConfig（同文件时非 None，
+            否则 None）的校验函数；失败时抛出异常。
+    Returns:
+        None。
+    """
+    with config_reload_lock():
+        _RELOAD_VALIDATORS.append(validator)
 
 
 def reload_shared_config() -> Config:
-    """强制重新读取共享配置文件并刷新共享服务配置与本体配置。
+    """强制重新读取共享配置文件并原子刷新共享服务配置与本体配置。
 
-    任一配置校验失败时保留旧值并记错误日志，不会让运行中的服务半更新。
+    提交前完成结构性字段与全部预校验；回调失败时回滚共享配置与模块状态。
+    任一失败都保留旧值并抛异常，不会让运行中的服务半更新。
 
     Returns:
         刷新后的共享 ``Config`` 实例。
     Raises:
-        ValueError: 新配置校验失败时抛出（旧配置保持不变）。
+        ValueError: 新配置校验失败或结构性字段变化时抛出（旧配置保持不变）。
+        Exception: 回调执行失败时原样抛出（已回滚旧状态）。
     """
-    global _SHARED_CONFIG
-    with _RELOAD_LOCK:
+    with config_reload_lock():
         conf = shared_config()
         fresh = Config(conf.CONFIG_FILE)
         ont = shared_ontology_config()
         fresh_ont = None
         if os.path.abspath(ont.CONFIG_FILE) == os.path.abspath(conf.CONFIG_FILE):
             fresh_ont = OntologyConfig(conf.CONFIG_FILE)
-        conf.__dict__.update(fresh.__dict__)
-        if fresh_ont is not None:
-            ont.__dict__.update(fresh_ont.__dict__)
-        for callback in list(_RELOAD_CALLBACKS):
-            try:
-                callback(conf)
-            except Exception:
-                _config_logger.exception("====配置热加载回调失败==")
-        _config_logger.info(
-            "====配置热加载完成==: 配置文件 %s", conf.CONFIG_FILE
+        run_reload_transaction(
+            old_config=conf,
+            fresh_config=fresh,
+            old_ontology=ont,
+            fresh_ontology=fresh_ont,
+            callbacks=list(_RELOAD_CALLBACKS),
+            validators=list(_RELOAD_VALIDATORS),
+            rollbacks=_RELOAD_ROLLBACKS,
+            commits=_RELOAD_COMMITS,
+            logger=_config_logger,
         )
         return conf
 
@@ -421,7 +482,7 @@ def reload_shared_config_if_changed() -> bool:
         True 表示已成功热加载新配置；False 表示文件未变或新配置非法被忽略。
     """
     global _FAILED_RELOAD_SIGNATURE
-    with _RELOAD_LOCK:
+    with config_reload_lock():
         conf = shared_config()
         if not conf.has_changed():
             return False

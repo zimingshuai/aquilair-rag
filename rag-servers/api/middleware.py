@@ -2,14 +2,16 @@
 
 主要 Input：进入管理应用的 ASGI HTTP 请求。
 主要 Output：响应头 ``X-Request-ID``、访问与审计日志行（按分类分别写入
-访问/审计日志文件）、Prometheus HTTP 指标。
+访问/审计日志文件）、Prometheus HTTP 指标、响应头发出前落盘的检索 trace
+缓冲；请求体超过配置上限时返回 413 统一信封且不调用下游应用。
 """
 
 import re
 import time
 import uuid
 
-from base.config import reload_shared_config_if_changed
+from api.envelope import error
+from base.config import reload_shared_config_if_changed, shared_config
 from base.create_logger import (
     LOG_CATEGORY_ACCESS,
     LOG_CATEGORY_AUDIT,
@@ -26,12 +28,54 @@ REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _flush_trace_before_response() -> None:
+    """在响应头发出前显式把检索 trace 缓冲落盘（失败只告警不影响响应）。
+
+    Returns:
+        None。
+    """
+    try:
+        # 延迟导入：避免 api 包导入期与 retrieval 模块形成循环依赖。
+        from retrieval.trace import flush_trace
+
+        flush_trace()
+    except Exception as exc:
+        logger.warning("====检索 trace 落盘失败==: %s", exc)
+
+
 def _headers_dict(scope: dict) -> dict[str, str]:
     """把 ASGI headers 转为小写键字典（重复头后者覆盖）。"""
     return {
         key.decode("latin-1").lower(): value.decode("latin-1")
         for key, value in scope.get("headers") or []
     }
+
+
+async def _read_limited_body(receive, max_bytes: int) -> tuple[bytes | None, bool]:
+    """在上限内读取完整请求体；累计超过上限立即停止读取。
+
+    Args:
+        receive: ASGI 接收请求事件的协程。
+        max_bytes: 请求体允许的最大字节数（来自共享配置）。
+    Returns:
+        ``(请求体字节, 是否超限)``；超限时请求体为 None 且不再缓存后续数据。
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            break
+        if message["type"] != "http.request":
+            continue
+        chunk = message.get("body", b"") or b""
+        total += len(chunk)
+        if total > max_bytes:
+            return None, True
+        chunks.append(chunk)
+        if not message.get("more_body", False):
+            break
+    return b"".join(chunks), False
 
 
 class RequestContextMiddleware:
@@ -82,6 +126,8 @@ class RequestContextMiddleware:
         async def send_with_request_id(message):
             """在响应起始消息上附加 X-Request-ID 并记录状态码。"""
             if message["type"] == "http.response.start":
+                # 响应头发出前落盘 trace：独立进程消费者收到 HTTP 响应后即可读取 JSONL。
+                _flush_trace_before_response()
                 status_holder["status"] = message["status"]
                 raw_headers = list(message.get("headers") or [])
                 raw_headers.append((b"x-request-id", request_id.encode("ascii")))
@@ -89,7 +135,37 @@ class RequestContextMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_with_request_id)
+            #   1. 请求体大小限制：Content-Length 预检 + 实际接收字节计数（含 chunked）。
+            max_body_bytes = shared_config().MAX_REQUEST_BODY_BYTES
+            content_length = headers.get("content-length", "").strip()
+            try:
+                declared_length = int(content_length) if content_length else 0
+            except ValueError:
+                declared_length = 0
+            if declared_length > max_body_bytes:
+                body, body_too_large = None, True
+            else:
+                body, body_too_large = await _read_limited_body(receive, max_body_bytes)
+            #   2. 超限直接返回 413 信封，不调用下游；否则缓存重放给下游应用。
+            if body_too_large:
+                response = error(413, "请求体过大")
+                await response(scope, receive, send_with_request_id)
+            else:
+                replayed = False
+
+                async def replay_receive():
+                    """首次调用返回已缓存的完整请求体，之后透传原始 receive。"""
+                    nonlocal replayed
+                    if not replayed:
+                        replayed = True
+                        return {
+                            "type": "http.request",
+                            "body": body,
+                            "more_body": False,
+                        }
+                    return await receive()
+
+                await self.app(scope, replay_receive, send_with_request_id)
         finally:
             duration = time.perf_counter() - started
             method = scope.get("method", "-")

@@ -8,32 +8,31 @@
 测试只创建随机前缀 ``zz_it_*`` 临时集合并确保 finally 中 drop。
 """
 
-import os
-import uuid
-
 import pytest
-from pymilvus import DataType, MilvusClient
+from pymilvus import DataType
 
-from base.config import Config, OntologyConfig
+from milvus_it_support import (
+    INTEGRATION_SKIP_REASON,
+    close_quietly,
+    connect_milvus,
+    integration_enabled,
+    load_configs,
+    temp_collection_name,
+)
 from vector_store.collection import CollectionSpec, VectorCollection, ensure_collection
 
 
 pytestmark = pytest.mark.skipif(
-    os.getenv("RAG_RUN_MILVUS_INTEGRATION") != "1",
-    reason="需要 RAG_RUN_MILVUS_INTEGRATION=1 且可通过 RAG_CONFIG_FILE 访问真实 Milvus",
+    not integration_enabled(),
+    reason=INTEGRATION_SKIP_REASON,
 )
 
 
 def test_real_milvus_collection_roundtrip() -> None:
     """在真实 Milvus 上验证集合底座的关键写入/强一致读取/清理路径。"""
-    app_config = Config()
-    ontology_config = OntologyConfig()
-    client = MilvusClient(
-        uri=f"http://{app_config.MILVUS_HOST}:{app_config.MILVUS_PORT}",
-        db_name=ontology_config.DATABASE_NAME,
-        timeout=10,
-    )
-    collection_name = f"zz_it_{uuid.uuid4().hex[:12]}"
+    app_config, ontology_config = load_configs()
+    client = connect_milvus(app_config, ontology_config)
+    collection_name = temp_collection_name()
     spec = CollectionSpec(
         fields=(
             ("id", DataType.VARCHAR, {"is_primary": True, "max_length": 64}),
@@ -72,6 +71,4 @@ def test_real_milvus_collection_roundtrip() -> None:
         try:
             collection.drop()
         finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+            close_quietly(client)

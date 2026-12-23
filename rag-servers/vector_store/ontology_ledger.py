@@ -16,14 +16,16 @@
 2. 工作区模型快照约 370 KB，超过 JSON 字段单行大小上限——账本不保存快照。
 """
 
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
-from pymilvus import DataType, FieldSchema
+from pymilvus import FieldSchema
 
 from base.config import OntologyConfig, shared_config, shared_ontology_config
 from base.create_logger import logger
+from vector_store.collection import query_all_strong
 from vector_store.filters import escape_expr
 from vector_store.ledger import (
     LEDGER_READ_CONSISTENCY_LEVEL,
@@ -32,103 +34,26 @@ from vector_store.ledger import (
     PLACEHOLDER_VECTOR_DIM as PLACEHOLDER_VECTOR_DIM,
     PLACEHOLDER_VECTOR_FIELD,
     MilvusLedgerBase,
-    build_placeholder_field,
+)
+from vector_store.ledger_schema import (
+    ELEMENT_OUTPUT_FIELDS as ELEMENT_OUTPUT_FIELDS,
+    ERROR_MSG_MAX_LENGTH as ERROR_MSG_MAX_LENGTH,
+    LEDGER_VARCHAR_LIMITS as LEDGER_VARCHAR_LIMITS,
+    MODEL_OUTPUT_FIELDS as MODEL_OUTPUT_FIELDS,
+    ONTOLOGY_STATUS_FAILED as ONTOLOGY_STATUS_FAILED,
+    ONTOLOGY_STATUS_INGESTED as ONTOLOGY_STATUS_INGESTED,
+    ONTOLOGY_STATUS_SYNCING as ONTOLOGY_STATUS_SYNCING,
+    build_ledger_fields as build_ledger_fields,
 )
 from vector_store.schemas import project_collection_name
 
 
 # ===========一、模块常量==========
-# ONTOLOGY_STATUS_INGESTED：成功入库后写入账本的状态值。
-ONTOLOGY_STATUS_INGESTED = "ingested"
-# ONTOLOGY_STATUS_FAILED：同步失败后写入账本的状态值。
-ONTOLOGY_STATUS_FAILED = "failed"
-# ONTOLOGY_STATUS_SYNCING：同步进行中状态值（进程中途崩溃后可据此识别并重试）。
-ONTOLOGY_STATUS_SYNCING = "syncing"
-# ERROR_MSG_MAX_LENGTH：失败原因写入前的最大字符数（超出部分截断）；
-# 中文按 UTF-8 每字 3 字节计，1000 字符最多 3000 字节，error_msg 字段留足余量。
-ERROR_MSG_MAX_LENGTH = 1000
-# LEDGER_VARCHAR_LIMITS：账本集合各 VARCHAR 字段的长度上限（UTF-8 字节口径）。
-LEDGER_VARCHAR_LIMITS = {
-    "id": 64,             # 本体项目 ID（主键）
-    "name": 512,          # 项目名称（平台未返回时为空串）
-    "platform_url": 512,  # 平台接口根地址
-    "status": 16,         # 同步状态：ingested / failed
-    "content_hash": 64,   # 快照内容哈希
-    "error_msg": 4096,    # 最近一次失败原因（按 1000 字符截断后写入）
-    "synced_at": 64,      # 最近一次成功同步时间（ISO 8601 UTC 字符串）
-    "updated_at": 64,     # 最近一次更新时间（ISO 8601 UTC 字符串）
-}
-# PLACEHOLDER_*：占位向量字段常量复用 vector_store.ledger（在此保留别名兼容既有
-# import 路径），永不用于检索，写入固定 [0.0, 0.0]。
+# PLACEHOLDER_VECTOR_VALUE：占位向量取值（账本写入时固定写入，永不用于检索）。
 PLACEHOLDER_VECTOR_VALUE = [0.0, 0.0]
-# MODEL_OUTPUT_FIELDS：模型账本行返回字段全集（不含快照与占位向量）。
-MODEL_OUTPUT_FIELDS = (
-    "id",
-    "name",
-    "platform_url",
-    "revision",
-    "status",
-    "element_count",
-    "content_hash",
-    "error_msg",
-    "synced_at",
-    "updated_at",
-)
-# ELEMENT_OUTPUT_FIELDS：元素精确查询的输出字段全集（不含向量字段）。
-ELEMENT_OUTPUT_FIELDS = (
-    "id",
-    "model_id",
-    "element_type",
-    "ref_code",
-    "name",
-    "enabled",
-    "parent_id",
-    "search_text",
-    "payload",
-    "content_hash",
-    "timestamp",
-)
 
 
-# ===========二、账本字段定义==========
-def build_ledger_fields() -> list[FieldSchema]:
-    """构造本体模型账本集合字段 Schema。
-
-    Returns:
-        字段列表（11 个，顺序即建表顺序）。各字段含义：
-        - ``id``：本体项目 ID（主键，VARCHAR 64 字节）；
-        - ``name``：项目名称（VARCHAR 512 字节）；
-        - ``platform_url``：平台接口根地址（VARCHAR 512 字节）；
-        - ``revision``：已入库的工作区修订号（INT64）；
-        - ``status``：同步状态 ingested / failed（VARCHAR 16 字节）；
-        - ``element_count``：最近一次成功入库的元素数（INT64）；
-        - ``content_hash``：快照内容哈希（VARCHAR 64 字节）；
-        - ``error_msg``：最近一次失败原因（VARCHAR 4096 字节）；
-        - ``synced_at``：最近一次成功同步时间 ISO 8601 UTC（VARCHAR 64 字节）；
-        - ``updated_at``：最近一次更新时间 ISO 8601 UTC（VARCHAR 64 字节）；
-        - ``placeholder_vector``：占位向量（FLOAT_VECTOR dim=2），仅满足
-          「集合必须至少有一个向量字段」约束，永不参与检索。
-    """
-    # limits：VARCHAR 字段字节上限查找表（长度常量单一来源）。
-    limits = LEDGER_VARCHAR_LIMITS
-    return [
-        FieldSchema(name="id", dtype=DataType.VARCHAR, is_primary=True, max_length=limits["id"]),
-        FieldSchema(name="name", dtype=DataType.VARCHAR, max_length=limits["name"]),
-        FieldSchema(name="platform_url", dtype=DataType.VARCHAR, max_length=limits["platform_url"]),
-        FieldSchema(name="revision", dtype=DataType.INT64),
-        FieldSchema(name="status", dtype=DataType.VARCHAR, max_length=limits["status"]),
-        FieldSchema(name="element_count", dtype=DataType.INT64),
-        FieldSchema(name="content_hash", dtype=DataType.VARCHAR, max_length=limits["content_hash"]),
-        FieldSchema(name="error_msg", dtype=DataType.VARCHAR, max_length=limits["error_msg"]),
-        FieldSchema(name="synced_at", dtype=DataType.VARCHAR, max_length=limits["synced_at"]),
-        FieldSchema(name="updated_at", dtype=DataType.VARCHAR, max_length=limits["updated_at"]),
-        # 占位向量：仅用于满足 Milvus「集合必须至少有一个向量字段」的约束，
-        # 永不用于检索；写入固定 [0.0, 0.0]，建 FLAT + IP 索引。
-        build_placeholder_field(),
-    ]
-
-
-# ===========三、Milvus 账本==========
+# ===========二、Milvus 账本==========
 class OntologyLedger(MilvusLedgerBase):
     """维护本体模型账本集合（Milvus）并提供按项目元素集合的精确查询委托。
 
@@ -165,6 +90,11 @@ class OntologyLedger(MilvusLedgerBase):
             timeout=self.config.TIMEOUT_SECONDS,
             logger=logger,
         )
+        # _element_collections：已确认存在并加载的元素集合缓存（集合名 → 验证过的客户端）。
+        self._element_collections: dict[str, Any] = {}
+        # _element_collections_lock / _element_collections_generation：缓存互斥锁与失效代际。
+        self._element_collections_lock = threading.Lock()
+        self._element_collections_generation = 0
 
     def _fields_definition(self) -> list[FieldSchema]:
         """返回本体模型账本集合完整字段定义（11 字段，含占位向量字段）。"""
@@ -311,6 +241,18 @@ class OntologyLedger(MilvusLedgerBase):
                 "====本体模型账本标记同步中==: 项目 %s", model_id
             )
 
+    def invalidate_element_collection(self, collection_name: str) -> None:
+        """使指定元素集合的「已确认存在并加载」缓存失效（线程安全）。
+
+        Args:
+            collection_name: 需要失效的元素集合名。
+        Returns:
+            None。
+        """
+        with self._element_collections_lock:
+            self._element_collections.pop(collection_name, None)
+            self._element_collections_generation += 1
+
     def _ensure_element_collection(self, client: Any, collection_name: str) -> None:
         """确保指定项目的元素集合存在并已完成加载（账本不创建元素集合）。
 
@@ -323,11 +265,22 @@ class OntologyLedger(MilvusLedgerBase):
             RuntimeError: 元素集合不存在时抛出（创建由 ``vector_store/ontology_store.py`` 负责）。
             Exception: Milvus 查询存在性或加载失败时透传客户端异常。
         """
-        if not client.has_collection(collection_name):
-            raise RuntimeError(
-                f"本体元素集合 {collection_name} 不存在；请先执行本体元数据同步创建集合"
-            )
-        client.load_collection(collection_name)
+        with self._element_collections_lock:
+            if self._element_collections.get(collection_name) is client:
+                return
+            generation = self._element_collections_generation
+        try:
+            if not client.has_collection(collection_name):
+                raise RuntimeError(
+                    f"本体元素集合 {collection_name} 不存在；请先执行本体元数据同步创建集合"
+                )
+            client.load_collection(collection_name)
+        except Exception:
+            self.invalidate_element_collection(collection_name)
+            raise
+        with self._element_collections_lock:
+            if self._element_collections_generation == generation:
+                self._element_collections[collection_name] = client
 
     def _resolve_project_collections(self, project_id: str | None) -> list[tuple[str, str]]:
         """解析精确查询的目标集合：指定项目查该项目集合，None 遍历全部配置项目。
@@ -355,13 +308,13 @@ class OntologyLedger(MilvusLedgerBase):
             Exception: 集合准备或 Milvus 查询失败时透传客户端异常。
         """
         self.ensure_collection()
-        # rows：账本集合全量行（每项目一行，规模 = 项目数，单次查询足够）。
-        rows = self._get_client().query(
-            collection_name=self.config.LEDGER_COLLECTION_NAME,
-            filter="",
+        # rows：账本全量行按主键游标强一致分页读取（无固定 1000 行截断）。
+        rows = query_all_strong(
+            self._get_client(),
+            self.config.LEDGER_COLLECTION_NAME,
+            expression="",
             output_fields=list(MODEL_OUTPUT_FIELDS),
-            limit=1000,
-            consistency_level=LEDGER_READ_CONSISTENCY_LEVEL,
+            batch_size=self.config.LEDGER_QUERY_BATCH_SIZE,
         )
         return sorted(
             (self._project_row(row, MODEL_OUTPUT_FIELDS) for row in rows),
@@ -395,13 +348,14 @@ class OntologyLedger(MilvusLedgerBase):
             Exception: Milvus 加载或查询失败时透传客户端异常。
         """
         fields = tuple(output_fields) if output_fields else ELEMENT_OUTPUT_FIELDS
-        # query_fields：所需输出字段；关键字过滤需要 name/ref_code 参与查询。
+        # query_fields：所需输出字段；关键字过滤需 name/ref_code，分页游标需 id。
         query_fields = list(fields)
         needle = keyword.strip().lower() if keyword else ""
-        if needle:
-            for required in ("name", "ref_code"):
-                if required not in query_fields:
-                    query_fields.append(required)
+        for required in ("name", "ref_code") if needle else ():
+            if required not in query_fields:
+                query_fields.append(required)
+        if "id" not in query_fields:
+            query_fields.append("id")
         client = self._get_client()
         # rows：全部目标集合的命中合并（逐集合查询后统一排序）。
         rows: list[dict] = []
@@ -413,27 +367,25 @@ class OntologyLedger(MilvusLedgerBase):
                 clauses.append(f'element_type == "{escape_expr(element_type)}"')
             if not include_disabled:
                 clauses.append("enabled == true")
-            iterator = client.query_iterator(
-                collection_name=collection_name,
-                batch_size=self.config.LEDGER_QUERY_BATCH_SIZE,
-                filter=" and ".join(clauses),
-                output_fields=query_fields,
-                consistency_level=LEDGER_READ_CONSISTENCY_LEVEL,
-            )
             try:
-                while True:
-                    batch = iterator.next()
-                    if not batch:
-                        break
-                    for row in batch:
-                        if needle and not (
-                            needle in str(row.get("name") or "").lower()
-                            or needle in str(row.get("ref_code") or "").lower()
-                        ):
-                            continue
-                        rows.append(row)
-            finally:
-                iterator.close()
+                # batch_rows：该项目集合按主键游标强一致分页读取的命中行。
+                batch_rows = query_all_strong(
+                    client,
+                    collection_name,
+                    expression=" and ".join(clauses),
+                    output_fields=query_fields,
+                    batch_size=self.config.LEDGER_QUERY_BATCH_SIZE,
+                )
+                for row in batch_rows:
+                    if needle and not (
+                        needle in str(row.get("name") or "").lower()
+                        or needle in str(row.get("ref_code") or "").lower()
+                    ):
+                        continue
+                    rows.append(row)
+            except Exception:
+                self.invalidate_element_collection(collection_name)
+                raise
         projected = [self._project_row(row, fields) for row in rows]
         projected.sort(key=lambda row: row["id"])
         if limit is not None:
@@ -465,13 +417,17 @@ class OntologyLedger(MilvusLedgerBase):
                 f'model_id == "{escape_expr(pid)}"',
                 f'ref_code == "{escape_expr(ref_code)}"',
             ]
-            rows = client.query(
-                collection_name=collection_name,
-                filter=" and ".join(clauses),
-                output_fields=list(ELEMENT_OUTPUT_FIELDS),
-                limit=2,
-                consistency_level=LEDGER_READ_CONSISTENCY_LEVEL,
-            )
+            try:
+                rows = client.query(
+                    collection_name=collection_name,
+                    filter=" and ".join(clauses),
+                    output_fields=list(ELEMENT_OUTPUT_FIELDS),
+                    limit=2,
+                    consistency_level=LEDGER_READ_CONSISTENCY_LEVEL,
+                )
+            except Exception:
+                self.invalidate_element_collection(collection_name)
+                raise
             if len(rows) > 1:
                 # model_ids：命中行来源项目（同集合多行同引用码属数据异常，
                 # 与跨项目歧义共用同一文案点名来源）。
@@ -501,6 +457,10 @@ class OntologyLedger(MilvusLedgerBase):
         Raises:
             Exception: 集合准备或 Milvus 删除失败时透传客户端异常。
         """
+        # 项目清理会删除该项目的元素集合：先使其集合加载缓存失效（无论删除结果如何）。
+        self.invalidate_element_collection(
+            project_collection_name(self.config.COLLECTION_PREFIX, model_id)
+        )
         self.ensure_collection()
         # expression：主键等值过滤（值转义后嵌入表达式）。
         expression = f'id == "{escape_expr(model_id)}"'

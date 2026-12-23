@@ -47,6 +47,11 @@ def validate_config(config) -> None:
         violations.append(
             f"[logger] backup_count={config.LOG_BACKUP_COUNT} 必须为正数"
         )
+    if config.LOG_FLUSH_INTERVAL_SECONDS < 0:
+        violations.append(
+            "[logger] flush_interval_seconds="
+            f"{config.LOG_FLUSH_INTERVAL_SECONDS} 不可为负"
+        )
     for raw_field, raw_value, section in (
         ("trace_path_details", config._raw_trace_path_details, "retrieval"),
         ("bm25_enabled", config._raw_bm25_enabled, "retrieval"),
@@ -82,6 +87,12 @@ def validate_config(config) -> None:
         ("[app] readiness_timeout_seconds", config.READINESS_TIMEOUT_SECONDS),
         ("[app] elements_list_default_limit", config.ELEMENTS_LIST_DEFAULT_LIMIT),
         ("[app] elements_list_max_limit", config.ELEMENTS_LIST_MAX_LIMIT),
+        ("[logger] trace_buffer_size", config.TRACE_BUFFER_SIZE),
+        ("[app] max_request_body_bytes", config.MAX_REQUEST_BODY_BYTES),
+        (
+            "[app] token_check_interval_seconds",
+            config.TOKEN_CHECK_INTERVAL_SECONDS,
+        ),
     )
     for field, value in positive_items:
         if value <= 0:

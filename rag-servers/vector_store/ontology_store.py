@@ -243,7 +243,8 @@ class OntologyStore:
                 project_id,
             )
             return False
-        self._collections.pop(project_id, None)
+        with self._collections_lock:
+            self._collections.pop(project_id, None)
         self.logger.info(
             "====本体元素集合删除完成==: %s（项目 %s）", collection_name, project_id
         )

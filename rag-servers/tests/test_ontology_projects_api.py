@@ -10,6 +10,7 @@ config.ini）；后台线程替换为「start 只登记、run 手动执行」的
 TestClient 不进入上下文管理器，lifespan 不会执行。
 """
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,10 @@ from fastapi.testclient import TestClient
 
 import api.admin as admin_mod
 import api.ontology as ontology_mod
+import base.ontology_config as ontology_config_mod
 from api.admin import create_admin_app
-from base.config import OntologyConfig
+from base import config as base_config
+from base.config import Config, OntologyConfig
 from ontology_api_fakes import _auth_header
 from vector_store.schemas import MODEL_ID_MAX_LENGTH
 
@@ -31,6 +34,8 @@ PROJECT_A = "00000000-0000-0000-0000-000000000000"
 # PROJECT_B / PROJECT_C：待注册的新项目 ID（假值）。
 PROJECT_B = "11111111-1111-1111-1111-111111111111"
 PROJECT_C = "22222222-2222-2222-2222-222222222222"
+# REAL_THREAD：stub_thread 夹具替换 threading.Thread 前保留的真实线程类。
+REAL_THREAD = threading.Thread
 
 
 def _config_text(project_ids: str) -> str:
@@ -394,3 +399,60 @@ def test_register_write_failure_returns_500_and_releases_lock(
     assert config.PROJECT_IDS == (PROJECT_A,)
     assert ontology_mod._ONTOLOGY_SYNC_LOCK.acquire(blocking=False)
     ontology_mod._ONTOLOGY_SYNC_LOCK.release()
+
+
+def test_register_concurrent_with_shared_reload_keeps_new_project(
+    client, monkeypatch, tmp_path, stub_thread
+) -> None:
+    """项目注册与共享配置热加载并发时持同一重载锁，不丢失新追加的 PROJECT_IDS。"""
+    path = tmp_path / "config.ini"
+    path.write_bytes(_config_text(PROJECT_A).encode("utf-8"))
+    shared_cfg = Config(str(path))
+    ont = OntologyConfig(str(path))
+    monkeypatch.setattr(ontology_mod, "ontology_config", ont)
+    monkeypatch.setattr(base_config, "_SHARED_CONFIG", shared_cfg)
+    monkeypatch.setattr(ontology_config_mod, "_SHARED_ONTOLOGY_CONFIG", ont)
+    monkeypatch.setattr(base_config, "_RELOAD_CALLBACKS", [])
+    monkeypatch.setattr(base_config, "_RELOAD_ROLLBACKS", {})
+    monkeypatch.setattr(base_config, "_RELOAD_COMMITS", {})
+    monkeypatch.setattr(base_config, "_FAILED_RELOAD_SIGNATURE", None)
+    indexer = _RegisterStubIndexer()
+    monkeypatch.setattr(ontology_mod, "_get_indexer", lambda: indexer)
+    validator_entered = threading.Event()
+    release_validator = threading.Event()
+    registration_done = threading.Event()
+
+    def slow_validator(fresh_cfg, fresh_ont) -> None:
+        validator_entered.set()
+        assert release_validator.wait(timeout=2)
+
+    monkeypatch.setattr(base_config, "_RELOAD_VALIDATORS", [slow_validator])
+    reload_errors: list[Exception] = []
+
+    def run_reload() -> None:
+        try:
+            base_config.reload_shared_config()
+        except Exception as exc:
+            reload_errors.append(exc)
+
+    def release_when_registration_blocks_or_timeout() -> None:
+        registration_done.wait(timeout=0.2)
+        release_validator.set()
+
+    reload_thread = REAL_THREAD(target=run_reload)
+    releaser = REAL_THREAD(target=release_when_registration_blocks_or_timeout)
+    reload_thread.start()
+    assert validator_entered.wait(timeout=2)
+    releaser.start()
+    response = client.post(
+        "/api/ontology/projects",
+        headers=_auth_header(),
+        json={"project_id": PROJECT_B},
+    )
+    registration_done.set()
+    releaser.join()
+    reload_thread.join()
+    assert reload_errors == []
+    assert response.status_code == 200
+    assert ont.PROJECT_IDS == (PROJECT_A, PROJECT_B)
+    assert PROJECT_B in path.read_bytes().decode("utf-8")

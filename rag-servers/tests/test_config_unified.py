@@ -51,15 +51,21 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
     assert defaults.READINESS_TIMEOUT_SECONDS == 1.5
     assert defaults.ELEMENTS_LIST_DEFAULT_LIMIT == 50
     assert defaults.ELEMENTS_LIST_MAX_LIMIT == 200
+    assert defaults.TOKEN_CHECK_INTERVAL_SECONDS == 300
+    assert defaults.LOG_FLUSH_INTERVAL_SECONDS == 1.0
+    assert defaults.TRACE_BUFFER_SIZE == 32
+    assert defaults.MAX_REQUEST_BODY_BYTES == 1048576
 
     custom = Config(
         _write(
             tmp_path,
             "[logger]\nquery_preview_chars = 10\ntrace_query_max_chars = 80\n"
+            "flush_interval_seconds = 0\ntrace_buffer_size = 8\n"
             "[retrieval]\nmax_top_k = 5\n"
             "[app]\nrate_limit_window_seconds = 30\nrate_limit_max_keys = 100\n"
             "readiness_timeout_seconds = 0.5\nelements_list_default_limit = 10\n"
-            "elements_list_max_limit = 20\n",
+            "elements_list_max_limit = 20\ntoken_check_interval_seconds = 30\n"
+            "max_request_body_bytes = 4096\n",
         )
     )
     assert custom.MAX_TOP_K == 5
@@ -70,6 +76,10 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
     assert custom.READINESS_TIMEOUT_SECONDS == 0.5
     assert custom.ELEMENTS_LIST_DEFAULT_LIMIT == 10
     assert custom.ELEMENTS_LIST_MAX_LIMIT == 20
+    assert custom.TOKEN_CHECK_INTERVAL_SECONDS == 30
+    assert custom.LOG_FLUSH_INTERVAL_SECONDS == 0
+    assert custom.TRACE_BUFFER_SIZE == 8
+    assert custom.MAX_REQUEST_BODY_BYTES == 4096
 
 
 @pytest.mark.parametrize(
@@ -78,9 +88,14 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
         ("retrieval", "max_top_k = 0", "max_top_k"),
         ("logger", "query_preview_chars = 0", "query_preview_chars"),
         ("logger", "trace_query_max_chars = -1", "trace_query_max_chars"),
+        ("logger", "flush_interval_seconds = -1", "flush_interval_seconds"),
+        ("logger", "trace_buffer_size = 0", "trace_buffer_size"),
+        ("app", "max_request_body_bytes = 0", "max_request_body_bytes"),
         ("app", "rate_limit_window_seconds = 0", "rate_limit_window_seconds"),
         ("app", "rate_limit_max_keys = 0", "rate_limit_max_keys"),
         ("app", "readiness_timeout_seconds = 0", "readiness_timeout_seconds"),
+        ("app", "token_check_interval_seconds = 0", "token_check_interval_seconds"),
+        ("app", "token_check_interval_seconds = -5", "token_check_interval_seconds"),
         ("app", "elements_list_default_limit = 0", "elements_list_default_limit"),
         (
             "app",

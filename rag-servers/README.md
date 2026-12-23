@@ -89,7 +89,7 @@ rag-servers/
 >
 > **环境变量覆盖**（可选，优先级高于配置文件）：`RAG_CONFIG_FILE`（指定配置文件路径）、`RAG_LOG_DIR`（日志根目录）、`RAG_ADMIN_API_KEY`、`RAG_API_KEYS`、`RAG_EMBEDDING_API_KEY`、`RAG_ARK_API_KEY`、`RAG_METADATA_API_TOKEN`。测试运行通过 `tests/conftest.py` 指向 `tests/config.test.ini` 与临时日志目录，不依赖本地 `config.ini`。
 >
-> **配置热加载**：HTTP 请求入口按配置文件「修改时间 + 大小」检测变化，发现变化后原地刷新共享配置与本体配置并触发各模块回调，**无需重启**。热加载覆盖：`[app] admin_api_key` / `api_keys` / 限流参数与请求上限、`[embedding]` 全部字段（含密钥与重试）、`[retrieval]` 融合/BM25/trace/条数与查询上限、`[ontology]` 令牌/平台地址/超时/重试/入库类型/项目列表/告警阈值、`[logger]` 级别/目录/保留天数与大小轮转，以及元素列举上限与就绪超时。新配置校验失败时**保留旧配置**并记一次错误日志，不会半更新。需要重启的结构性配置：`[milvus] host/port`、`[ontology] database_name/collection_prefix/ledger_collection_name/metric_type`、`[embedding] dimensions`（须重建集合）、`[app] host/admin_port`、`[app] docs_enabled`、`[app] gzip_min_size`（后三者与 GZip 中间件在应用创建时绑定）。环境变量覆盖在热加载时重新读取当前进程环境。
+> **配置热加载**：HTTP 请求入口按配置文件内容指纹（修改时间 + 大小 + sha256）检测变化，发现变化后先做结构性字段守卫与全部预校验，再原子提交共享配置与本体配置并触发各模块回调，**无需重启**。回调失败会回滚共享配置与模块快照；新配置校验失败时**保留旧配置**并对同一无效文件只记一次错误日志，不会半更新。热加载覆盖：`[app] admin_api_key` / `api_keys` / 限流参数与请求上限、`[embedding]` 运行期字段（含密钥与重试）、`[retrieval]` 融合/trace/条数与查询上限、`[ontology]` 令牌/平台地址/重试/项目列表/告警阈值、`[logger]` 级别/目录/保留天数/大小轮转/flush 间隔，以及元素列举上限与就绪超时。结构性配置变化会被拒绝并要求重启：Milvus 地址/端口、向量维度、`[app] host/admin_port/docs_enabled/gzip_min_size`、`[retrieval] bm25_enabled`、`[ontology] database_name/collection_prefix/ledger_collection_name/metric_type/indexed_element_types/timeout_seconds/delete_batch_size`；改维度或集合结构还需重建集合并重新同步。环境变量覆盖在热加载时重新读取当前进程环境。
 
 ### 1) 本体检索（`ingestion/ontology/` + `retrieval/ontology.py`，配置在 `[ontology]` 段）
 
@@ -111,7 +111,7 @@ rag-servers/
 | 平台重试 / 令牌告警阈值 / 删除批大小 | `config.ini` → `[ontology] platform_max_retries / platform_retry_backoff_seconds / token_expiry_warn_seconds / delete_batch_size` | 默认 2 次（指数退避 1.0 秒）/ 7200 秒 / 500；清理旧元素时按批 `id in [...]` 删除，避免超长表达式 |
 | 字符串长度上限 | `vector_store/schemas.py` → `*_MAX_LENGTH` 常量 | 按 UTF-8 字节计（Milvus VARCHAR 口径）；结构性常量，不开放配置 |
 
-> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`（需要重建时账本状态先写 `syncing`，中途崩溃后下次不会误跳过）。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测（命中后还会用强一致读 `count(*)` 核对集合实际元素数与账本 `element_count`，不一致或集合缺失则强制重建）→ 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再按批清理差集旧行）→ 写账本。账本读操作统一传 `Strong` 一致性。单项目失败只在该项目账本标记失败并继续其它项目。
+> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`（需要重建时账本状态先写 `syncing`，中途崩溃后下次不会误跳过）。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测（命中后还会用强一致读 `count(*)` 核对集合实际元素数与账本 `element_count`，不一致或集合缺失则强制重建）→ 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再按批清理差集旧行）→ 写账本。账本读操作统一传 `Strong` 一致性。单项目失败只在该项目账本标记失败并继续其它项目。同步期间该项目在进程内登记为 active，检索/列举/详情会明确返回「正在同步」错误而不暴露新旧混合行；进程崩溃后启动会从账本 `syncing` 行恢复 active 状态，直到下一次完整同步释放。
 >
 > **新项目注册**：`POST /api/ontology/projects`（管理鉴权，请求体 `{"project_id": "<新项目ID>", "force": false}`）：校验项目 ID（仅允许字母、数字、下划线、连字符；长度 ≤64 字节；规范化集合名不得与已有项目冲突）→ 追加写入 `config.ini [ontology] project_ids` → 刷新进程内共享配置 → 后台同步该项目（复用现有同步锁、账本与集合自动创建）并立即返回注册回执；无需重启，新项目即可被 `/v1/knowledge-bases` 列出、经 `ontology:<新项目ID>` 检索并可通过管理端点查询。重复项目 409；已有同步在执行 409（不写配置）；同步失败项目保留在配置内并在账本标 failed。`config.ini [app] api_keys`（或环境变量 `RAG_API_KEYS`）中带 `knowledge_ids` 白名单的 Key 更新白名单后由配置热加载生效（无需重启）。容器部署需保证 `config.ini` 以可写方式挂载。
 
@@ -149,7 +149,9 @@ rag-servers/
 | 调用方 API Key | `config.ini` → `[app] api_keys`（环境变量 `RAG_API_KEYS` 可覆盖） | JSON 数组，服务端只存 SHA-256 哈希；每把 Key 可限定可访问的项目与每分钟请求上限，格式见 `config.example.ini` |
 | 限流缺省值 | `config.ini` → `[app] search_rate_limit_per_minute` | 每个 Key 每分钟请求上限；0 = 关闭 |
 | 限流窗口 / 桶上限 | `config.ini` → `[app] rate_limit_window_seconds / rate_limit_max_keys` | 默认 60 秒 / 2048 个桶（单进程滑动窗口） |
-| 就绪探测超时 | `config.ini` → `[app] readiness_timeout_seconds` | `/readyz` 检查 Milvus TCP 可达性与轻量 `list_collections` RPC 的超时（秒），默认 1.5 |
+| 就绪探测超时 | `config.ini` → `[app] readiness_timeout_seconds` | `/readyz` 检查 Milvus TCP 可达性、目标本体 database/ledger 集合可加载与向量密钥配置的超时（秒），默认 1.5 |
+| 令牌周期巡检 | `config.ini` → `[app] token_check_interval_seconds` | lifespan 后台任务按间隔复查 JWT 有效期（默认 300 秒）；单次失败只告警不终止服务 |
+| 请求体上限 | `config.ini` → `[app] max_request_body_bytes` | ASGI 中间件按实际接收字节限制请求体（默认 1MB），超限返回 413 统一信封且不调用下游 |
 | 元素列举 limit | `config.ini` → `[app] elements_list_default_limit / elements_list_max_limit` | `GET /api/ontology/elements` 的默认条数与防御上限，默认 50 / 200；关键字/条数/精简字段过滤下推到账本，避免拉取大 payload |
 | 文档与压缩 | `config.ini` → `[app] docs_enabled / gzip_min_size` | 是否公开 `/docs`、`/redoc`、`/openapi.json`（默认公开；生产可关闭，修改后需重启）；HTTP 响应 GZip 最小字节数（默认 1024） |
 | 目录缓存 | `config.ini` → `[app] catalog_cache_ttl_seconds` | `/v1/knowledge-bases` 目录缓存 TTL（秒，默认 5；0 = 禁用） |
@@ -169,6 +171,7 @@ rag-servers/
 | 文件级别 | `config.ini` → `[logger] file_level` | 默认 `DEBUG`（app.log / access.log / audit.log 共用） |
 | 日期目录保留 | `config.ini` → `[logger] retention_days` | 默认 `14` 天；`0` = 永久保留；清理只针对 `YYYY-MM-DD` 目录 |
 | 单文件轮转 | `config.ini` → `[logger] max_file_bytes / backup_count` | 单文件超过上限（默认 50MB）轮转为 `.1/.2...` 备份，保留 `backup_count`（默认 3）个；`max_file_bytes=0` 关闭轮转 |
+| 日志/trace 缓冲 | `config.ini` → `[logger] flush_interval_seconds / trace_buffer_size` | 日志按间隔 flush（默认 1 秒，0=每条立即）；trace 按条数/间隔缓冲（默认 32 条），达到阈值、定时、显式 flush 或退出时落盘 |
 | trace 文件 | `config.ini` → `[retrieval] trace_file` | 基文件；实际写 `<其目录>/YYYY-MM-DD/retrieval_trace.jsonl` |
 
 每日目录内容：
@@ -227,10 +230,10 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 507 项通过、1 项真实 Milvus 集成冒烟默认跳过（`RAG_RUN_MILVUS_INTEGRATION=1` 开启）；覆盖率门槛 75%（当前约 89%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 27 项指标/数据集/工具单测，见 `../eval/README.md`。
+- 测试：`uv run pytest -q` 当前 618 项通过、5 项真实 Milvus 集成回归默认跳过（`RAG_RUN_MILVUS_INTEGRATION=1` 开启；本轮在真实 192.168.1.150 上 5 项通过且无临时集合残留）；覆盖率门槛 75%（当前约 91%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 27 项指标/数据集/工具单测，见 `../eval/README.md`。
 - BM25 第三路：已实现并在生产启用（2026-12-22 迁移：`scripts/migrate_bm25_collections.py` 复制行到 14 字段新集合 `elements_bm25_*`、删除旧 `elements_*`；`config.ini` 的 `collection_prefix = elements_bm25`、`bm25_enabled = true`）。代码缺省 `bm25_enabled=false` 时仍按 13 字段旧规格工作。评估集 v2 实测（生产三路）：Hit@1 0.832→0.924、Hit@5 0.933→0.992，refcode Hit@5 0.615→1.000、code Hit@1 0.538→0.923；报告 `eval/reports/report-20261222-113850.json`。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 阻塞门禁、pre-commit、Dockerfile / compose（含 CPU/内存资源上限），CI 见 `.github/workflows/ci.yml`。
-- 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus TCP 可达 + 轻量 RPC `list_collections` + 向量密钥已配置）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志（access/audit 行含 `caller`）；检索阶段耗时 `rag_retrieval_stage_duration_seconds` / `rag_retrieval_requests_total`、向量请求与缓存事件 `rag_embedding_*`、本体同步 `rag_ontology_sync_*`、平台令牌 `rag_metadata_token_*`。
+- 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus TCP + 目标本体 database/ledger RPC + 向量密钥）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志（access/audit 行含 `caller`）；检索阶段耗时 `rag_retrieval_stage_duration_seconds` / `rag_retrieval_requests_total`、向量请求与缓存事件 `rag_embedding_*`、本体同步 `rag_ontology_sync_*`、平台令牌 `rag_metadata_token_*`。
 - 已知限制：
   - 本体同步的后台线程与互斥锁在进程内，服务固定单 worker；多副本部署前需引入共享锁。
   - 调用方 API Key 与限流状态仍在单个进程内（改 config.ini 后可热加载生效），多副本前需网关层全局限流与共享配置同步。
@@ -291,5 +294,6 @@ uv run cyclonedx-py requirements .tmp-req.txt -o sbom.json
 
 - **项目增减**：新增项目可调 `POST /api/ontology/projects`（写 `[ontology] project_ids` + 刷新进程内共享配置 + 后台同步该项目，无需重启）；也可手动把 ID 追加到 `[ontology] project_ids`（配置热加载生效）后触发同步。项目下线时先从 `project_ids` 移除（热加载生效），再用 `DELETE /api/ontology/projects/{project_id}` 清理它的元素集合与账本行。
 - **容器化**：`rag-servers/Dockerfile` 以非 root 用户运行，`docker-compose.yml` 提供单机部署示例并为容器设置 CPU/内存上限；容器固定 `--workers 1`。`config.ini` 需以可写方式挂载（新项目注册接口要写回 `[ontology] project_ids`）。生产环境建议关闭 `[app] docs_enabled`、前置 TLS 反向代理，并将日志目录接入集中采集。
-- **配置改动**：运行期参数与密钥改 `config.ini` 后由请求入口自动热加载（见「配置热加载」）；改动 `[milvus]` / database / 集合前缀 / 度量 / 维度 / 端口 / `docs_enabled` / `gzip_min_size` 等结构性项需重启，改维度或 schema 需重建集合并重新同步。
+- **配置改动**：运行期参数与密钥改 `config.ini` 后由请求入口自动热加载（见「配置热加载」）；结构性项变化会被拒绝并要求重启，改维度或 schema 需重建集合并重新同步。同步期间项目检索会明确报「正在同步」，不会返回新旧混合行。
+- **日志/trace 可靠性**：日志与 trace 采用可配置缓冲，进程被强杀时最多丢失一个 flush 周期内的缓冲数据；对审计要求严格的部署可将 `flush_interval_seconds=0` 或调小 `trace_buffer_size`。
 - **存储组件部署**：Milvus 的部署与连接参数见 `../References/RAG存储组件部署记录.md`。

@@ -25,6 +25,8 @@ class ArkHttpClient:
     暴露与官方 SDK 一致的调用面 ``client.multimodal_embeddings.create(...)``，
     使 ``EmbeddingClient`` 与测试注入替身无需区分传输实现。使用线程本地
     ``requests.Session`` 复用连接；连接错误/超时/429/5xx 按配置指数退避重试。
+    全部已创建 Session 受锁登记，``close()`` 关闭全部 Session 并清空登记，
+    之后的调用会重新按需创建 Session。
 
     Args:
         base_url: 方舟 API 根地址（不含 /embeddings/multimodal）。
@@ -62,6 +64,9 @@ class ArkHttpClient:
         self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
         # _session_local：线程本地 Session（每线程复用连接，避免跨线程共享）。
         self._session_local = threading.local()
+        # _session_lock / _sessions：保护并登记全部已创建 Session 以支持统一关闭。
+        self._session_lock = threading.Lock()
+        self._sessions: set[requests.Session] = set()
         # multimodal_embeddings：与 SDK 同名的资源入口（create 即 POST 该接口）。
         self.multimodal_embeddings = self
 
@@ -71,11 +76,33 @@ class ArkHttpClient:
         Returns:
             当前线程的 ``requests.Session``。
         """
-        session = getattr(self._session_local, "session", None)
-        if session is None:
-            session = requests.Session()
-            self._session_local.session = session
-        return session
+        with self._session_lock:
+            session = getattr(self._session_local, "session", None)
+            if session is None or session not in self._sessions:
+                session = requests.Session()
+                self._session_local.session = session
+                self._sessions.add(session)
+            return session
+
+    def close(self) -> None:
+        """关闭全部已创建的 Session 并清空登记。
+
+        Returns:
+            None。
+        Raises:
+            RuntimeError: 任一 Session 关闭失败时抛出（全部尝试关闭后汇总）。
+        """
+        with self._session_lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        errors = []
+        for session in sessions:
+            try:
+                session.close()
+            except Exception as exc:
+                errors.append(f"{type(session).__name__}: {exc}")
+        if errors:
+            raise RuntimeError("向量 HTTP Session 关闭失败：" + "; ".join(errors))
 
     def create(
         self,

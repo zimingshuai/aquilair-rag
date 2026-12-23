@@ -39,6 +39,7 @@ from vector_store.ontology_ledger import (
 from ingestion.ontology.metadata_client import MetadataClient
 from ingestion.ontology.model import ModelIndex
 from ingestion.ontology.snapshot_hash import compute_snapshot_hash
+from ingestion.ontology.sync_state import mark_finished, mark_started
 from vector_store.ontology_store import OntologyStore
 from ingestion.ontology.validate import validate_model
 
@@ -217,6 +218,9 @@ class OntologyIndexer:
         failures: dict[str, Exception] = {}
         for project_id in targets:
             sync_started = time.perf_counter()
+            # 同步状态注册：整个 _sync_one（含跳过分支）期间注册为 active，
+            # 任何异常/取消路径都在 finally 释放，检索侧据此拒绝混合数据。
+            mark_started(project_id)
             try:
                 projects[project_id] = self._sync_one(project_id, force)
                 observe_ontology_sync(
@@ -228,6 +232,8 @@ class OntologyIndexer:
                 self.logger.error(
                     "====本体同步项目失败==: 项目 %s，原因 %s", project_id, exc
                 )
+            finally:
+                mark_finished(project_id)
         #   1. 单目标保持既有语义：失败原样抛出（调用方按异常处置）。
         if failures and len(targets) == 1:
             raise next(iter(failures.values()))

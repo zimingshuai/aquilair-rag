@@ -17,6 +17,7 @@ from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  #
 from pymilvus import CollectionSchema, DataType
 from pymilvus.milvus_client.index import IndexParams
 
+from vector_store.filters import escape_expr
 
 
 # ===========一、模块常量==========
@@ -32,6 +33,8 @@ SPARSE_METRIC_TYPE = "IP"
 BM25_METRIC_TYPE = "BM25"
 # SCALAR_INDEX_TYPE：标量过滤字段的倒排索引类型。
 SCALAR_INDEX_TYPE = "INVERTED"
+# MILVUS_READ_CONSISTENCY_LEVEL：读操作统一一致性级别（强一致，写后立即可见）。
+MILVUS_READ_CONSISTENCY_LEVEL = "Strong"
 
 
 # ===========二、规格与异常==========
@@ -333,7 +336,67 @@ def ensure_collection(
         logger.info("====Milvus 集合准备完成==: %s", collection_name)
 
 
-# ===========六、通用集合操作类==========
+# ===========六、强一致分页读取==========
+def query_all_strong(
+    client: Any,
+    collection_name: str,
+    expression: str = "",
+    output_fields: list[str] | None = None,
+    batch_size: int = 1000,
+    cursor_field: str = "id",
+) -> list[dict]:
+    """按主键游标分页强一致读取全部命中行（每次 query 显式 Strong）。
+
+    Args:
+        client: Milvus 客户端或测试替身。
+        collection_name: 目标集合名。
+        expression: Milvus 标量过滤表达式（空串表示不过滤）。
+        output_fields: 返回字段列表；None 表示由服务端默认返回。
+        batch_size: 单页读取条数（来自调用方配置）。
+        cursor_field: 分页游标字段（须为集合主键且支持排序）。
+    Returns:
+        全部命中行列表（按游标字段升序拼接）。
+    Raises:
+        ValueError: batch_size 非正数时抛出。
+        RuntimeError: 返回行缺少游标字段（无法继续安全分页）时抛出。
+        Exception: Milvus 查询失败时透传客户端异常。
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size 必须为正整数，当前为 {batch_size}")
+    # fields：输出字段列表须包含游标字段（调用方未请求时自动补入）。
+    fields = list(output_fields) if output_fields else None
+    if fields is not None and "*" not in fields and cursor_field not in fields:
+        fields.append(cursor_field)
+    rows: list[dict] = []
+    last_cursor: Any = None
+    while True:
+        # page_filter：首页用原表达式，后续页追加严格大于上页末游标的条件。
+        page_filter = expression
+        if last_cursor is not None:
+            clause = f'{cursor_field} > "{escape_expr(last_cursor)}"'
+            page_filter = f"({expression}) and {clause}" if expression else clause
+        batch = client.query(
+            collection_name=collection_name,
+            filter=page_filter,
+            output_fields=fields,
+            limit=batch_size,
+            order_by=[f"{cursor_field}:asc"],
+            consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
+        )
+        if not batch:
+            break
+        last_cursor = batch[-1].get(cursor_field)
+        if last_cursor is None:
+            raise RuntimeError(
+                f"Milvus 集合 {collection_name} 查询结果缺少游标字段 {cursor_field}，无法分页"
+            )
+        rows.extend(batch)
+        if len(batch) < batch_size:
+            break
+    return rows
+
+
+# ===========七、通用集合操作类==========
 class VectorCollection:
     """Milvus 集合的统一行级操作封装（upsert/delete/count/drop 唯一实现）。
 
@@ -418,32 +481,23 @@ class VectorCollection:
         )
 
     def query_ids(self, expression: str, batch_size: int = 1000) -> list[str]:
-        """按过滤表达式拉取全部主键（强一致读，游标分批避免单次结果过大）。
+        """按过滤表达式拉取全部主键（强一致读，主键游标分页避免结果窗口上限）。
 
         Args:
             expression: Milvus 标量过滤表达式。
-            batch_size: 查询迭代器单批条数。
+            batch_size: 单页查询条数（主键游标分页）。
         Returns:
-            命中的主键字符串列表。
+            命中的主键字符串列表（按主键升序）。
         Raises:
-            Exception: Milvus 查询迭代器创建或拉取失败时透传客户端异常。
+            Exception: Milvus 强一致分页查询失败时透传客户端异常。
         """
-        iterator = self._client.query_iterator(
-            collection_name=self.collection_name,
-            batch_size=batch_size,
-            filter=expression,
+        rows = query_all_strong(
+            self._client,
+            self.collection_name,
+            expression=expression,
             output_fields=["id"],
-            consistency_level="Strong",
+            batch_size=batch_size,
         )
-        rows: list[dict] = []
-        try:
-            while True:
-                batch = iterator.next()
-                if not batch:
-                    break
-                rows.extend(batch)
-        finally:
-            iterator.close()
         return [str(row.get("id")) for row in rows]
 
     def count(self) -> int:
@@ -456,7 +510,7 @@ class VectorCollection:
             collection_name=self.collection_name,
             filter="",
             output_fields=["count(*)"],
-            consistency_level="Strong",
+            consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
         )
         return int(rows[0].get("count(*)") or 0) if rows else 0
 
@@ -472,7 +526,7 @@ class VectorCollection:
         return True
 
 
-# ===========七、模块调试入口==========
+# ===========八、模块调试入口==========
 if __name__ == "__main__":
     # spec：用于人工观察底座产物形态的最小集合规格（主键 + 双向量 + 标量字段）。
     spec = CollectionSpec(

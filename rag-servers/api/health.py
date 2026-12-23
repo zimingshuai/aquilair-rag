@@ -1,12 +1,14 @@
 """健康检查与指标端点：存活、依赖就绪与 Prometheus 抓取。
 
 主要 Input：``GET /healthz``、``GET /readyz``、``GET /metrics`` 请求与当前
-配置的 Milvus 地址。
-主要 Output：统一信封的存活/就绪响应；``/readyz`` 报告 Milvus 端口可达性
-与 Embedding 密钥配置；``/metrics`` 输出 Prometheus 文本指标。
+配置的 Milvus 地址、本体 database 与账本集合名。
+主要 Output：统一信封的存活/就绪响应；``/readyz`` 报告 Milvus 端口可达性、
+目标本体 database 的账本集合可加载性与 Embedding 密钥配置；``/metrics`` 输出
+Prometheus 文本指标。
 
-职责边界：就绪检查只做有界 TCP 连通性与配置存在性判断，不调用需要计费
-的向量接口，也不验证存储鉴权；重量级依赖检查由外部拨测补充。
+职责边界：就绪检查只做有界 TCP 连通性、目标本体 database 账本集合存在性
+与加载探测及配置存在性判断，不调用需要计费的向量接口，也不验证存储鉴权；
+重量级依赖检查由外部拨测补充。
 """
 
 import socket
@@ -17,13 +19,19 @@ from fastapi.responses import JSONResponse, Response
 from pymilvus import MilvusClient
 
 from api.envelope import ok
-from base.config import register_reload_callback, shared_config
+from base.config import (
+    register_reload_callback,
+    shared_config,
+    shared_ontology_config,
+)
 from base.create_logger import logger
 from base.metrics import render_metrics
 
 
-# config：应用共享配置实例（就绪检查读取 Milvus 地址、Embedding 密钥与探测超时）。
+# config / ontology_config：共享配置实例（就绪检查读取 Milvus 地址、Embedding
+# 密钥、探测超时以及目标本体 database 与账本集合名）。
 config = shared_config()
+ontology_config = shared_ontology_config()
 # READINESS_TIMEOUT_SECONDS：TCP 连通性探测超时（秒，读取 config.ini
 # [app] readiness_timeout_seconds；热加载时同步刷新）。
 READINESS_TIMEOUT_SECONDS = config.READINESS_TIMEOUT_SECONDS
@@ -56,7 +64,7 @@ def _tcp_reachable(host: str, port: int) -> bool:
     """
     try:
         with socket.create_connection(
-            (host, port), timeout=config.READINESS_TIMEOUT_SECONDS
+            (host, port), timeout=READINESS_TIMEOUT_SECONDS
         ):
             return True
     except OSError:
@@ -64,20 +72,40 @@ def _tcp_reachable(host: str, port: int) -> bool:
 
 
 def _milvus_rpc_reachable() -> bool:
-    """在 TCP 可达基础上做一次轻量 Milvus RPC（list_collections）探测。
+    """探测目标本体 database 的账本集合存在且可加载。
 
     Returns:
-        RPC 正常返回 True；连接、鉴权或超时失败返回 False。
+        目标 database 连接成功、账本集合存在且加载成功返回 True；
+        连接、鉴权、超时、集合缺失或加载异常返回 False。
     """
+    # database_name / ledger_collection：目标本体 database 与共享账本集合名
+    # （均来自共享本体配置，不查默认库、不硬编码集合名）。
+    database_name = ontology_config.DATABASE_NAME
+    ledger_collection = ontology_config.LEDGER_COLLECTION_NAME
     client = None
     try:
         client = MilvusClient(
             uri=f"http://{config.MILVUS_HOST}:{config.MILVUS_PORT}",
-            timeout=config.READINESS_TIMEOUT_SECONDS,
+            db_name=database_name,
+            timeout=READINESS_TIMEOUT_SECONDS,
         )
-        client.list_collections()
+        if not client.has_collection(ledger_collection):
+            logger.warning(
+                "====就绪检查失败==: Milvus 目标库 %s 缺少账本集合 %s",
+                database_name,
+                ledger_collection,
+            )
+            return False
+        client.load_collection(ledger_collection)
         return True
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "====就绪检查失败==: Milvus 目标库 %s 账本集合 %s RPC 异常（%s: %s）",
+            database_name,
+            ledger_collection,
+            type(exc).__name__,
+            str(exc)[:200],
+        )
         return False
     finally:
         if client is not None:
@@ -90,7 +118,7 @@ def _milvus_rpc_reachable() -> bool:
 
 
 def _check_milvus() -> str:
-    """检查 Milvus 端口可达性与轻量 RPC 是否正常。
+    """检查 Milvus 端口可达性与目标本体 database 账本集合是否正常。
 
     Returns:
         ``ok`` 或 ``error``。
@@ -103,7 +131,7 @@ def _check_milvus() -> str:
         return "error"
     if not _milvus_rpc_reachable():
         logger.warning(
-            "====就绪检查失败==: Milvus %s:%s RPC 探测失败",
+            "====就绪检查失败==: Milvus %s:%s 目标库账本探测失败",
             config.MILVUS_HOST,
             config.MILVUS_PORT,
         )

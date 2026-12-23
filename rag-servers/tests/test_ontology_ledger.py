@@ -385,10 +385,13 @@ def test_list_elements_filter_combinations_sort_and_fields(
     )
     assert [row["id"] for row in rows] == expected_ids
     assert all(set(row) == set(ELEMENT_OUTPUT_FIELDS) for row in rows)
-    call = client.query_iterator_calls[-1]
+    call = client.query_calls[-1]
     assert call["filter"] == expected_filter
-    assert call["batch_size"] == 1000
+    assert call["limit"] == 1000
     assert call["output_fields"] == list(ELEMENT_OUTPUT_FIELDS)
+    assert call["consistency_level"] == "Strong"
+    assert call["order_by"] == ["id:asc"]
+    assert client.query_iterator_calls == []
     assert client.load_calls[-1] == element_collection(MOCK_PROJECT_ID)
 
 
@@ -410,9 +413,11 @@ def test_list_elements_escapes_special_characters(tmp_path) -> None:
     )
     rows = ledger.list_elements(project_id, element_type=element_type, include_disabled=True)
     assert [row["id"] for row in rows] == ["special"]
-    assert client.query_iterator_calls[-1]["filter"] == (
+    assert client.query_calls[-1]["filter"] == (
         'model_id == "proj\\"a\\\\b" and element_type == "type\\"x\\\\y"'
     )
+    assert client.query_calls[-1]["consistency_level"] == "Strong"
+    assert client.query_iterator_calls == []
 
 
 def test_get_element_hit_and_miss(tmp_path) -> None:
