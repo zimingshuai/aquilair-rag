@@ -9,8 +9,8 @@
 
 ```
 eval/
-├── config.ini                       # 评估配置：服务地址、top_k、trace 目录、LLM 模型参数（不含密钥）
-├── .env.example                     # 环境变量模板；真实值写 eval/.env（已 gitignore）
+├── config.ini                       # 评估配置（本地文件，已 gitignore）：服务/LLM 参数与密钥
+├── config.example.ini               # 评估配置模板（入库）；复制为 config.ini 并填密钥
 ├── README.md                        # 本文件：评估集设计、运行方式、基线、可观测性怎么看
 ├── METRICS.md                       # 指标说明与判读指南（每个指标的含义/算法/怎么算/好坏怎么判）
 ├── datasets/
@@ -30,11 +30,13 @@ eval/
 └── reports/                         # 评估报告输出目录（gitignore）
 ```
 
-密钥放 `eval/.env`（已写入 `.gitignore`，禁止提交）：
+首次使用复制 `eval/config.example.ini` 为 `eval/config.ini`（已写入 `.gitignore`，禁止提交），在对应段填入密钥（同名环境变量 `EVAL_SERVICE_API_KEY` / `EVAL_LLM_API_KEY` 也可临时覆盖，优先级高于配置文件）：
 
-```
-EVAL_LLM_API_KEY=<火山方舟对话模型 API Key，仅生成评估集用>
-EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEYS 时填 RAG_ADMIN_API_KEY>
+```ini
+[service]
+api_key = <调用被评估检索服务的 Key；未配置 RAG_API_KEYS 时填 RAG_ADMIN_API_KEY>
+[llm]
+api_key = <火山方舟对话模型 API Key，仅生成评估集用>
 ```
 
 ## 评估集设计（v2，131 条）
@@ -131,7 +133,7 @@ EVAL_SERVICE_API_KEY=<调用被评估检索服务的 Key；未配置 RAG_API_KEY
 - `--force`：允许覆盖已存在的目标语料快照 / 评估集 / meta 文件。
 - `--base-url` / `--trace-dir` / `--no-trace` / `--limit` / `--out-dir`：透传给 `run_eval.py`（不传时由 `run_eval.py` 读 `eval/config.ini` 默认值；如评估 9601 生产服务用 `--base-url http://127.0.0.1:9601 --trace-dir ../rag-servers/logs`）。
 
-运行要求：使用 `rag-servers/.venv` 的 python（`export_corpus` 需要 pymilvus）、`eval/.env` 中配置 `EVAL_SERVICE_API_KEY` 与 `EVAL_LLM_API_KEY`、评估服务 9609 已启动（或用 `--base-url` 指向 9601）。
+运行要求：使用 `rag-servers/.venv` 的 python（`export_corpus` 需要 pymilvus）、`eval/config.ini` 中配置 `[service] api_key` 与 `[llm] api_key`、评估服务 9609 已启动（或用 `--base-url` 指向 9601）。
 
 新项目流程：先调用 `POST /api/ontology/projects` 注册并同步该项目（新项目 ID 会写入 `rag-servers/config.ini` 的 `project_ids`），再执行 `eval_project.py --project-id <新项目ID>`。
 
@@ -180,7 +182,7 @@ cd D:\documents\elitesland-workspace\aquilair-rag
 
 评估是独立 CLI，不是服务接口：服务 `/docs`（生产 9601 与评估实例 9609 都是同一套应用）只列出服务自身的 HTTP 接口，评估不进入服务运行时、不暴露 HTTP 接口。部署到服务器后：
 
-- **在服务器上直接跑（推荐）**：把 `eval/` 目录（`datasets/` + `scripts/`）与 `eval/.env`（至少 `EVAL_SERVICE_API_KEY`；只有换题/重生成评估集才需要 `EVAL_LLM_API_KEY`）放到服务器，用 Python 3.10+ 执行（只用标准库，不依赖 rag-servers 的虚拟环境；`export_corpus.py` 例外，需要 pymilvus）：
+- **在服务器上直接跑（推荐）**：把 `eval/` 目录（`datasets/` + `scripts/`）与 `eval/config.ini`（至少填 `[service] api_key`；只有换题/重生成评估集才需要 `[llm] api_key`）放到服务器，用 Python 3.10+ 执行（只用标准库，不依赖 rag-servers 的虚拟环境；`export_corpus.py` 例外，需要 pymilvus）：
   `python eval/scripts/run_eval.py --base-url http://127.0.0.1:9601 --trace-dir <服务日志根目录>`
   `--trace-dir` 指向服务写 trace 的日志根目录（能读到 `YYYY-MM-DD/retrieval_trace.jsonl` 才有分路指标；读不到时只缺分路指标，也可加 `--no-trace`）。注意这会把评估请求的 trace 写进生产当日日志。
   按项目一键重评估（`eval_project.py`）同样适用于物理机：需具备 rag-servers 虚拟环境（pymilvus）、可读的 `rag-servers/config.ini` 与可连的 Milvus 及评估服务。

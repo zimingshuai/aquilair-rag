@@ -11,6 +11,7 @@ get / delete）与测试配置、模型 / 元素夹具。
 """
 
 import copy
+import re
 
 from pymilvus import CollectionSchema
 
@@ -46,6 +47,14 @@ def element_collection(project_id: str = MOCK_PROJECT_ID) -> str:
 
 
 # ===========二、MilvusClient 替身==========
+# _CURSOR_CLAUSE：分页游标条件（末尾 ``<字段> > "<值>"``，可经 and 连接）。
+_CURSOR_CLAUSE = re.compile(r'(?:^|\band\b)\s*([A-Za-z_]\w*)\s*>\s*"((?:\\.|[^"])*)"\s*$')
+
+
+def _unescape_quoted(value: str) -> str:
+    """按表达式转义规则还原双引号字符串字面量。"""
+    return re.sub(r"\\(.)", r"\1", value)
+
 class _FakeQueryIterator:
     """查询迭代器替身：按批返回预置命中行并记录关闭状态。"""
 
@@ -94,6 +103,7 @@ class FakeMilvusClient:
         """初始化空集合表与调用记录。"""
         self.collections: dict[str, dict] = {}
         self.create_calls: list[dict] = []
+        self.has_collection_calls: list[str] = []
         self.load_calls: list[str] = []
         self.upsert_calls: list[dict] = []
         self.query_calls: list[dict] = []
@@ -102,7 +112,8 @@ class FakeMilvusClient:
         self.delete_calls: list[dict] = []
 
     def has_collection(self, collection_name: str, **kwargs) -> bool:
-        """返回集合是否已存在。"""
+        """返回集合是否已存在并记录存在性检查调用。"""
+        self.has_collection_calls.append(collection_name)
         return collection_name in self.collections
 
     def create_collection(
@@ -191,9 +202,12 @@ class FakeMilvusClient:
         output_fields=None,
         ids=None,
         limit=None,
+        offset=None,
+        order_by=None,
+        consistency_level=None,
         **kwargs,
     ) -> list[dict]:
-        """执行标量等值过滤查询并按 limit 截断，记录查询参数。"""
+        """执行标量过滤、排序与 offset/limit 分页查询，记录查询参数。"""
         collection = self._require_loaded(collection_name)
         self.query_calls.append(
             {
@@ -201,9 +215,16 @@ class FakeMilvusClient:
                 "filter": filter,
                 "output_fields": output_fields,
                 "limit": limit,
+                "offset": offset,
+                "order_by": order_by,
+                "consistency_level": consistency_level,
+                "kwargs": kwargs,
             }
         )
         rows = self._filter_rows(collection, filter, ids)
+        rows = self._sort_rows(rows, order_by)
+        if offset:
+            rows = rows[offset:]
         if limit is not None:
             rows = rows[:limit]
         return [_project_row(row, output_fields) for row in rows]
@@ -224,6 +245,7 @@ class FakeMilvusClient:
                 "batch_size": batch_size,
                 "filter": filter,
                 "output_fields": output_fields,
+                "kwargs": kwargs,
             }
         )
         rows = self._filter_rows(collection, filter)
@@ -232,25 +254,49 @@ class FakeMilvusClient:
 
     @staticmethod
     def _filter_rows(collection: dict, expression: str, ids=None) -> list[dict]:
-        """按过滤表达式与可选主键集合筛选集合行（保持写入顺序）。
+        """按过滤表达式（含主键游标范围）与可选主键集合筛选集合行。
 
         Args:
             collection: 替身集合状态 dict（``rows`` 为主键 → 行）。
-            expression: Milvus 标量过滤表达式（空串表示不过滤）。
+            expression: Milvus 标量过滤表达式（空串表示不过滤），支持
+                等值条件 ``and`` 连接与末尾 ``<字段> > "<值>"`` 游标条件。
             ids: 可选主键过滤列表。
         Returns:
-            命中行列表（写入顺序）。
+            命中行列表（写入顺序；游标范围作用于 id 字段）。
         """
+        # cursor_match：末尾主键游标条件（生产分页辅助生成的严格大于子句）。
+        cursor_match = _CURSOR_CLAUSE.search(expression or "")
+        cursor_value = None
+        body = expression or ""
+        if cursor_match:
+            cursor_value = _unescape_quoted(cursor_match.group(2))
+            body = expression[: cursor_match.start()].strip()
+            if body.startswith("(") and body.endswith(")"):
+                body = body[1:-1].strip()
         # conditions：解析出的等值条件（解析器见 milvus_filter_parser）。
-        conditions = parse_filter(expression) if expression else []
+        conditions = parse_filter(body) if body else []
         id_list = None if ids is None else (ids if isinstance(ids, list) else [ids])
         rows = []
         for primary_key, row in collection["rows"].items():
             if id_list is not None and primary_key not in id_list:
                 continue
+            if cursor_value is not None and not str(row.get("id", "")) > cursor_value:
+                continue
             if all(row.get(field) == value for field, value in conditions):
                 rows.append(row)
         return rows
+
+    @staticmethod
+    def _sort_rows(rows: list[dict], order_by) -> list[dict]:
+        """按 ``field:asc|desc`` 列表稳定排序（空列表保持原顺序）。"""
+        result = list(rows)
+        for item in reversed(list(order_by or [])):
+            field, _, direction = str(item).partition(":")
+            result.sort(
+                key=lambda row: row.get(field),
+                reverse=direction.lower() == "desc",
+            )
+        return result
 
     def delete(self, collection_name: str, filter: str = "", **kwargs) -> dict:
         """按过滤表达式删除集合并内匹配行（记录删除参数）。

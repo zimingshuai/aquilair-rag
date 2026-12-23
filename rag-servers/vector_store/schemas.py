@@ -15,6 +15,7 @@
 
 import re
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import DataType, Function, FunctionType
 
 from ingestion.ontology.model import ELEMENT_TYPES as ELEMENT_TYPES

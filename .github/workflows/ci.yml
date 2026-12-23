@@ -4,12 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 真实 Milvus 集成回归只能手动触发，不阻塞 push / PR。
+  workflow_dispatch:
+    inputs:
+      run_milvus_integration:
+        description: "运行真实 Milvus 集成回归（需配置 Secret RAG_CONFIG_INI）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # 按事件类型隔离并发组：push / PR 仍可互相取消，手动 integration 触发不会被 push 取消。
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,9 +43,8 @@ jobs:
         run: uv run pytest -q --cov --cov-report=term-missing --cov-fail-under=75
 
   dependency-audit:
-    # 漏洞库依赖外网可达；先作为非阻塞巡检，基线清理后再改为阻塞门禁。
+    # 依赖漏洞审计为阻塞门禁：发现已知漏洞需处理或记录豁免后再合入。
     runs-on: ubuntu-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: rag-servers
@@ -51,7 +59,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --dev
       - name: Audit dependencies
-        run: uv run pip-audit
+        # orjson 3.13.0（pymilvus 传递依赖）当前无修复版本，跟踪的 4 个漏洞 ID
+        # 在此显式豁免；其余新漏洞仍阻塞门禁，待上游修复后删除豁免参数。
+        run: >-
+          uv run pip-audit
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
 
   docker-build:
     runs-on: ubuntu-latest
@@ -60,3 +75,69 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build runtime image
         run: docker build -t rag-servers:ci ./rag-servers
+
+  integration-milvus:
+    # 手动触发骨架：需要能访问真实 Milvus 的 self-hosted runner（或 VPN），
+    # 并在仓库 Secrets 注入 RAG_CONFIG_INI（真实 config.ini 全文，含 Milvus
+    # 地址、database 名与密钥；切勿提交到仓库）。测试只创建随机 zz_it_* 临时
+    # 集合，不读写现役 elements_bm25_* 与生产 ledger。
+    if: github.event_name == 'workflow_dispatch' && inputs.run_milvus_integration == true
+    runs-on: [self-hosted, linux, milvus]
+    # 集成回归使用独立并发组且不自动取消，避免手动长跑被新触发或 push 打断。
+    concurrency:
+      group: integration-milvus-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: rag-servers
+    # 真实 config 由前序步骤写入 runner 临时目录，并通过 $GITHUB_ENV 注入
+    # RAG_INTEGRATION_CONFIG_FILE；tests/conftest.py 会覆盖 RAG_CONFIG_FILE，
+    # 因此不能依赖它指向真实配置。
+    env:
+      RAG_RUN_MILVUS_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+      - name: Materialize integration config from secrets
+        env:
+          RAG_CONFIG_INI: ${{ secrets.RAG_CONFIG_INI }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RAG_CONFIG_INI" ]; then
+            echo "缺少仓库 Secret RAG_CONFIG_INI（真实 config.ini 内容）" >&2
+            exit 1
+          fi
+          umask 077
+          temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          config_dir="$(mktemp -d "${temp_root}/rag-integration.XXXXXX")"
+          chmod 700 "$config_dir"
+          config_path="$config_dir/config.ini"
+          cleanup_partial() {
+            rm -rf -- "$config_dir"
+          }
+          trap cleanup_partial EXIT
+          : > "$config_path"
+          chmod 600 "$config_path"
+          printf '%s' "$RAG_CONFIG_INI" > "$config_path"
+          echo "RAG_INTEGRATION_CONFIG_DIR=$config_dir" >> "$GITHUB_ENV"
+          echo "RAG_INTEGRATION_CONFIG_FILE=$config_path" >> "$GITHUB_ENV"
+          trap - EXIT
+      - name: Run real Milvus integration regression
+        run: uv run pytest -q tests/integration --no-header --disable-warnings
+      - name: Remove materialized integration config
+        if: always()
+        run: |
+          set +e
+          if [ -n "${RAG_INTEGRATION_CONFIG_DIR:-}" ]; then
+            rm -rf -- "$RAG_INTEGRATION_CONFIG_DIR"
+          fi
+          if [ -n "${RAG_INTEGRATION_CONFIG_FILE:-}" ]; then
+            rm -f -- "$RAG_INTEGRATION_CONFIG_FILE"
+          fi

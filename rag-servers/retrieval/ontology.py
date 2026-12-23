@@ -16,13 +16,21 @@
 （``fusion_normalized``）；编码与向量检索失败原样抛出。
 """
 
+import threading
+
 from base.create_logger import logger
-from retrieval.hybrid_search import normalize_scores
-from retrieval.service import MAX_TOP_K, SCORE_SOURCE_FUSION, RetrievalService, RetrievalTarget
+from retrieval.ontology_scoring import score_and_build
+from retrieval.service import RetrievalService, RetrievalTarget
 from retrieval.service import retrieval_service as retrieval_service_instance
-from retrieval.trace import current_trace, finish_trace, start_trace
+from retrieval.trace import finish_trace, start_trace
+from ingestion.ontology.sync_state import is_active as is_sync_active
 from retrieval.validation import normalize_element_types, validate_project_id
-from base.config import OntologyConfig, shared_ontology_config
+from base.config import (
+    OntologyConfig,
+    register_reload_callback,
+    shared_config,
+    shared_ontology_config,
+)
 from vector_store.ontology_store import OntologyStore
 from vector_store.embedding_client import EmbeddingClient
 from vector_store.filters import escape_expr, json_list
@@ -31,8 +39,29 @@ from vector_store.schemas import BM25_SPARSE_FIELD, ONTOLOGY_OUTPUT_FIELDS
 
 
 # ===========一、编排常量==========
-# LOG_QUERY_PREVIEW_CHARS：检索完成日志中查询预览的最大字符数（超长截断）。
-LOG_QUERY_PREVIEW_CHARS = 30
+# _app_config：应用共享配置（日志预览、查询上限等运行期配置取值）。
+_app_config = shared_config()
+# MAX_TOP_K：单次返回条数防御上限快照（热加载时同步更新）。
+MAX_TOP_K = _app_config.MAX_TOP_K
+# LOG_QUERY_PREVIEW_CHARS：检索完成日志中查询预览的最大字符数（读取 config.ini
+# [logger] query_preview_chars，超长截断；热加载时同步更新）。
+LOG_QUERY_PREVIEW_CHARS = _app_config.QUERY_PREVIEW_CHARS
+
+
+def _apply_ontology_retrieval_config(conf) -> None:
+    """配置热加载后刷新检索上限与日志预览长度快照。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global MAX_TOP_K, LOG_QUERY_PREVIEW_CHARS
+    MAX_TOP_K = conf.MAX_TOP_K
+    LOG_QUERY_PREVIEW_CHARS = conf.QUERY_PREVIEW_CHARS
+
+
+register_reload_callback(_apply_ontology_retrieval_config)
 
 
 # ===========二、检索编排==========
@@ -82,6 +111,8 @@ class OntologyRetriever:
         self.ledger = ledger or OntologyLedger()
         # _collection_ready：集合初始化标记（本进程只执行一次）。
         self._collection_ready = False
+        # _ensure_lock：并发检索首次集合初始化互斥锁（避免重复建表校验）。
+        self._ensure_lock = threading.Lock()
 
     @property
     def project_ids(self) -> tuple[str, ...]:
@@ -130,7 +161,12 @@ class OntologyRetriever:
         if query is None or not str(query).strip():
             raise ValueError("查询不可为空（去空白后为空串）")
         trimmed_query = str(query).strip()
+        if len(trimmed_query) > _app_config.MAX_QUERY_CHARS:
+            raise ValueError(
+                f"查询长度超过上限 {_app_config.MAX_QUERY_CHARS} 字符"
+            )
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         if element_types is not None:
             invalid_types = [
                 t for t in element_types if t not in self.config.INDEXED_ELEMENT_TYPES
@@ -171,7 +207,7 @@ class OntologyRetriever:
         records = self._score_and_build(hits, final_k, score_threshold)
         self.logger.info(
             "====本体检索完成==: query=%s, 召回 %s → 返回 %s 条",
-            trimmed_query[:LOG_QUERY_PREVIEW_CHARS],
+            trimmed_query[: _app_config.QUERY_PREVIEW_CHARS],
             len(hits),
             len(records),
         )
@@ -208,6 +244,7 @@ class OntologyRetriever:
                 f"{list(self.config.INDEXED_ELEMENT_TYPES)}"
             )
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         if limit is not None and (
             not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
         ):
@@ -259,6 +296,7 @@ class OntologyRetriever:
         if ref_code is None or not str(ref_code).strip():
             raise ValueError("ref_code 不可为空（去空白后为空串）")
         self._check_project_id(project_id)
+        self._check_not_syncing(project_id)
         self._ensure_collection()
         return self.ledger.get_element(project_id, str(ref_code).strip())
 
@@ -277,6 +315,27 @@ class OntologyRetriever:
             raise ValueError(
                 f"project_id={project_id!r} 不在本体配置项目内，可选：{self.project_ids}"
             )
+
+    def _check_not_syncing(self, project_id: str | None) -> None:
+        """同步中的项目拒绝检索（避免暴露新旧混合行）。
+
+        Args:
+            project_id: 目标项目 ID；None 表示全部配置项目（需逐个检查）。
+        Returns:
+            None。
+        Raises:
+            RuntimeError: 任一目标项目正在同步时抛出（消息含项目 ID）。
+        """
+        # target_ids：本次检索实际会访问的项目列表（None = 全部配置项目）。
+        target_ids = (
+            [project_id] if project_id is not None else list(self.project_ids)
+        )
+        for target_id in target_ids:
+            if is_sync_active(target_id):
+                raise RuntimeError(
+                    f"本体项目 {target_id} 正在同步/上次同步失败待重建，"
+                    "暂不可检索，请等待同步完成后重试"
+                )
 
     @staticmethod
     def _build_store(config: OntologyConfig) -> OntologyStore:
@@ -299,9 +358,12 @@ class OntologyRetriever:
         """
         if self._collection_ready:
             return
-        for project_id in self.project_ids:
-            self.store.ensure_collection(project_id)
-        self._collection_ready = True
+        with self._ensure_lock:
+            if self._collection_ready:
+                return
+            for project_id in self.project_ids:
+                self.store.ensure_collection(project_id)
+            self._collection_ready = True
 
     def _build_expr(
         self,
@@ -331,7 +393,7 @@ class OntologyRetriever:
         top_k: int,
         score_threshold: float | None,
     ) -> list[dict]:
-        """按归一化融合分排序并组装最终 records。
+        """按归一化融合分排序并组装最终 records（委托 ontology_scoring）。
 
         Args:
             hits: 混合检索命中列表（入库类型 parent_id 均为自身，无分组语义）。
@@ -340,66 +402,7 @@ class OntologyRetriever:
         Returns:
             records 列表；``score_source`` 恒为 ``fusion_normalized``。
         """
-        if not hits:
-            trace = current_trace()
-            if trace is not None:
-                trace.add_stage(
-                    "final",
-                    top_k=top_k,
-                    threshold=score_threshold,
-                    returned=0,
-                    kept=[],
-                    dropped_threshold=[],
-                    dropped_top_k=[],
-                )
-            self.logger.warning("====本体检索没有命中任何元素，返回空结果==")
-            return []
-        scores = normalize_scores([float(hit.get("score") or 0.0) for hit in hits])
-        paired = sorted(zip(hits, scores), key=lambda pair: pair[1], reverse=True)
-        records = []
-        trace = current_trace()
-        kept: list[dict] = []
-        dropped_threshold: list[dict] = []
-        dropped_top_k: list[dict] = []
-        for hit, score in paired:
-            if len(records) >= top_k:
-                dropped_top_k.append(
-                    {"element_id": hit.get("id"), "score": round(score, 4)}
-                )
-                continue
-            # 逐条过滤（不 break）：低分候选跳过后仍继续看后续候选。
-            if score_threshold is not None and score < score_threshold:
-                dropped_threshold.append(
-                    {"element_id": hit.get("id"), "score": round(score, 4)}
-                )
-                continue
-            kept.append({"element_id": hit.get("id"), "score": round(score, 4)})
-            entity = hit.get("entity") or {}
-            records.append(
-                {
-                    "element_id": hit.get("id"),
-                    "model_id": entity.get("model_id", ""),
-                    "element_type": entity.get("element_type", ""),
-                    "ref_code": entity.get("ref_code", ""),
-                    "name": entity.get("name", ""),
-                    "enabled": entity.get("enabled", False),
-                    "parent_id": entity.get("parent_id", ""),
-                    "score": round(score, 4),
-                    "score_source": SCORE_SOURCE_FUSION,
-                    "payload": entity.get("payload") or {},
-                }
-            )
-        if trace is not None:
-            trace.add_stage(
-                "final",
-                top_k=top_k,
-                threshold=score_threshold,
-                returned=len(records),
-                kept=kept,
-                dropped_threshold=dropped_threshold,
-                dropped_top_k=dropped_top_k,
-            )
-        return records
+        return score_and_build(hits, top_k, score_threshold, logger=self.logger)
 
 
 # ===========三、本体检索共享服务==========
@@ -408,10 +411,12 @@ ontology_config = shared_ontology_config()
 # _ontology_retriever：懒构造的本体检索器缓存——import 期不构造、不连接任何
 # 服务，首次经 _get_ontology_retriever 构建后进程内复用。
 _ontology_retriever = None
+# _ontology_retriever_lock：检索器单例首次构造的互斥锁（双重检查锁，避免并发重复构造）。
+_ontology_retriever_lock = threading.Lock()
 
 
 def _get_ontology_retriever():
-    """取本体检索器单例（首次调用构造并缓存，懒就绪）。
+    """取本体检索器单例（双重检查锁，首次调用构造并缓存，懒就绪）。
 
     测试通过替换本函数注入替身（不触碰真实 Milvus/本体平台）。
 
@@ -420,7 +425,9 @@ def _get_ontology_retriever():
     """
     global _ontology_retriever
     if _ontology_retriever is None:
-        _ontology_retriever = OntologyRetriever(ontology_config)
+        with _ontology_retriever_lock:
+            if _ontology_retriever is None:
+                _ontology_retriever = OntologyRetriever(ontology_config)
     return _ontology_retriever
 
 
@@ -451,12 +458,16 @@ def search_ontology(
     """
     if not query or not query.strip():
         raise ValueError("query 不能为空")
+    if len(str(query).strip()) > _app_config.MAX_QUERY_CHARS:
+        raise ValueError(
+            f"查询长度超过上限 {_app_config.MAX_QUERY_CHARS} 字符"
+        )
     element_types = normalize_element_types(
         element_type, ontology_config.INDEXED_ELEMENT_TYPES
     )
     validate_project_id(project_id, ontology_config.PROJECT_IDS)
     resolved_top_k = ontology_config.RETRIEVAL_K if top_k is None else int(top_k)
-    final_top_k = min(max(resolved_top_k, 1), MAX_TOP_K)
+    final_top_k = min(max(resolved_top_k, 1), _app_config.MAX_TOP_K)
     threshold = min(max(float(score_threshold or 0.0), 0.0), 1.0)
     trace = start_trace(
         query,

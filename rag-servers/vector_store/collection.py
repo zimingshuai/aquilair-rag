@@ -11,11 +11,13 @@
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import CollectionSchema, DataType
 from pymilvus.milvus_client.index import IndexParams
 
+from vector_store.filters import escape_expr
 
 
 # ===========一、模块常量==========
@@ -31,6 +33,8 @@ SPARSE_METRIC_TYPE = "IP"
 BM25_METRIC_TYPE = "BM25"
 # SCALAR_INDEX_TYPE：标量过滤字段的倒排索引类型。
 SCALAR_INDEX_TYPE = "INVERTED"
+# MILVUS_READ_CONSISTENCY_LEVEL：读操作统一一致性级别（强一致，写后立即可见）。
+MILVUS_READ_CONSISTENCY_LEVEL = "Strong"
 
 
 # ===========二、规格与异常==========
@@ -107,22 +111,16 @@ def build_index_params(spec: CollectionSpec) -> IndexParams:
     # index_params：稠密 AUTOINDEX + 稀疏倒排 + 规格声明的标量 INVERTED。
     index_params = IndexParams()
     index_params.add_index(
-        field_name="dense_vector",
-        index_type=DENSE_INDEX_TYPE,
-        metric_type=spec.metric_type,
+        field_name="dense_vector", index_type=DENSE_INDEX_TYPE, metric_type=spec.metric_type
     )
     index_params.add_index(
-        field_name="sparse_vector",
-        index_type=SPARSE_INDEX_TYPE,
-        metric_type=SPARSE_METRIC_TYPE,
+        field_name="sparse_vector", index_type=SPARSE_INDEX_TYPE, metric_type=SPARSE_METRIC_TYPE
     )
     for field_name in spec.scalar_index_fields:
         index_params.add_index(field_name=field_name, index_type=SCALAR_INDEX_TYPE)
     # 规格声明的额外向量索引（如 BM25 稀疏字段）：索引类型与度量由规格给出。
     for field_name, index_type, metric_type in spec.extra_vector_indexes:
-        index_params.add_index(
-            field_name=field_name, index_type=index_type, metric_type=metric_type
-        )
+        index_params.add_index(field_name=field_name, index_type=index_type, metric_type=metric_type)
     return index_params
 
 
@@ -191,9 +189,7 @@ def _describe_field_index(
     """取指定集合中指定字段的索引详情（该字段无索引时返回 None）。"""
     # index_names：该字段的索引名列表（同一字段至多一个索引）。
     index_names = client.list_indexes(collection_name, field_name=field_name)
-    if not index_names:
-        return None
-    return client.describe_index(collection_name, index_names[0])
+    return client.describe_index(collection_name, index_names[0]) if index_names else None
 
 
 def check_indexes(
@@ -221,9 +217,7 @@ def check_indexes(
         if logger is not None:
             logger.info(
                 "====Milvus 集合索引补建完成==: %s（%s/%s）",
-                collection_name,
-                DENSE_INDEX_TYPE,
-                spec.metric_type,
+                collection_name, DENSE_INDEX_TYPE, spec.metric_type,
             )
         return
     #   2. 稠密索引：必须存在且类型/度量与规格一致，否则拒绝服务。
@@ -232,10 +226,9 @@ def check_indexes(
         raise CollectionIndexMismatchError(
             f"Milvus 集合 {collection_name} 缺少 dense_vector 索引；请删除集合重建"
         )
-    if (
-        dense_info.get("index_type") != DENSE_INDEX_TYPE
-        or dense_info.get("metric_type") != spec.metric_type
-    ):
+    if dense_info.get("index_type") != DENSE_INDEX_TYPE or dense_info.get(
+        "metric_type"
+    ) != spec.metric_type:
         raise CollectionIndexMismatchError(
             f"Milvus 集合 {collection_name} 稠密索引与配置不一致："
             f"现存 {dense_info.get('index_type')}/{dense_info.get('metric_type')}，"
@@ -253,10 +246,9 @@ def check_indexes(
             raise CollectionIndexMismatchError(
                 f"Milvus 集合 {collection_name} 缺少 {field_name} 索引；请删除集合重建"
             )
-        if (
-            extra_info.get("index_type") != index_type
-            or extra_info.get("metric_type") != metric_type
-        ):
+        if extra_info.get("index_type") != index_type or extra_info.get(
+            "metric_type"
+        ) != metric_type:
             raise CollectionIndexMismatchError(
                 f"Milvus 集合 {collection_name} 的 {field_name} 索引与定义不一致："
                 f"现存 {extra_info.get('index_type')}/{extra_info.get('metric_type')}，"
@@ -332,7 +324,86 @@ def ensure_collection(
         logger.info("====Milvus 集合准备完成==: %s", collection_name)
 
 
-# ===========六、通用集合操作类==========
+# ===========六、强一致分页读取==========
+def query_all_strong(
+    client: Any,
+    collection_name: str,
+    expression: str = "",
+    output_fields: list[str] | None = None,
+    batch_size: int = 1000,
+    cursor_field: str = "id",
+    limit: int | None = None,
+    predicate: Callable[[dict], bool] | None = None,
+) -> list[dict]:
+    """按主键游标分页强一致读取命中行（可选谓词过滤与条数上限）。
+
+    Args:
+        client: Milvus 客户端或测试替身。
+        collection_name: 目标集合名。
+        expression: Milvus 标量过滤表达式（空串表示不过滤）。
+        output_fields: 返回字段列表；None 表示由服务端默认返回。
+        batch_size: 单页读取条数（来自调用方配置）。
+        cursor_field: 分页游标字段（须为集合主键且支持排序）。
+        limit: 可选返回条数上限；None 表示不限制，非正整数时抛错。
+        predicate: 可选行过滤谓词 ``Callable[[dict], bool]``，在入库前过滤，
+            达到 limit 后立即停止后续分页查询。
+    Returns:
+        命中行列表（按游标字段升序、至多 limit 条）。
+    Raises:
+        ValueError: batch_size 非正数或 limit 非正整数时抛出。
+        TypeError: predicate 非 None 且不可调用时抛出。
+        RuntimeError: 返回行缺少游标字段（无法继续安全分页）时抛出。
+        Exception: Milvus 查询失败时透传客户端异常。
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size 必须为正整数，当前为 {batch_size}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise ValueError(f"limit 必须为正整数或 None，当前为 {limit}")
+    if predicate is not None and not callable(predicate):
+        raise TypeError("predicate 必须为可调用对象")
+    # fields：输出字段列表须包含游标字段（调用方未请求时自动补入）。
+    fields = list(output_fields) if output_fields else None
+    if fields is not None and "*" not in fields and cursor_field not in fields:
+        fields.append(cursor_field)
+    rows: list[dict] = []
+    last_cursor: Any = None
+    while True:
+        # page_filter：首页用原表达式，后续页追加严格大于上页末游标的条件。
+        page_filter = expression
+        if last_cursor is not None:
+            clause = f'{cursor_field} > "{escape_expr(last_cursor)}"'
+            page_filter = f"({expression}) and {clause}" if expression else clause
+                # query_limit：有 predicate 时先整页取数再过滤；否则按剩余条数收窄单页查询。
+        query_limit = batch_size if predicate is not None or limit is None else min(
+            batch_size, limit - len(rows)
+        )
+        batch = client.query(
+            collection_name=collection_name,
+            filter=page_filter,
+            output_fields=fields,
+            limit=query_limit,
+            order_by=[f"{cursor_field}:asc"],
+            consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
+        )
+        if not batch:
+            break
+        last_cursor = batch[-1].get(cursor_field)
+        if last_cursor is None:
+            raise RuntimeError(
+                f"Milvus 集合 {collection_name} 查询结果缺少游标字段 {cursor_field}，无法分页"
+            )
+        for row in batch:
+            if predicate is not None and not predicate(row):
+                continue
+            rows.append(row)
+            if limit is not None and len(rows) >= limit:
+                return rows
+        if len(batch) < query_limit:
+            break
+    return rows
+
+
+# ===========七、通用集合操作类==========
 class VectorCollection:
     """Milvus 集合的统一行级操作封装（upsert/delete/count/drop 唯一实现）。
 
@@ -412,12 +483,30 @@ class VectorCollection:
         Returns:
             None。
         """
-        self._client.delete(
-            collection_name=self.collection_name, filter=expression
+        self._client.delete(collection_name=self.collection_name, filter=expression)
+
+    def query_ids(self, expression: str, batch_size: int = 1000) -> list[str]:
+        """按过滤表达式拉取全部主键（强一致读，主键游标分页避免结果窗口上限）。
+
+        Args:
+            expression: Milvus 标量过滤表达式。
+            batch_size: 单页查询条数（主键游标分页）。
+        Returns:
+            命中的主键字符串列表（按主键升序）。
+        Raises:
+            Exception: Milvus 强一致分页查询失败时透传客户端异常。
+        """
+        rows = query_all_strong(
+            self._client,
+            self.collection_name,
+            expression=expression,
+            output_fields=["id"],
+            batch_size=batch_size,
         )
+        return [str(row.get("id")) for row in rows]
 
     def count(self) -> int:
-        """统计集合实体数量（服务端 count(*)）。
+        """统计集合实体数量（服务端 count(*)，强一致读）。
 
         Returns:
             集合实体总数。
@@ -426,6 +515,7 @@ class VectorCollection:
             collection_name=self.collection_name,
             filter="",
             output_fields=["count(*)"],
+            consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
         )
         return int(rows[0].get("count(*)") or 0) if rows else 0
 
@@ -441,7 +531,7 @@ class VectorCollection:
         return True
 
 
-# ===========七、模块调试入口==========
+# ===========八、模块调试入口==========
 if __name__ == "__main__":
     # spec：用于人工观察底座产物形态的最小集合规格（主键 + 双向量 + 标量字段）。
     spec = CollectionSpec(

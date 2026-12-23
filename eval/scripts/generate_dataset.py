@@ -1,7 +1,7 @@
 """用 LLM 生成本体知识库检索评估集（独立于 rag-servers 运行时，仅依赖标准库）。
 
-主要 Input：语料快照 ``eval/datasets/corpus.v1.json``、``eval/config.ini`` 的
-``[llm]`` 配置与 ``eval/.env``（或环境变量）中的 ``EVAL_LLM_API_KEY``。
+主要 Input：语料快照 ``eval/datasets/corpus.v1.json`` 与 ``eval/config.ini``
+的 ``[llm]`` 配置（含 ``api_key``，环境变量 ``EVAL_LLM_API_KEY`` 可覆盖）。
 主要 Output：``eval/datasets/ontology_queries.v2.jsonl``（评估集）与
 ``eval/datasets/ontology_queries.v2.meta.json``（生成元信息）。
 
@@ -37,7 +37,6 @@ EVAL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = EVAL_DIR / "config.ini"
 DEFAULT_DATASETS_DIR = EVAL_DIR / "datasets"
 DEFAULT_CORPUS = DEFAULT_DATASETS_DIR / "corpus.v1.json"
-DEFAULT_ENV = EVAL_DIR / ".env"
 # PROMPT_VERSION：提示词版本（写入 meta，便于评估集迭代追溯）。
 PROMPT_VERSION = "v1"
 # DEFAULT_SEED：抽样随机种子（固定种子保证元素抽样可复现）。
@@ -103,18 +102,6 @@ ELEMENT_TYPES = ("rule", "action", "function")
 
 
 # ===========二、基础工具==========
-def load_dotenv(path: Path) -> None:
-    """读取简单 KEY=VALUE 格式的 .env 并注入未设置的环境变量。"""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip())
-
-
 def load_corpus(path: Path) -> dict:
     """读取语料快照并返回项目 → 元素索引（含按 ref_code 的查找表）。"""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -193,12 +180,13 @@ def compact_element(element: dict) -> dict:
 class LLMClient:
     """极简火山方舟 OpenAI 兼容对话客户端（标准库 urllib，仅生成评估集用）。"""
 
-    def __init__(self, config: configparser.ConfigParser, api_key: str) -> None:
+    def __init__(self, config: configparser.ConfigParser, api_key: str = "") -> None:
         """保存接口地址、模型、超时、采样参数与密钥。
 
         Args:
             config: 已解析的 eval/config.ini（读取 [llm] 段）。
-            api_key: 火山方舟 API Key（不从命令行/日志回显）。
+            api_key: 火山方舟 API Key；为空时回退环境变量 EVAL_LLM_API_KEY、
+                再回退配置 [llm] api_key（不从命令行/日志回显）。
         Returns:
             None。
         """
@@ -208,9 +196,15 @@ class LLMClient:
         self.temperature = config.getfloat("llm", "temperature", fallback=0.3)
         self.max_tokens = config.getint("llm", "max_tokens", fallback=4096)
         self.thinking = config.get("llm", "thinking", fallback="disabled").strip()
+        api_key = (
+            api_key
+            or os.environ.get("EVAL_LLM_API_KEY", "").strip()
+            or config.get("llm", "api_key", fallback="").strip()
+        )
         if not api_key:
             raise RuntimeError(
-                "未配置 EVAL_LLM_API_KEY（写入 eval/.env 或设置环境变量）"
+                "未配置 LLM API Key（写入 eval/config.ini [llm] api_key，"
+                "或设置环境变量 EVAL_LLM_API_KEY）"
             )
         self.api_key = api_key
         # usage：累计 token 用量（写入 meta，便于成本核对）。
@@ -1037,7 +1031,6 @@ def main() -> None:
     )
     args = parser.parse_args()
     config_path = Path(args.config)
-    load_dotenv(DEFAULT_ENV)
     corpus = load_corpus(Path(args.corpus))
     out_path = (
         Path(args.out)
@@ -1065,7 +1058,7 @@ def main() -> None:
         raise SystemExit(f"生成评估集失败：{exc}") from None
     config = configparser.ConfigParser()
     config.read(config_path, encoding="utf-8")
-    client = LLMClient(config, os.environ.get("EVAL_LLM_API_KEY", ""))
+    client = LLMClient(config)
     print(f"开始生成评估集（LLM 模型：{client.model}）...")
     try:
         records = build_dataset(corpus, client, args.seed, project_ids=selected_projects)

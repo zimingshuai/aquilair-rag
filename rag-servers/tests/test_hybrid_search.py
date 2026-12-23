@@ -9,7 +9,11 @@
 
 from pymilvus import RRFRanker, WeightedRanker
 
-from vector_store.collection import BM25_METRIC_TYPE, SPARSE_METRIC_TYPE
+from vector_store.collection import (
+    BM25_METRIC_TYPE,
+    MILVUS_READ_CONSISTENCY_LEVEL,
+    SPARSE_METRIC_TYPE,
+)
 
 from retrieval.hybrid_search import (
     collect_path_hits,
@@ -87,6 +91,7 @@ def test_hybrid_search_builds_two_requests_and_parses_hits() -> None:
     )
     assert kwargs["collection_name"] == "elements_demo"
     assert kwargs["output_fields"] == ["name", "ref_code"]
+    assert kwargs["consistency_level"] == MILVUS_READ_CONSISTENCY_LEVEL == "Strong"
     assert isinstance(kwargs["ranker"], RRFRanker)
     assert hits == [
         {"id": "e1", "score": 0.032, "entity": {"name": "规则一"}},
@@ -153,6 +158,10 @@ def test_collect_path_hits_searches_both_paths_and_parses_scores() -> None:
     assert client.calls[1]["search_params"] == {"metric_type": SPARSE_METRIC_TYPE}
     assert all(call["limit"] == 9 for call in client.calls)
     assert all(call["filter"] == 'model_id == "proj-a"' for call in client.calls)
+    assert all(
+        call["consistency_level"] == MILVUS_READ_CONSISTENCY_LEVEL == "Strong"
+        for call in client.calls
+    )
     assert all(call["data"] == [[0.1, 0.2]] for call in client.calls[:1])
     assert all(call["data"] == [{1: 0.5}] for call in client.calls[1:])
     assert paths == {
@@ -255,6 +264,10 @@ def test_collect_path_hits_includes_bm25_path() -> None:
     )
     assert set(paths) == {"dense", "sparse", "bm25"}
     bm25_call = client.calls[-1]
+    assert all(
+        call["consistency_level"] == MILVUS_READ_CONSISTENCY_LEVEL
+        for call in client.calls
+    )
     assert bm25_call["anns_field"] == "bm25_sparse"
     assert bm25_call["search_params"] == {"metric_type": BM25_METRIC_TYPE}
     assert bm25_call["data"] == ["库存金额"]

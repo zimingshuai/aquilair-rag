@@ -1,8 +1,8 @@
 """按项目一键评估：导出语料快照 → 生成单项目评估集 → 跑评估 → 输出报告。
 
 主要 Input：命令行参数（目标项目 ID、可选版本/种子/配置文件路径与透传给
-run_eval 的参数）、``rag-servers/config.ini``、``eval/config.ini``、
-``eval/.env``（``EVAL_LLM_API_KEY`` / ``EVAL_SERVICE_API_KEY``）以及 Milvus
+run_eval 的参数）、``rag-servers/config.ini``、``eval/config.ini``（含
+``[service] api_key`` / ``[llm] api_key``，环境变量可覆盖）以及 Milvus
 中已同步的本体元素集合。
 主要 Output：``eval/datasets/corpus.v<版本>.json``（全量配置项目语料快照）、
 ``eval/datasets/ontology_queries.v<版本>.jsonl`` 与
@@ -12,7 +12,6 @@ run_eval 的参数）、``rag-servers/config.ini``、``eval/config.ini``、
 
 import argparse
 import configparser
-import os
 import re
 import subprocess
 import sys
@@ -28,7 +27,6 @@ import generate_dataset
 RAG_SERVERS_DIR = (EVAL_DIR / ".." / "rag-servers").resolve()
 DEFAULT_SERVICE_CONFIG = RAG_SERVERS_DIR / "config.ini"
 DEFAULT_EVAL_CONFIG = EVAL_DIR / "config.ini"
-DEFAULT_ENV = EVAL_DIR / ".env"
 DATASETS_DIR = EVAL_DIR / "datasets"
 DEFAULT_REPORTS_DIR = EVAL_DIR / "reports"
 # VERSION_FILE_PATTERNS：参与版本号扫描的既有产物文件名模式。
@@ -183,14 +181,12 @@ def generate_artifacts(
     Returns:
         生成的评估集记录列表。
     Raises:
-        RuntimeError: 缺少 ``EVAL_LLM_API_KEY`` 时由 LLMClient 抛出。
+        RuntimeError: 缺少 LLM API Key（``eval/config.ini [llm] api_key`` /
+            ``EVAL_LLM_API_KEY``）时由 LLMClient 抛出。
     """
-    generate_dataset.load_dotenv(DEFAULT_ENV)
     config = configparser.ConfigParser()
     config.read(str(eval_config_path), encoding="utf-8")
-    client = generate_dataset.LLMClient(
-        config, os.environ.get("EVAL_LLM_API_KEY", "")
-    )
+    client = generate_dataset.LLMClient(config)
     corpus = generate_dataset.load_corpus(corpus_path)
     records = generate_dataset.build_dataset(
         corpus, client, seed, project_ids=selected

@@ -5,6 +5,8 @@
 项目集合名派生的验证结果。
 """
 
+import threading
+
 from ontology_store_fakes import (
     STORE_COLLECTION,
     STORE_PROJECT_ID,
@@ -51,14 +53,26 @@ def test_delete_by_model_builds_escaped_expression() -> None:
 
 
 def test_delete_stale_keeps_new_ids_and_escapes_project() -> None:
-    """验证清理旧行表达式保留新主键、无新主键时删除项目全部旧行。"""
+    """验证清理旧行按差集分批删除、无新主键时删除项目全部旧行。"""
     store, fake_client = _patch_env(
         exists=True, index_details=_consistent_index_details()
     )
+    fake_client.query_rows = [{"id": "id-a"}, {"id": "id-old"}]
+    # recorded_queries：记录 query 的全部关键字参数（替身只保存精简字段）。
+    recorded_queries: list[dict] = []
+    original_query = fake_client.query
+
+    def _recording_query(**kwargs):
+        recorded_queries.append(kwargs)
+        return original_query(**kwargs)
+
+    fake_client.query = _recording_query
     store.delete_stale("proj-1", ["id-a", "id-b"])
-    assert fake_client.deleted[-1] == (
-        'model_id == "proj-1" and id not in ["id-a", "id-b"]'
-    )
+    assert fake_client.deleted[-1] == 'model_id == "proj-1" and id in ["id-old"]'
+    assert fake_client.query_iterator_calls == []
+    assert recorded_queries[-1]["consistency_level"] == "Strong"
+    assert recorded_queries[-1]["limit"] == 500
+    assert recorded_queries[-1]["order_by"] == ["id:asc"]
     store.delete_stale('proj"quote', [])
     assert fake_client.deleted[-1] == 'model_id == "proj\\"quote"'
 
@@ -98,3 +112,68 @@ def test_collection_name_for_derives_project_collection_name() -> None:
     """
     store, _ = _patch_env(exists=True, index_details=_consistent_index_details())
     assert store.collection_name_for(STORE_PROJECT_ID) == STORE_COLLECTION
+
+
+# ===========三、集合删除与缓存清理==========
+def test_drop_collection_clears_cached_collection_and_is_idempotent() -> None:
+    """验证删除集合后清理项目缓存，重复删除返回 False（幂等语义不变）。
+
+    Returns:
+        None；缓存残留或幂等返回值不符即失败。
+    """
+    store, fake_client = _patch_env(exists=True, index_details=_consistent_index_details())
+    store.ensure_collection(STORE_PROJECT_ID)
+    assert STORE_PROJECT_ID in store._collections
+    assert store.drop_collection(STORE_PROJECT_ID) is True
+    assert STORE_PROJECT_ID not in store._collections
+    assert fake_client.dropped == [STORE_COLLECTION]
+    assert store.drop_collection(STORE_PROJECT_ID) is False
+
+
+def test_drop_collection_clears_cache_while_holding_collections_lock() -> None:
+    """验证删除集合后的缓存清理受 _collections_lock 保护（并发串行）。
+
+    Returns:
+        None；未等待锁或未在锁内清理缓存即失败。
+    """
+
+    class _GatedLock:
+        """门控锁替身：进入后置位 entered 并阻塞到 release，用于观测临界区。"""
+
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def __enter__(self):
+            self._inner.acquire()
+            self.entered.set()
+            self.release.wait(timeout=5)
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._inner.release()
+            return False
+
+    store, _ = _patch_env(exists=True, index_details=_consistent_index_details())
+    store.ensure_collection(STORE_PROJECT_ID)
+    gated_lock = _GatedLock()
+    store._collections_lock = gated_lock
+    result: dict = {}
+
+    def _drop() -> None:
+        result["dropped"] = store.drop_collection(STORE_PROJECT_ID)
+
+    thread = threading.Thread(target=_drop, daemon=True)
+    thread.start()
+    try:
+        assert gated_lock.entered.wait(timeout=5)
+        assert thread.is_alive()
+        # 临界区内尚未清理缓存：说明清理动作确实在锁内执行。
+        assert STORE_PROJECT_ID in store._collections
+    finally:
+        gated_lock.release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result["dropped"] is True
+    assert STORE_PROJECT_ID not in store._collections

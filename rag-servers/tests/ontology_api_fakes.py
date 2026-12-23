@@ -63,18 +63,37 @@ class _StubLedger:
             rows = [self.model_row] if self.model_row is not None else []
         return [dict(row) for row in rows]
 
-    def list_elements(self, project_id=None, element_type=None, include_disabled=False):
+    def list_elements(
+        self,
+        project_id=None,
+        element_type=None,
+        include_disabled=False,
+        keyword=None,
+        limit=None,
+        output_fields=None,
+    ):
         self.list_calls.append((project_id, element_type, include_disabled))
         if self.exc is not None:
             raise self.exc
-        # 模拟真实账本：按项目、类型与停用开关过滤（端点不做业务过滤）。
-        return [
+        # 模拟真实账本：按项目、类型、停用开关与关键字过滤并按 limit 截断。
+        rows = [
             row
             for row in self.elements
             if (project_id is None or row["model_id"] == project_id)
             and (element_type is None or row["element_type"] == element_type)
             and (include_disabled or row["enabled"])
         ]
+        needle = keyword.strip().lower() if keyword else ""
+        if needle:
+            rows = [
+                row
+                for row in rows
+                if needle in str(row.get("name") or "").lower()
+                or needle in str(row.get("ref_code") or "").lower()
+            ]
+        if limit is not None:
+            rows = rows[:limit]
+        return rows
 
     def get_element(self, project_id, ref_code):
         self.element_calls.append((project_id, ref_code))

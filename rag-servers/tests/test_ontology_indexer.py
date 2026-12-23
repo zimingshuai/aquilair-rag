@@ -233,11 +233,12 @@ def test_sync_skips_when_unchanged_and_ingested(tmp_path) -> None:
         "status": ONTOLOGY_STATUS_INGESTED,
         "content_hash": compute_snapshot_hash(data),
         "revision": 7,
+        "element_count": 0,
     }
     stack = FakeStack(call_log=call_log, model_row=unchanged_row)
     _, indexer = _make(tmp_path, stack)
     result = indexer.sync()
-    assert call_log == ["fetch", "get_model"]  # 封闭序列：下游全部未触碰
+    assert call_log == ["fetch", "get_model", "count"]  # 封闭序列：下游全部未触碰
     assert result["skipped"] is True  # 全部项目跳过时汇总 skipped 为 True
     assert result["failures"] == {}
     assert result["projects"][MOCK_PROJECT_ID] == {

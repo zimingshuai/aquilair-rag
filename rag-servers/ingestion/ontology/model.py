@@ -186,21 +186,28 @@ class ModelIndex:
                 self.relations_from.setdefault(source, []).append(relation)
             if _is_ref_code(target):
                 self.relations_to.setdefault(target, []).append(relation)
-        # rules_using_action：动作 refCode -> 引用它的规则列表（同一规则对同一动作只挂一次）。
+        # rules_using_action：动作 refCode -> 引用它的规则列表（按 refCode 去重）。
         self.rules_using_action: dict[str, list[dict]] = {}
+        # _seen_rule_actions：动作 refCode -> 已挂规则 refCode 集合（避免深比较）。
+        seen_rule_actions: dict[str, set[str]] = {}
         for rule in self.rules:
             if not isinstance(rule, dict) or not _is_ref_code(rule.get(REF_KEY)):
                 continue
+            rule_ref = rule[REF_KEY]
             for binding in iter_rule_bindings(rule):
                 action_ref = binding.get("actionRefCode")
                 if _is_ref_code(action_ref):
-                    bucket = self.rules_using_action.setdefault(action_ref, [])
-                    if rule not in bucket:
-                        bucket.append(rule)
+                    seen = seen_rule_actions.setdefault(action_ref, set())
+                    if rule_ref in seen:
+                        continue
+                    seen.add(rule_ref)
+                    self.rules_using_action.setdefault(action_ref, []).append(rule)
         # actions_using_function / actions_using_algorithm：
         # 函数 / 算法 refCode -> 步骤中引用它的动作列表（同一动作只挂一次）。
         self.actions_using_function: dict[str, list[dict]] = {}
         self.actions_using_algorithm: dict[str, list[dict]] = {}
+        # _seen_action_usage：(步骤类型, 目标 refCode) -> 已挂动作 refCode 集合。
+        seen_action_usage: dict[tuple[str, str], set[str]] = {}
         for action in self.actions:
             if not isinstance(action, dict) or not _is_ref_code(action.get(REF_KEY)):
                 continue
@@ -210,25 +217,37 @@ class ModelIndex:
                 step_config = step.get(step_type) if step_type in STEP_TYPES else None
                 if not isinstance(step_config, dict):
                     continue
-                self._attach_step_usage(action, step_type, step_config)
+                self._attach_step_usage(
+                    action, step_type, step_config, seen_action_usage
+                )
         # rules_output_property：属性 refCode -> outputPropertyRefCode 指向它的规则列表。
         self.rules_output_property: dict[str, list[dict]] = {}
+        seen_output_rules: dict[str, set[str]] = {}
         for rule in self.rules:
             if not isinstance(rule, dict) or not _is_ref_code(rule.get(REF_KEY)):
                 continue
             prop_ref = rule.get("outputPropertyRefCode")
             if _is_ref_code(prop_ref):
-                bucket = self.rules_output_property.setdefault(prop_ref, [])
-                if rule not in bucket:
-                    bucket.append(rule)
+                seen = seen_output_rules.setdefault(prop_ref, set())
+                if rule[REF_KEY] in seen:
+                    continue
+                seen.add(rule[REF_KEY])
+                self.rules_output_property.setdefault(prop_ref, []).append(rule)
 
-    def _attach_step_usage(self, action: dict, step_type: str, step_config: dict) -> None:
+    def _attach_step_usage(
+        self,
+        action: dict,
+        step_type: str,
+        step_config: dict,
+        seen_usage: dict[tuple[str, str], set[str]],
+    ) -> None:
         """把函数 / 算法步骤的引用挂到反向索引（同一动作对同一目标只挂一次）。
 
         Args:
             action: 当前动作 dict。
             step_type: 步骤类型（function / algorithm）。
             step_config: 步骤配置对象。
+            seen_usage: 已挂载动作 refCode 集合映射（按步骤类型 + 目标 refCode 去重）。
         Returns:
             None。
         """
@@ -240,10 +259,14 @@ class ModelIndex:
         else:
             return
         ref = step_config.get(ref_key)
-        if _is_ref_code(ref):
-            bucket = usage_map.setdefault(ref, [])
-            if action not in bucket:
-                bucket.append(action)
+        if not _is_ref_code(ref):
+            return
+        seen = seen_usage.setdefault((step_type, ref), set())
+        action_ref = action[REF_KEY]
+        if action_ref in seen:
+            return
+        seen.add(action_ref)
+        usage_map.setdefault(ref, []).append(action)
 
     def display(self, ref_code: str) -> str:
         """把六类元素引用展示为「名称（refCode）」；索引中找不到时原样返回。

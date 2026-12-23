@@ -20,8 +20,10 @@ def _write_config(tmp_path, logger_lines: str, retrieval_lines: str) -> str:
     return str(path)
 
 
-def test_logging_defaults_apply_when_section_missing(tmp_path) -> None:
+def test_logging_defaults_apply_when_section_missing(tmp_path, monkeypatch) -> None:
     """缺省配置使用 logs 根目录、INFO/DEBUG 级别、14 天保留与分路明细开启。"""
+    # 清除 conftest 注入的测试日志目录覆盖，验证配置缺省值本身。
+    monkeypatch.delenv("RAG_LOG_DIR", raising=False)
     config = Config(_write_config(tmp_path, "", ""))
     assert config.LOG_DIR.endswith("logs")
     assert config.CONSOLE_LEVEL == "INFO"
@@ -30,8 +32,10 @@ def test_logging_defaults_apply_when_section_missing(tmp_path) -> None:
     assert config.TRACE_PATH_DETAILS is True
 
 
-def test_logging_values_parsed_from_config(tmp_path) -> None:
+def test_logging_values_parsed_from_config(tmp_path, monkeypatch) -> None:
     """显式配置的日志目录、级别、保留天数与分路开关按配置生效。"""
+    # 清除 conftest 注入的测试日志目录覆盖，验证配置里的 log_dir 被正确解析。
+    monkeypatch.delenv("RAG_LOG_DIR", raising=False)
     config = Config(
         _write_config(
             tmp_path,

@@ -11,13 +11,19 @@
 调用走 ``MilvusClient.hybrid_search``：过滤表达式放在每个
 ``AnnSearchRequest`` 上（各路都带），返回 ``List[List[dict]]``，每个 hit
 是 dict（键为主键字段名 ``id``、``distance`` 与 ``entity`` 输出字段字典）。
+混合检索与分路单路检索均显式传强一致级别（``MILVUS_READ_CONSISTENCY_LEVEL``）。
 启用 BM25 时追加第三个 ``AnnSearchRequest``（数据为原始查询文本，
 ``metric_type=BM25``），RRF 天然支持 N 路，加权融合按三路权重构造。
 """
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
 
-from vector_store.collection import BM25_METRIC_TYPE, SPARSE_METRIC_TYPE
+from vector_store.collection import (
+    BM25_METRIC_TYPE,
+    MILVUS_READ_CONSISTENCY_LEVEL,
+    SPARSE_METRIC_TYPE,
+)
 
 
 # ===========一、融合粗排器与分数归一化==========
@@ -160,6 +166,7 @@ def execute_hybrid_search(
         ranker=ranker,
         limit=limit,
         output_fields=output_fields,
+        consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
     )
     hits = []
     # merged_result：hybrid_search 返回 List[List[dict]]（外层每项一个
@@ -227,6 +234,7 @@ def collect_path_hits(
             search_params=search_params,
             limit=limit,
             filter=expr or "",
+            consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
         )
         paths[path_name] = [
             {"id": hit["id"], "score": hit["distance"]}

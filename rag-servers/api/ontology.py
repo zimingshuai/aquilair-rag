@@ -30,25 +30,53 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from api import v1_catalog
 from api.envelope import error, ok
+from api.ontology_project_validation import validate_new_project_id
 from base.create_logger import bind_request_id, get_request_id, logger
-from base.config import append_project_id_to_config, shared_ontology_config
+from base.config import (
+    append_project_id_to_config,
+    config_reload_lock,
+    register_reload_callback,
+    reload_ontology_config_atomic,
+    shared_config,
+    shared_ontology_config,
+)
 from base.metrics import observe_job
 from ingestion.ontology.indexer import OntologyIndexer
 from vector_store.ontology_ledger import OntologyLedger
 from vector_store.ontology_store import OntologyStore
-from vector_store.schemas import MODEL_ID_MAX_LENGTH, project_collection_name
 
 
 # ===========一、模块常量==========
+# config：应用共享配置（元素列举默认条数与上限读取 config.ini [app] 配置）。
+config = shared_config()
 # ontology_config：进程内共享本体配置（导入期即 fail-fast 校验 config.ini [ontology] 段）。
 ontology_config = shared_ontology_config()
 # _ONTOLOGY_SYNC_LOCK：本进程触发式同步互斥锁（非阻塞获取，防重复触发双跑）。
 _ONTOLOGY_SYNC_LOCK = threading.Lock()
-# MAX_LIST_LIMIT：元素列举单次返回条数上限（管理面防御上限，防响应过大）。
-MAX_LIST_LIMIT = 200
-# DEFAULT_LIST_LIMIT：元素列举默认返回条数。
-DEFAULT_LIST_LIMIT = 50
+# _LAZY_INIT_LOCK：账本/编排器/存储层懒构造互斥锁（避免并发首次请求重复构造客户端）。
+_LAZY_INIT_LOCK = threading.Lock()
+# MAX_LIST_LIMIT：元素列举单次返回条数上限（读取 [app] elements_list_max_limit）。
+MAX_LIST_LIMIT = config.ELEMENTS_LIST_MAX_LIMIT
+# DEFAULT_LIST_LIMIT：元素列举默认返回条数（读取 [app] elements_list_default_limit）。
+DEFAULT_LIST_LIMIT = config.ELEMENTS_LIST_DEFAULT_LIMIT
+
+
+def _apply_ontology_api_config(conf) -> None:
+    """配置热加载后刷新元素列举条数上限快照。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global MAX_LIST_LIMIT, DEFAULT_LIST_LIMIT
+    MAX_LIST_LIMIT = conf.ELEMENTS_LIST_MAX_LIMIT
+    DEFAULT_LIST_LIMIT = conf.ELEMENTS_LIST_DEFAULT_LIMIT
+
+
+register_reload_callback(_apply_ontology_api_config)
 # LIST_ELEMENT_FIELDS：元素列举返回的精简字段——model_id 标注来源项目
 # （多项目部署下区分来源），结构化载荷走详情端点获取，
 # 避免列表响应过大。
@@ -79,7 +107,9 @@ def _get_ledger() -> OntologyLedger:
     """
     global _ledger
     if _ledger is None:
-        _ledger = OntologyLedger()
+        with _LAZY_INIT_LOCK:
+            if _ledger is None:
+                _ledger = OntologyLedger()
     return _ledger
 
 
@@ -91,7 +121,9 @@ def _get_indexer() -> OntologyIndexer:
     """
     global _indexer
     if _indexer is None:
-        _indexer = OntologyIndexer(ontology_config)
+        with _LAZY_INIT_LOCK:
+            if _indexer is None:
+                _indexer = OntologyIndexer(ontology_config)
     return _indexer
 
 
@@ -106,7 +138,9 @@ def _get_store() -> OntologyStore:
     """
     global _store
     if _store is None:
-        _store = OntologyStore.from_config(ontology_config)
+        with _LAZY_INIT_LOCK:
+            if _store is None:
+                _store = OntologyStore.from_config(ontology_config)
     return _store
 
 
@@ -182,6 +216,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 observe_job("ontology", "error")
                 logger.exception("====触发式本体同步失败==: 配置项目 %s", ontology_config.PROJECT_IDS)
             finally:
+                v1_catalog.invalidate_catalog_cache()
                 _ONTOLOGY_SYNC_LOCK.release()
 
         #   2. 投递后台线程：indexer 自带失败记账与实例锁，此处只投递意图。
@@ -211,33 +246,27 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         project_id = payload.project_id.strip()
         # force：是否强制重建（透传给该项目同步）。
         force = payload.force
-        #   1. 参数校验：非空、无逗号与空白、长度与集合名合法。
-        if not project_id:
-            return error(400, "project_id 不可为空")
-        if "," in project_id or any(char.isspace() for char in project_id):
-            return error(400, f"project_id={project_id!r} 非法，不可包含逗号或空白字符")
-        if len(project_id.encode("utf-8")) > MODEL_ID_MAX_LENGTH:
-            return error(
-                400,
-                f"project_id 长度超过上限 {MODEL_ID_MAX_LENGTH} 字节（UTF-8）",
-            )
-        try:
-            project_collection_name(ontology_config.COLLECTION_PREFIX, project_id)
-        except ValueError as exc:
-            return error(400, str(exc))
-        if project_id in ontology_config.PROJECT_IDS:
-            return error(409, f"项目 {project_id!r} 已在配置 project_ids 内")
+        #   1. 参数校验：非空、无逗号与空白、长度、字符集与集合名冲突。
+        violation = validate_new_project_id(
+            project_id,
+            ontology_config.COLLECTION_PREFIX,
+            tuple(ontology_config.PROJECT_IDS),
+        )
+        if violation is not None:
+            return error(*violation)
         #   2. 非阻塞获取同步锁：拿不到说明已有同步在执行（不写配置）。
         if not _ONTOLOGY_SYNC_LOCK.acquire(blocking=False):
             return error(409, "已有一轮本体同步在执行，请稍后再触发")
-        #   3. 持久化到 config.ini 并刷新进程内共享配置（失败释放锁返回 500）。
+        #   3. 持配置重载锁写 config.ini 并原子刷新共享本体配置（失败释放锁返回 500）。
         try:
-            append_project_id_to_config(project_id, ontology_config.CONFIG_FILE)
-            ontology_config.reload()
+            with config_reload_lock():
+                append_project_id_to_config(project_id, ontology_config.CONFIG_FILE)
+                reload_ontology_config_atomic(ontology_config, logger)
         except Exception as exc:
             _ONTOLOGY_SYNC_LOCK.release()
             logger.exception("====新项目注册失败==: 项目 %s", project_id)
             return error(500, f"新项目注册失败：{exc}")
+        v1_catalog.invalidate_catalog_cache()
         request_id = get_request_id()
 
         def _run() -> None:
@@ -260,6 +289,7 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
                 observe_job("ontology", "error")
                 logger.exception("====新项目注册同步失败==: 项目 %s", project_id)
             finally:
+                v1_catalog.invalidate_catalog_cache()
                 _ONTOLOGY_SYNC_LOCK.release()
 
         #   4. 投递后台线程：立即返回注册回执，进度经模型状态端点轮询。
@@ -350,25 +380,18 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         if limit < 1 or limit > MAX_LIST_LIMIT:
             return error(400, f"limit 必须在 1~{MAX_LIST_LIMIT} 之间")
         try:
+            # 关键字过滤、条数截断与精简字段下推到账本查询（避免拉取大 payload）。
             elements = _get_ledger().list_elements(
                 project_id,
                 element_type=element_type,
                 include_disabled=include_disabled,
+                keyword=keyword,
+                limit=limit,
+                output_fields=LIST_ELEMENT_FIELDS,
             )
-            #   2. 关键字过滤：名称或引用码包含关键字（不区分大小写）。
-            needle = keyword.strip().lower() if keyword else ""
-            if needle:
-                elements = [
-                    item
-                    for item in elements
-                    if needle in str(item.get("name") or "").lower()
-                    or needle in str(item.get("ref_code") or "").lower()
-                ]
-            #   3. 截断到条数上限并裁剪为精简字段（列表不带载荷）。
-            trimmed = elements[:limit]
             summary = [
-                {field: item[field] for field in LIST_ELEMENT_FIELDS}
-                for item in trimmed
+                {field: item.get(field) for field in LIST_ELEMENT_FIELDS}
+                for item in elements
             ]
         except Exception:
             logger.exception(
@@ -450,6 +473,8 @@ def create_ontology_router(require_admin: Callable[[], None]) -> APIRouter:
         except Exception:
             logger.exception("====本体项目清理失败==: 项目 %s", project_id)
             return error(500, "本体项目清理失败，请检查 Milvus 可用性")
+        finally:
+            v1_catalog.invalidate_catalog_cache()
         logger.info(
             "====本体项目清理完成==: 项目 %s，集合删除=%s", project_id, dropped
         )

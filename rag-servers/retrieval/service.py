@@ -12,16 +12,20 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from base.config import Config
+from base.config import register_reload_callback, shared_config
 from base.create_logger import logger
+from base.metrics import observe_retrieval_stage
 from retrieval.hybrid_search import collect_path_hits, execute_hybrid_search
 from retrieval.trace import current_trace
 from vector_store.embedding_client import embedding_client
 
 
 # ===========一、共享编排常量==========
-# MAX_TOP_K：单次返回条数防御上限。
-MAX_TOP_K = 20
+# config：进程内共享配置（热加载后原地刷新）。
+config = shared_config()
+# MAX_TOP_K：单次返回条数防御上限（读取 config.ini [retrieval] max_top_k；
+# 保留模块级别名兼容既有引用，热加载时同步更新）。
+MAX_TOP_K = config.MAX_TOP_K
 # SCORE_SOURCE_FUSION：records.metadata.score_source 取值，标明分数来自
 # Milvus 混合检索融合分归一化（相对分，仅本次请求内可比）。
 SCORE_SOURCE_FUSION = "fusion_normalized"
@@ -93,11 +97,22 @@ class RetrievalService:
         Returns:
             None。
         """
-        # conf：全局配置实例，提供 [retrieval] 段缺省融合参数。
-        conf = Config()
+        # conf：全局共享配置，提供 [retrieval] 段缺省融合参数。
+        conf = shared_config()
         self.logger = logger
         # embedder：双向量编码客户端（注入替身优先，否则用包级单例）。
         self.embedder = embedder if embedder is not None else embedding_client
+        # _config_driven：记录哪些参数未显式注入（热加载时只刷新这些参数，
+        # 显式构造参数保持调用方语义不被配置覆盖）。
+        self._config_driven = {
+            "fusion_strategy": fusion_strategy is None,
+            "dense_weight": dense_weight is None,
+            "sparse_weight": sparse_weight is None,
+            "rrf_k": rrf_k is None,
+            "trace_path_details": trace_path_details is None,
+            "bm25_enabled": bm25_enabled is None,
+            "bm25_weight": bm25_weight is None,
+        }
         # 融合参数：显式入参优先，未传时回退全局 [retrieval] 段配置。
         self.fusion_strategy = (
             fusion_strategy if fusion_strategy is not None else conf.FUSION_STRATEGY
@@ -122,6 +137,29 @@ class RetrievalService:
         self.bm25_weight = (
             bm25_weight if bm25_weight is not None else conf.BM25_WEIGHT
         )
+
+    def apply_config(self, conf) -> None:
+        """配置热加载后刷新由配置驱动的融合参数（显式注入参数保持不变）。
+
+        Args:
+            conf: 刷新后的共享配置实例。
+        Returns:
+            None。
+        """
+        if self._config_driven.get("fusion_strategy"):
+            self.fusion_strategy = conf.FUSION_STRATEGY
+        if self._config_driven.get("dense_weight"):
+            self.dense_weight = conf.DENSE_WEIGHT
+        if self._config_driven.get("sparse_weight"):
+            self.sparse_weight = conf.SPARSE_WEIGHT
+        if self._config_driven.get("rrf_k"):
+            self.rrf_k = conf.RRF_K
+        if self._config_driven.get("trace_path_details"):
+            self.trace_path_details = conf.TRACE_PATH_DETAILS
+        if self._config_driven.get("bm25_enabled"):
+            self.bm25_enabled = conf.BM25_ENABLED
+        if self._config_driven.get("bm25_weight"):
+            self.bm25_weight = conf.BM25_WEIGHT
 
     def retrieve(
         self,
@@ -150,20 +188,22 @@ class RetrievalService:
         try:
             dense_vectors, sparse_vectors = self.embedder.encode([query])
         except Exception as exc:
+            encode_elapsed = time.perf_counter() - encode_started
+            observe_retrieval_stage("encode", encode_elapsed)
             if trace is not None:
                 trace.add_stage(
                     "encode",
                     error=f"{type(exc).__name__}: {str(exc)[:200]}",
-                    elapsed_ms=round(
-                        (time.perf_counter() - encode_started) * 1000, 3
-                    ),
+                    elapsed_ms=round(encode_elapsed * 1000, 3),
                 )
             self.logger.error("====查询向量编码失败==: %s", exc)
             raise
+        encode_elapsed = time.perf_counter() - encode_started
+        observe_retrieval_stage("encode", encode_elapsed)
         if trace is not None:
             trace.add_stage(
                 "encode",
-                elapsed_ms=round((time.perf_counter() - encode_started) * 1000, 3),
+                elapsed_ms=round(encode_elapsed * 1000, 3),
                 dense_dim=len(dense_vectors[0]),
                 sparse_nonzero=len(sparse_vectors[0]),
             )
@@ -188,8 +228,10 @@ class RetrievalService:
             bm25_field=target.bm25_field,
             bm25_weight=self.bm25_weight,
         )
+        search_elapsed = time.perf_counter() - search_started
+        observe_retrieval_stage("search", search_elapsed)
         search_stage = {
-            "elapsed_ms": round((time.perf_counter() - search_started) * 1000, 3),
+            "elapsed_ms": round(search_elapsed * 1000, 3),
             "collection": target.collection_name,
             "limit": limit,
             "returned": len(hits),
@@ -218,9 +260,9 @@ class RetrievalService:
                 # 失败原因写入 trace 的 paths_error 并记警告日志（不静默）。
                 search_stage["paths_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
                 self.logger.warning("====分路召回明细采集失败==: %s", exc)
-            search_stage["paths_elapsed_ms"] = round(
-                (time.perf_counter() - path_started) * 1000, 3
-            )
+            path_elapsed = time.perf_counter() - path_started
+            observe_retrieval_stage("path_details", path_elapsed)
+            search_stage["paths_elapsed_ms"] = round(path_elapsed * 1000, 3)
         if trace is not None:
             trace.add_stage("search", **search_stage)
         return hits
@@ -229,6 +271,22 @@ class RetrievalService:
 # ===========四、模块导出==========
 # retrieval_service：统一检索服务包级单例（默认编码器与全局配置）。
 retrieval_service = RetrievalService()
+
+
+def _apply_retrieval_config(conf) -> None:
+    """配置热加载后刷新检索上限快照与共享检索服务参数。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global MAX_TOP_K
+    MAX_TOP_K = conf.MAX_TOP_K
+    retrieval_service.apply_config(conf)
+
+
+register_reload_callback(_apply_retrieval_config)
 
 
 # ===========五、模块调试入口==========

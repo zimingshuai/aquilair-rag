@@ -9,6 +9,8 @@ import json
 import pytest
 
 import api.v1_auth as v1_auth
+from api.envelope import auth_failure
+from api.v1_models import ITEM_ID_MAX_LENGTH, KNOWLEDGE_ID_MAX_LENGTH
 from base.api_keys import parse_api_keys
 from tests.v1_test_support import (
     PROJECT_A,
@@ -192,3 +194,45 @@ def test_global_rate_limit_applies_when_key_has_no_own_limit(env) -> None:
     third = env.client.get("/v1/knowledge-bases", headers=headers)
     assert third.status_code == 429
     assert int(third.headers["Retry-After"]) >= 1
+
+
+def test_overlong_knowledge_id_and_item_id_rejected_with_422(env) -> None:
+    """fetch 的 knowledge_id/item_id 与 search 的 knowledge_ids 单项超长均返回 422。"""
+    headers = install_admin_key(env.monkeypatch)
+    too_long_knowledge = "ontology:" + "a" * KNOWLEDGE_ID_MAX_LENGTH
+    cases = [
+        (
+            "/v1/retrieval/fetch",
+            {"knowledge_id": too_long_knowledge, "item_id": "x"},
+        ),
+        (
+            "/v1/retrieval/fetch",
+            {
+                "knowledge_id": f"ontology:{PROJECT_A}",
+                "item_id": "x" * (ITEM_ID_MAX_LENGTH + 1),
+            },
+        ),
+        (
+            "/v1/retrieval/search",
+            {"query": "查询", "knowledge_ids": [too_long_knowledge]},
+        ),
+    ]
+    for path, payload in cases:
+        response = env.client.post(path, headers=headers, json=payload)
+        assert response.status_code == 422
+        assert response.json()["code"] == 422
+        assert response.json()["data"]["errors"]
+
+
+def test_missing_admin_key_message_prefers_config_file() -> None:
+    """未配置管理密钥的 401 文案提示配置可热加载、环境变量覆盖需重启。"""
+    response = auth_failure("Bearer any-token", "")
+    assert response.status_code == 401
+    message = json.loads(response.body)["message"]
+    assert "config.ini [app] admin_api_key" in message
+    assert "RAG_ADMIN_API_KEY" in message
+    assert "热加载" in message
+    assert "重启进程" in message
+    assert message.index("config.ini [app] admin_api_key") < message.index(
+        "RAG_ADMIN_API_KEY"
+    )

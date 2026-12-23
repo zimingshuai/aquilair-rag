@@ -21,18 +21,26 @@ Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
 """
 
 import configparser
+import logging
 import os
 import re
 import tempfile
 
-# DEFAULT_CONFIG_PATH：默认配置文件路径；VALID_METRIC_TYPES：度量枚举，
-# 本段 metric_type 与全局 [retrieval] 复用同一份合法取值。
-from base.config_constants import DEFAULT_CONFIG_PATH, DOTENV_PATH, VALID_METRIC_TYPES
+# VALID_METRIC_TYPES：度量枚举，本段 metric_type 与全局 [retrieval] 复用同一份
+# 合法取值；resolve_config_path：配置文件路径解析（显式 > RAG_CONFIG_FILE > 默认）。
+from base.config_constants import VALID_METRIC_TYPES, resolve_config_path
+from base.config_reload import (
+    RELOAD_STRUCTURAL_ONTOLOGY_FIELDS,
+    config_reload_lock,
+    ensure_structural_unchanged,
+)
 
 
 # ===========一、模块常量==========
 # METADATA_API_TOKEN_ENV：本体平台接口令牌的环境变量名。
 METADATA_API_TOKEN_ENV = "RAG_METADATA_API_TOKEN"
+# _ontology_logger：本体配置模块日志器（与项目统一日志器同名）。
+_ontology_logger = logging.getLogger("rag-servers")
 
 
 # ===========一 A、项目 ID 解析==========
@@ -100,7 +108,7 @@ class OntologyConfig:
     ``ValueError``；其余调参项带默认值。
     """
 
-    def __init__(self, config_file: str = DEFAULT_CONFIG_PATH) -> None:
+    def __init__(self, config_file: str | None = None) -> None:
         """读取 ``[ontology]`` 段并初始化全部配置字段。
 
         ``platform_base_url`` 与 ``project_ids`` 为必填项（代码不内置默认，
@@ -109,17 +117,19 @@ class OntologyConfig:
         回退默认值。字段全部就绪后统一校验，非法即抛错。
 
         Args:
-            config_file: 待读取的 INI 配置文件路径。
+            config_file: 待读取的 INI 配置文件路径；None 时依次取环境变量
+                ``RAG_CONFIG_FILE`` 与默认 ``config.ini``。
         Returns:
             None。
         Raises:
             ValueError: 任一配置项非法时抛出，消息一次性列出全部违规项。
         """
         # CONFIG_FILE：本实例绑定的配置文件路径（reload / 写配置时复用）。
-        self.CONFIG_FILE = config_file
-        # cf：配置解析器；[ontology] 段缺失时 get 带 fallback 不抛错。
-        self.cf = configparser.ConfigParser()
-        self.cf.read(config_file, encoding="utf-8")
+        self.CONFIG_FILE = resolve_config_path(config_file)
+        # cf：配置解析器（关闭插值，允许 JSON 等原样值）；[ontology] 段缺失
+        # 时 get 带 fallback 不抛错。
+        self.cf = configparser.ConfigParser(interpolation=None)
+        self.cf.read(self.CONFIG_FILE, encoding="utf-8")
 
         #   1. 本体平台接口配置（必填业务值：只进 config.ini，代码不内置默认）
         # PLATFORM_BASE_URL：接口根地址（网关前缀，不含 /v1/...），去除尾部所有 /。
@@ -138,9 +148,13 @@ class OntologyConfig:
         # PROJECT_ID：主项目 ID（即 PROJECT_IDS 首项；单项目配置下与旧
         # 语义一致，供兼容引用与单项目惯用入口）。
         self.PROJECT_ID = self.PROJECT_IDS[0] if self.PROJECT_IDS else ""
-        # API_TOKEN：平台接口令牌（环境变量优先，来自 .env 或 shell；
-        # 为空不报错，由 metadata_client 在使用时 fail-fast）。
-        self.API_TOKEN = os.getenv(METADATA_API_TOKEN_ENV, "")
+        # API_TOKEN：平台接口令牌（环境变量 RAG_METADATA_API_TOKEN 优先，
+        # 其次 config.ini [ontology] api_token；为空不报错，由
+        # metadata_client 在使用时 fail-fast）。
+        self.API_TOKEN = (
+            os.getenv(METADATA_API_TOKEN_ENV, "").strip()
+            or self.cf.get("ontology", "api_token", fallback="").strip()
+        )
         # INDEXED_ELEMENT_TYPES：入库并参与检索的元素类型（逗号分隔、
         # 去空白、小写、去空、去重保序）；必填项，缺失或空在校验抛错。
         self.INDEXED_ELEMENT_TYPES = parse_indexed_element_types(
@@ -174,8 +188,34 @@ class OntologyConfig:
         self.ENCODE_BATCH_SIZE = self.cf.getint(
             "ontology", "encode_batch_size", fallback=64
         )
-        # TIMEOUT_SECONDS：平台接口请求超时（秒）。
+        # TIMEOUT_SECONDS：平台接口请求超时（秒）与 Milvus 账本读写超时。
         self.TIMEOUT_SECONDS = self.cf.getint("ontology", "timeout_seconds", fallback=30)
+        # VALIDATION_ERROR_PREVIEW_COUNT：校验失败消息中展开错误详情的最大条数。
+        self.VALIDATION_ERROR_PREVIEW_COUNT = self.cf.getint(
+            "ontology", "validation_error_preview_count", fallback=5
+        )
+        # LEDGER_QUERY_BATCH_SIZE：元素全量列举查询迭代器单批条数。
+        self.LEDGER_QUERY_BATCH_SIZE = self.cf.getint(
+            "ontology", "ledger_query_batch_size", fallback=1000
+        )
+        # PLATFORM_MAX_RETRIES：平台接口可重试失败（连接错误/超时/429/5xx）
+        # 后的额外重试次数（0 = 不重试）。
+        self.PLATFORM_MAX_RETRIES = self.cf.getint(
+            "ontology", "platform_max_retries", fallback=2
+        )
+        # PLATFORM_RETRY_BACKOFF_SECONDS：平台接口重试基础退避秒数（指数退避）。
+        self.PLATFORM_RETRY_BACKOFF_SECONDS = self.cf.getfloat(
+            "ontology", "platform_retry_backoff_seconds", fallback=1.0
+        )
+        # TOKEN_EXPIRY_WARN_SECONDS：平台令牌剩余有效期低于该秒数时记录
+        # 即将过期告警（0 = 关闭即将过期告警，仍检测已过期）。
+        self.TOKEN_EXPIRY_WARN_SECONDS = self.cf.getint(
+            "ontology", "token_expiry_warn_seconds", fallback=7200
+        )
+        # DELETE_BATCH_SIZE：同步清理旧元素行时单次 id in [...] 删除的批大小。
+        self.DELETE_BATCH_SIZE = self.cf.getint(
+            "ontology", "delete_batch_size", fallback=500
+        )
 
         #   4. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
@@ -191,9 +231,17 @@ class OntologyConfig:
         Raises:
             ValueError: 重新读取的配置校验不通过时抛出。
         """
-        # fresh：按同一配置文件路径重新构造的配置（校验失败直接抛出）。
-        fresh = OntologyConfig(self.CONFIG_FILE)
-        self.__dict__.update(fresh.__dict__)
+        with config_reload_lock():
+            # fresh：按同一配置文件路径重新构造的配置（校验失败直接抛出）。
+            fresh = OntologyConfig(self.CONFIG_FILE)
+            ensure_structural_unchanged(
+                self,
+                fresh,
+                RELOAD_STRUCTURAL_ONTOLOGY_FIELDS,
+                _ontology_logger,
+                self.CONFIG_FILE,
+            )
+            self.__dict__ = dict(fresh.__dict__)
 
     # ===========三、配置校验==========
     def _validate(self) -> None:
@@ -253,10 +301,22 @@ class OntologyConfig:
             ("recall_ratio", self.RECALL_RATIO),
             ("encode_batch_size", self.ENCODE_BATCH_SIZE),
             ("timeout_seconds", self.TIMEOUT_SECONDS),
+            ("validation_error_preview_count", self.VALIDATION_ERROR_PREVIEW_COUNT),
+            ("ledger_query_batch_size", self.LEDGER_QUERY_BATCH_SIZE),
+            ("delete_batch_size", self.DELETE_BATCH_SIZE),
         )
         for field, value in positive_items:
             if value <= 0:
                 violations.append(f"[ontology] {field}={value} 必须为正数")
+        # 非负项：重试次数 / 退避秒数 / 令牌过期告警阈值允许为 0。
+        non_negative_items = (
+            ("platform_max_retries", self.PLATFORM_MAX_RETRIES),
+            ("platform_retry_backoff_seconds", self.PLATFORM_RETRY_BACKOFF_SECONDS),
+            ("token_expiry_warn_seconds", self.TOKEN_EXPIRY_WARN_SECONDS),
+        )
+        for field, value in non_negative_items:
+            if value < 0:
+                violations.append(f"[ontology] {field}={value} 不可为负")
 
         if violations:
             raise ValueError(
@@ -269,11 +329,12 @@ class OntologyConfig:
 _SHARED_ONTOLOGY_CONFIG: OntologyConfig | None = None
 
 
-def shared_ontology_config(config_file: str = DEFAULT_CONFIG_PATH) -> OntologyConfig:
+def shared_ontology_config(config_file: str | None = None) -> OntologyConfig:
     """获取进程内共享本体配置实例（首次调用按配置文件构造并缓存）。
 
     Args:
-        config_file: INI 配置文件路径，仅首次调用创建实例时使用。
+        config_file: INI 配置文件路径，仅首次调用创建实例时使用；None 时
+            按默认规则解析（RAG_CONFIG_FILE > 项目根 config.ini）。
     Returns:
         进程内唯一共享的 ``OntologyConfig`` 实例（reload 后所有持有者
         可见新值）。
@@ -302,7 +363,7 @@ def _split_inline_comment(raw_value: str) -> tuple[str, str]:
 
 
 def append_project_id_to_config(
-    project_id: str, config_file: str = DEFAULT_CONFIG_PATH
+    project_id: str, config_file: str | None = None
 ) -> tuple[str, ...]:
     """向 config.ini 的 ``[ontology]`` 段追加一个新项目 ID（原子写入）。
 
@@ -313,7 +374,8 @@ def append_project_id_to_config(
 
     Args:
         project_id: 待追加的本体项目 ID（不得已在列表内）。
-        config_file: INI 配置文件路径。
+        config_file: INI 配置文件路径；None 时按默认规则解析
+            （RAG_CONFIG_FILE > 项目根 config.ini）。
     Returns:
         追加后的完整项目 ID 元组（去重保序）。
     Raises:
@@ -323,6 +385,7 @@ def append_project_id_to_config(
     """
     if not project_id or not project_id.strip():
         raise ValueError("project_id 不可为空")
+    config_file = resolve_config_path(config_file)
     #   1. 读取原文（newline="" 保留 CRLF / LF 原貌）。
     try:
         with open(config_file, "r", encoding="utf-8", newline="") as handle:
@@ -406,10 +469,6 @@ def append_project_id_to_config(
 
 # ===========五、模块调试入口==========
 if __name__ == "__main__":
-    # 单独运行本入口时先加载 .env（服务进程由 base.config 加载），否则令牌会被误报为未配置。
-    from dotenv import load_dotenv
-
-    load_dotenv(DOTENV_PATH, override=False)
     # config：用于人工核对本段解析结果的本体配置实例。
     config = OntologyConfig()
     print("平台根地址:", config.PLATFORM_BASE_URL)

@@ -11,49 +11,60 @@
 异常返回半截数据。
 """
 
+import threading
 from collections.abc import Callable
 from typing import Any
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pymilvus import DataType, MilvusClient
 
 from api.envelope import error, ok
-from base.config import Config, shared_ontology_config
+from base.config import shared_config, shared_ontology_config
 from base.create_logger import logger
+from base.token_expiry import token_expiry_status
+from vector_store.collection import MILVUS_READ_CONSISTENCY_LEVEL
 from vector_store.ontology_ledger import OntologyLedger
 
 
 # ===========一、模块常量与可替换依赖==========
-# config / ontology_config：全局配置单例（导入期即 fail-fast 校验配置）。
-config = Config()
+# config / ontology_config：共享配置实例（热加载后原地刷新）。
+config = shared_config()
 ontology_config = shared_ontology_config()
 # _ledger：本体账本单例（首次使用时构造；None 表示未构造）。
 _ledger: OntologyLedger | None = None
+# _ledger_lock：账本单例首次构造的互斥锁（双重检查锁，避免并发重复构造）。
+_ledger_lock = threading.Lock()
 
 
-def _get_milvus_client(host: str, port: int, db_name: str) -> Any:
+def _get_milvus_client(
+    host: str, port: int, db_name: str, timeout: float | None = None
+) -> Any:
     """按连接参数构造 MilvusClient（测试替换本函数注入替身）。
 
     Args:
         host: Milvus 主机地址（来自 ``Config.MILVUS_HOST``）。
         port: Milvus 端口（来自 ``Config.MILVUS_PORT``）。
         db_name: 目标 database 名（本体库配置）。
+        timeout: 客户端连接与请求超时（秒）；None 表示用 MilvusClient 默认值。
     Returns:
         已绑定目标 database 的 ``MilvusClient``（或替身）。
     """
-    return MilvusClient(uri=f"http://{host}:{port}", db_name=db_name)
+    return MilvusClient(uri=f"http://{host}:{port}", db_name=db_name, timeout=timeout)
 
 
 def _get_ledger() -> OntologyLedger:
-    """获取本体账本单例（测试替换本函数注入替身）。
+    """获取本体账本单例（双重检查锁，测试替换本函数注入替身）。
 
     Returns:
         ``OntologyLedger`` 单例。
     """
     global _ledger
     if _ledger is None:
-        _ledger = OntologyLedger()
+        with _ledger_lock:
+            if _ledger is None:
+                _ledger = OntologyLedger()
     return _ledger
 
 
@@ -121,11 +132,28 @@ def _describe_collection(client: Any, collection_name: str) -> dict:
                 "dim": params.get("dim"),
             }
         )
-    # stats：集合统计信息（row_count 可能为字符串，统一转 int）。
-    stats = client.get_collection_stats(collection_name) or {}
+    # 先确保目标集合已加载：未加载集合执行 query(count(*)) 会失败，
+    # 加载异常直接上抛由总览端点返回 500 信封并记录中文日志。
+    try:
+        client.load_collection(collection_name)
+    except Exception:
+        logger.exception(
+            "====系统总览集合加载失败==: 集合 %s 加载失败，无法执行 count(*)",
+            collection_name,
+        )
+        raise
+    # rows：服务端 count(*) 强一致计数结果（不受未 compaction 旧版本影响）。
+    rows = client.query(
+        collection_name=collection_name,
+        filter="",
+        output_fields=["count(*)"],
+        consistency_level=MILVUS_READ_CONSISTENCY_LEVEL,
+    )
+    # row_count：count(*) 返回值（可能为字符串，统一转 int；无行记 0）。
+    row_count = int(rows[0].get("count(*)") or 0) if rows else 0
     return {
         "name": collection_name,
-        "row_count": int(stats.get("row_count", 0)),
+        "row_count": row_count,
         "fields": fields,
         "indexes": _describe_indexes(client, collection_name),
     }
@@ -141,11 +169,19 @@ def _database_overview(host: str, port: int, db_name: str) -> dict:
     Returns:
         ``{name, collections}``（collections 逐集合摘要）。
     """
-    client = _get_milvus_client(host, port, db_name)
-    collections = [
-        _describe_collection(client, collection_name)
-        for collection_name in client.list_collections()
-    ]
+    client = _get_milvus_client(
+        host, port, db_name, timeout=ontology_config.TIMEOUT_SECONDS
+    )
+    try:
+        collections = [
+            _describe_collection(client, collection_name)
+            for collection_name in client.list_collections()
+        ]
+    finally:
+        # 关闭每次总览查询创建的客户端连接，避免长生命周期进程连接泄漏。
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
     return {"name": db_name, "collections": collections}
 
 
@@ -167,7 +203,7 @@ def _projects_overview(ledger: Any) -> dict:
                 "status": str(row.get("status") or ""),
                 "element_count": int(row.get("element_count") or 0),
                 "revision": int(row.get("revision") or 0),
-                "error": str(row.get("error") or ""),
+                "error": str(row.get("error_msg") or ""),
                 "synced_at": row.get("synced_at"),
             }
         )
@@ -206,7 +242,13 @@ def create_system_router(require_admin: Callable[[], None]) -> APIRouter:
         return ok(
             {
                 "milvus": {"host": host, "port": port, "databases": [database]},
-                "ontology": ontology,
+                "ontology": {
+                    **ontology,
+                    "metadata_token": token_expiry_status(
+                        getattr(ontology_config, "API_TOKEN", ""),
+                        int(getattr(ontology_config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
+                    ),
+                },
             }
         )
 

@@ -6,9 +6,14 @@
 并可通过 ``get_last_trace_id`` 读取最近一次检索的 trace_id。
 
 职责边界：trace 只记录阶段统计、主键与分数，不记录正文与向量；查询文本
-只保留前 200 个字符。写入失败只告警，不打断检索主链路。
+按配置保留前若干字符（``[logger] trace_query_max_chars``）。写入失败只
+告警，不打断检索主链路。写入经进程内持久写入器缓冲（``trace_buffer_size``
+与 ``flush_interval_seconds``），达到阈值、定时、显式 ``flush_trace()``
+或 HTTP 响应头发出前由中间件 flush 时落盘；非 HTTP 上下文（request_id 为
+``-``，如直接调用 ``search_ontology``）在 ``finish_trace`` 写入后立即 flush。
 """
 
+import atexit
 import contextvars
 import json
 import os
@@ -17,16 +22,31 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from base.config import Config
+from base.config import register_reload_callback, shared_config
 from base.create_logger import get_request_id, logger
+from base.metrics import observe_retrieval
 
 
-# TRACE_QUERY_MAX_CHARS：trace 中查询文本的最大保留字符数（隐私与体积控制）。
-TRACE_QUERY_MAX_CHARS = 200
-# config：项目配置单例（TRACE_FILE 控制是否追加 JSONL 文件）。
-config = Config()
-# _file_lock：多线程追加 JSONL 时的互斥锁。
-_file_lock = threading.Lock()
+# config：项目共享配置（TRACE_FILE 控制是否追加 JSONL 文件，查询截断长度取配置）。
+config = shared_config()
+# TRACE_QUERY_MAX_CHARS：trace 中查询文本的最大保留字符数（来自 config.ini
+# [logger] trace_query_max_chars，热加载时同步刷新）。
+TRACE_QUERY_MAX_CHARS = config.TRACE_QUERY_MAX_CHARS
+
+
+def _apply_trace_config(conf) -> None:
+    """配置热加载后刷新 trace 查询截断长度快照。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global TRACE_QUERY_MAX_CHARS
+    TRACE_QUERY_MAX_CHARS = conf.TRACE_QUERY_MAX_CHARS
+
+
+register_reload_callback(_apply_trace_config)
 # _current_trace：当前检索上下文的 trace；search_knowledge/search_ontology 入口设置。
 _current_trace: contextvars.ContextVar = contextvars.ContextVar(
     "rag_retrieval_trace", default=None
@@ -45,7 +65,7 @@ class RetrievalTrace:
         self.trace_id = uuid.uuid4().hex[:16]
         self.request_id = get_request_id()
         self.kind = kind
-        self.query = str(query)[:TRACE_QUERY_MAX_CHARS]
+        self.query = str(query)[: config.TRACE_QUERY_MAX_CHARS]
         self.filters = filters
         self.stages: dict[str, dict] = {}
         self.error: str | None = None
@@ -108,17 +128,152 @@ def current_trace_path() -> str:
     return os.path.join(directory, date_text, filename)
 
 
+class _TraceWriter:
+    """线程安全的持久 trace JSONL 写入器（按路径维护句柄并批量落盘）。
+
+    Input:
+        无显式构造参数；缓冲条数、flush 间隔与 trace 路径实时读取共享配置。
+    Return:
+        ``write`` 追加一条 trace（按阈值/时间触发批量 flush）；``flush`` 与
+        ``close`` 立即把缓冲落盘并关闭句柄。
+    """
+
+    def __init__(self) -> None:
+        """初始化互斥锁、当前句柄、缓冲与延迟 flush 定时器。"""
+        self._lock = threading.Lock()
+        # _handle / _path：当前打开的追加句柄与对应文件路径。
+        self._handle = None
+        self._path = ""
+        # _buffer：尚未落盘的序列化 JSONL 行列表。
+        self._buffer: list[str] = []
+        # _timer：延迟 flush 定时器（非 None 表示有待落盘缓冲）。
+        self._timer: threading.Timer | None = None
+
+    def _cancel_timer_locked(self) -> None:
+        """取消尚未触发的延迟 flush 定时器（锁内调用）。"""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _close_handle_locked(self) -> None:
+        """关闭当前文件句柄（锁内调用）。"""
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+    def _flush_locked(self) -> None:
+        """把缓冲写入当日文件并落盘（锁内调用；失败时清空缓冲并抛出）。"""
+        self._cancel_timer_locked()
+        if not self._buffer:
+            if self._handle is not None:
+                self._handle.flush()
+            return
+        # target_path：缓冲所属日期文件（缓冲写入时的路径，跨天不串文件）。
+        target_path = self._path or current_trace_path()
+        if not target_path:
+            return
+        lines = "".join(self._buffer)
+        self._buffer.clear()
+        try:
+            if target_path != self._path:
+                self._close_handle_locked()
+                self._path = target_path
+            if self._handle is None:
+                directory = os.path.dirname(target_path)
+                if directory:
+                    os.makedirs(directory, exist_ok=True)
+                self._handle = open(target_path, "a", encoding="utf-8")
+            self._handle.write(lines)
+            self._handle.flush()
+        except Exception:
+            self._close_handle_locked()
+            raise
+
+    def _on_timer(self) -> None:
+        """定时器回调：锁内落盘缓冲，失败时只告警不打断检索。"""
+        with self._lock:
+            self._timer = None
+            if not self._buffer:
+                return
+            try:
+                self._flush_locked()
+            except Exception as exc:
+                logger.warning("====检索 trace 落盘失败==: %s", exc)
+
+    def write(self, payload: dict) -> None:
+        """追加一条 trace 到缓冲；达到条数阈值或时间条件时立即落盘。
+
+        Args:
+            payload: 已组装完成的 trace 字典（保持既有 JSONL 字段）。
+        Returns:
+            None。
+        Raises:
+            OSError: 达到 flush 条件且落盘失败时抛出。
+        """
+        file_path = current_trace_path()
+        if not file_path:
+            return
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._lock:
+            if file_path != self._path:
+                self._flush_locked()
+                self._close_handle_locked()
+                self._path = file_path
+            self._buffer.append(line)
+            # buffer_size / interval：实时读取配置，热加载后立即生效。
+            buffer_size = max(1, int(config.TRACE_BUFFER_SIZE))
+            interval = float(config.LOG_FLUSH_INTERVAL_SECONDS)
+            if len(self._buffer) >= buffer_size or interval <= 0:
+                self._flush_locked()
+            elif self._timer is None:
+                timer = threading.Timer(interval, self._on_timer)
+                timer.daemon = True
+                self._timer = timer
+                timer.start()
+
+    def flush(self) -> None:
+        """立即把缓冲落盘（失败时抛出 OSError，由调用方告警）。"""
+        with self._lock:
+            self._flush_locked()
+
+    def close(self) -> None:
+        """先落盘缓冲再关闭句柄（落盘失败时仍释放句柄并抛出）。"""
+        with self._lock:
+            try:
+                self._flush_locked()
+            finally:
+                self._cancel_timer_locked()
+                self._close_handle_locked()
+
+
+# _trace_writer：进程内共享的 trace 写入器实例。
+_trace_writer = _TraceWriter()
+
+
+def flush_trace() -> None:
+    """显式把 trace 缓冲落盘（评估/测试与进程退出前调用）。"""
+    _trace_writer.flush()
+
+
+def close_trace_writer() -> None:
+    """关闭 trace 写入器：先落盘缓冲再关闭句柄。"""
+    _trace_writer.close()
+
+
+def _close_trace_writer_at_exit() -> None:
+    """进程退出时尽力落盘并关闭 trace 写入器（避免未落缓冲丢失）。"""
+    try:
+        _trace_writer.close()
+    except Exception:
+        pass
+
+
+atexit.register(_close_trace_writer_at_exit)
+
+
 def _append_trace_file(payload: dict) -> None:
-    """把一条 trace 追加到当日 JSONL 文件（未配置时直接返回）。"""
-    file_path = current_trace_path()
-    if not file_path:
-        return
-    directory = os.path.dirname(file_path)
-    with _file_lock:
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(file_path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    """把一条 trace 交给持久写入器（未配置 trace 文件时直接返回）。"""
+    _trace_writer.write(payload)
 
 
 def finish_trace(trace: RetrievalTrace) -> None:
@@ -132,6 +287,11 @@ def finish_trace(trace: RetrievalTrace) -> None:
     payload = trace.to_dict()
     _last_trace_id.set(trace.trace_id)
     try:
+        observe_retrieval(
+            trace.kind,
+            "error" if payload["error"] else "success",
+            payload["total_ms"] / 1000.0,
+        )
         error_text = f"，错误 {payload['error']}" if payload["error"] else ""
         logger.info(
             "====检索完成==: trace_id=%s，kind=%s，耗时 %s ms%s",
@@ -142,7 +302,10 @@ def finish_trace(trace: RetrievalTrace) -> None:
         )
         try:
             _append_trace_file(payload)
-        except OSError as exc:
+            # 非 HTTP 上下文没有中间件响应前 flush，写入后立即落盘供直接调用方读取。
+            if trace.request_id == "-":
+                flush_trace()
+        except Exception as exc:
             logger.warning("====检索 trace 落盘失败==: %s", exc)
     finally:
         if trace._token is not None:

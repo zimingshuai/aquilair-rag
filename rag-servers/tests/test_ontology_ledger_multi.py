@@ -92,12 +92,14 @@ def test_list_elements_without_project_iterates_project_collections(tmp_path) ->
     # 两项目集合命中合并，按 id 升序（跨集合统一排序）。
     assert [row["id"] for row in rows] == ["o1", "p1", "p2", "p3"]
     # 每个项目集合各一次查询（表达式恒带该项目 model_id 子句）。
-    assert [call["collection_name"] for call in client.query_iterator_calls] == [
+    assert [call["collection_name"] for call in client.query_calls] == [
         element_collection(MOCK_PROJECT_ID),
         element_collection(OTHER_PROJECT_ID),
     ]
-    assert client.query_iterator_calls[0]["filter"] == f'model_id == "{MOCK_PROJECT_ID}"'
-    assert client.query_iterator_calls[1]["filter"] == f'model_id == "{OTHER_PROJECT_ID}"'
+    assert client.query_calls[0]["filter"] == f'model_id == "{MOCK_PROJECT_ID}"'
+    assert client.query_calls[1]["filter"] == f'model_id == "{OTHER_PROJECT_ID}"'
+    assert all(call["consistency_level"] == "Strong" for call in client.query_calls)
+    assert client.query_iterator_calls == []
 
 
 def test_list_elements_with_project_queries_only_that_collection(tmp_path) -> None:
@@ -115,9 +117,10 @@ def test_list_elements_with_project_queries_only_that_collection(tmp_path) -> No
     )
     rows = ledger.list_elements(MOCK_PROJECT_ID, include_disabled=True)
     assert [row["id"] for row in rows] == ["p1", "p2", "p3"]
-    assert [call["collection_name"] for call in client.query_iterator_calls] == [
+    assert [call["collection_name"] for call in client.query_calls] == [
         element_collection(MOCK_PROJECT_ID)
     ]
+    assert client.query_iterator_calls == []
 
 
 # ===========三、跨项目精确查询（逐项目集合查询）==========
@@ -206,7 +209,48 @@ def test_list_models_returns_all_rows_sorted(tmp_path) -> None:
     assert all(set(row) == set(MODEL_OUTPUT_FIELDS) for row in rows)
     assert rows[1]["revision"] == 8
     assert client.query_calls[-1]["collection_name"] == LEDGER_COLLECTION
+    assert client.query_calls[-1]["consistency_level"] == "Strong"
+    assert client.query_iterator_calls == []
     # 空账本返回空列表（聚合视图语义）。
     ledger2, client2, _ = _make_multi_ledger(tmp_path)
     seed_collection(client2, LEDGER_COLLECTION, CollectionSchema(build_ledger_fields()), [])
     assert ledger2.list_models() == []
+
+
+def test_list_models_reads_more_than_1000_rows_in_configured_batches(tmp_path) -> None:
+    """验证 list_models 走强一致主键游标分页，超过 1000 行不截断。
+
+    Args:
+        tmp_path: pytest 临时目录。
+    Returns:
+        None；行数被 1000 截断、批大小未取自配置、非 Strong 读或顺序不符即失败。
+    """
+    ledger, client, config = _make_multi_ledger(tmp_path)
+    #   1. 配置更小的单页批大小（单页 128 条，覆盖多页读取）。
+    config.LEDGER_QUERY_BATCH_SIZE = 128
+    # rows：1005 个不同项目 ID 的模型行（乱序写入，验证按 id 升序返回）。
+    model_rows = [
+        build_model_row(id=f"project-{index:04d}", revision=index)
+        for index in reversed(range(1005))
+    ]
+    seed_collection(
+        client,
+        LEDGER_COLLECTION,
+        CollectionSchema(build_ledger_fields()),
+        model_rows,
+    )
+    rows = ledger.list_models()
+    assert len(rows) == 1005
+    assert [row["id"] for row in rows] == [f"project-{index:04d}" for index in range(1005)]
+    assert all(set(row) == set(MODEL_OUTPUT_FIELDS) for row in rows)
+    # 8 页（128 * 7 + 109），每页均显式 Strong 且按主键升序游标推进。
+    assert len(client.query_calls) == 8
+    assert client.query_iterator_calls == []
+    assert all(call["collection_name"] == LEDGER_COLLECTION for call in client.query_calls)
+    assert all(call["limit"] == 128 for call in client.query_calls)
+    assert all(call["output_fields"] == list(MODEL_OUTPUT_FIELDS) for call in client.query_calls)
+    assert all(call["consistency_level"] == "Strong" for call in client.query_calls)
+    assert all(call["order_by"] == ["id:asc"] for call in client.query_calls)
+    assert client.query_calls[0]["filter"] == ""
+    assert client.query_calls[1]["filter"] == 'id > "project-0127"'
+    assert client.query_calls[-1]["filter"] == 'id > "project-0895"'
