@@ -11,6 +11,7 @@ import asyncio
 import logging
 
 import pytest
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 import api.admin as admin_mod
@@ -72,6 +73,21 @@ def test_fail_closed_when_admin_key_missing(client, monkeypatch) -> None:
     response = client.get("/api/ontology/model", headers=_auth_header("any"))
     assert response.status_code == 401
     assert "RAG_ADMIN_API_KEY" in response.json()["message"]
+
+
+def test_admin_dependency_sets_request_state_caller(monkeypatch) -> None:
+    """管理鉴权依赖成功后把 request.state.caller 置为 admin。"""
+    monkeypatch.setattr(admin_mod, "ADMIN_API_KEY", "unit-admin-key")
+    probe_app = FastAPI()
+
+    @probe_app.get("/__probe", dependencies=[Depends(admin_mod._require_admin_with_caller)])
+    def _probe(request: Request) -> dict:
+        return {"caller": request.state.caller}
+
+    probe_client = TestClient(probe_app)
+    response = probe_client.get("/__probe", headers=_auth_header())
+    assert response.status_code == 200
+    assert response.json() == {"caller": "admin"}
 
 
 def test_validation_errors_use_envelope(client) -> None:

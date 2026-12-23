@@ -9,10 +9,22 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import retrieval.trace as trace_mod
+from base.create_logger import bind_request_id, reset_request_id
 from retrieval.trace import close_trace_writer, finish_trace, flush_trace, start_trace
+
+
+@contextmanager
+def _request_context(value: str = "req-http"):
+    """绑定请求标识模拟 HTTP 上下文，退出时恢复。"""
+    token = bind_request_id(value)
+    try:
+        yield
+    finally:
+        reset_request_id(token)
 
 
 def _configure(tmp_path, monkeypatch, *, buffer_size: int, interval: float) -> str:
@@ -42,15 +54,46 @@ def _wait_for_lines(path: str, count: int, timeout: float = 3.0) -> list[dict]:
     return _read_lines(path) if Path(path).exists() else []
 
 
+def test_trace_without_request_context_flushes_immediately(tmp_path, monkeypatch):
+    """非 HTTP 上下文（request_id 为 -）finish_trace 后无需显式 flush 即可读文件。"""
+    path = _configure(tmp_path, monkeypatch, buffer_size=32, interval=60)
+    try:
+        with _request_context("-"):
+            trace = start_trace("直接调用查询", "ontology")
+            finish_trace(trace)
+        lines = _read_lines(path)
+        assert lines[0]["trace_id"] == trace.trace_id
+        assert lines[0]["request_id"] == "-"
+    finally:
+        close_trace_writer()
+
+
+def test_trace_with_request_id_stays_buffered_until_flush(tmp_path, monkeypatch):
+    """HTTP 上下文（绑定 request_id）保持缓冲，显式 flush 后才落盘。"""
+    path = _configure(tmp_path, monkeypatch, buffer_size=32, interval=60)
+    try:
+        with _request_context("req-buffered"):
+            trace = start_trace("HTTP 查询", "ontology")
+            finish_trace(trace)
+            assert not Path(path).exists()
+        flush_trace()
+        lines = _read_lines(path)
+        assert lines[0]["trace_id"] == trace.trace_id
+        assert lines[0]["request_id"] == "req-buffered"
+    finally:
+        close_trace_writer()
+
+
 def test_trace_flushes_when_buffer_size_reached(tmp_path, monkeypatch) -> None:
     """缓冲条数达到阈值时立即落盘，未达阈值前不创建文件。"""
     path = _configure(tmp_path, monkeypatch, buffer_size=2, interval=60)
     try:
-        first = start_trace("查询一", "ontology")
-        finish_trace(first)
-        assert not Path(path).exists()
-        second = start_trace("查询二", "ontology")
-        finish_trace(second)
+        with _request_context():
+            first = start_trace("查询一", "ontology")
+            finish_trace(first)
+            assert not Path(path).exists()
+            second = start_trace("查询二", "ontology")
+            finish_trace(second)
         lines = _read_lines(path)
         assert [line["trace_id"] for line in lines] == [first.trace_id, second.trace_id]
     finally:
@@ -61,9 +104,10 @@ def test_trace_flushes_by_time_interval(tmp_path, monkeypatch) -> None:
     """未达条数阈值时按 flush 间隔由定时器落盘。"""
     path = _configure(tmp_path, monkeypatch, buffer_size=32, interval=0.05)
     try:
-        trace = start_trace("定时查询", "ontology")
-        finish_trace(trace)
-        assert not Path(path).exists()
+        with _request_context():
+            trace = start_trace("定时查询", "ontology")
+            finish_trace(trace)
+            assert not Path(path).exists()
         lines = _wait_for_lines(path, 1)
         assert lines[0]["trace_id"] == trace.trace_id
     finally:
@@ -75,9 +119,10 @@ def test_trace_explicit_flush_and_close_persist_jsonl_fields(
 ) -> None:
     """显式 flush_trace 与 close_trace_writer 都会落盘并保留 request_id/trace_id 字段。"""
     path = _configure(tmp_path, monkeypatch, buffer_size=32, interval=60)
-    trace = start_trace("显式落盘查询", "ontology", project_id="proj-1")
-    finish_trace(trace)
-    assert not Path(path).exists()
+    with _request_context():
+        trace = start_trace("显式落盘查询", "ontology", project_id="proj-1")
+        finish_trace(trace)
+        assert not Path(path).exists()
     flush_trace()
     lines = _read_lines(path)
     assert lines[0]["trace_id"] == trace.trace_id
@@ -85,9 +130,10 @@ def test_trace_explicit_flush_and_close_persist_jsonl_fields(
     assert lines[0]["kind"] == "ontology"
     assert lines[0]["filters"] == {"project_id": "proj-1"}
 
-    second = start_trace("关闭落盘查询", "ontology")
-    finish_trace(second)
-    assert len(_read_lines(path)) == 1
+    with _request_context():
+        second = start_trace("关闭落盘查询", "ontology")
+        finish_trace(second)
+        assert len(_read_lines(path)) == 1
     close_trace_writer()
     assert [line["trace_id"] for line in _read_lines(path)] == [
         trace.trace_id,
@@ -125,10 +171,11 @@ def test_trace_writer_is_thread_safe_under_concurrent_writes(
     path = _configure(tmp_path, monkeypatch, buffer_size=5, interval=0.05)
     try:
         def _write(index: int) -> str:
-            """在线程内开启并结束一条 trace。"""
-            trace = start_trace(f"并发查询{index}", "ontology")
-            finish_trace(trace)
-            return trace.trace_id
+            """在线程内绑定 HTTP 上下文并开启、结束一条 trace。"""
+            with _request_context(f"req-{index}"):
+                trace = start_trace(f"并发查询{index}", "ontology")
+                finish_trace(trace)
+                return trace.trace_id
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             trace_ids = list(pool.map(_write, range(20)))

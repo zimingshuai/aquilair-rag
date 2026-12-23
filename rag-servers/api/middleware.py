@@ -3,7 +3,8 @@
 主要 Input：进入管理应用的 ASGI HTTP 请求。
 主要 Output：响应头 ``X-Request-ID``、访问与审计日志行（按分类分别写入
 访问/审计日志文件）、Prometheus HTTP 指标、响应头发出前落盘的检索 trace
-缓冲；请求体超过配置上限时返回 413 统一信封且不调用下游应用。
+缓冲；请求体超过配置上限时返回 413 统一信封且不调用下游应用，客户端在
+完整请求体到达前断开时返回 400 信封且不调用下游应用。
 """
 
 import re
@@ -26,6 +27,10 @@ from base.metrics import observe_http_request
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # MUTATING_METHODS：需要记录审计日志的写操作 HTTP 方法。
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# _BODY_OK / _BODY_TOO_LARGE / _BODY_DISCONNECTED：请求体读取结果状态。
+_BODY_OK = "ok"
+_BODY_TOO_LARGE = "too_large"
+_BODY_DISCONNECTED = "disconnected"
 
 
 def _flush_trace_before_response() -> None:
@@ -51,31 +56,32 @@ def _headers_dict(scope: dict) -> dict[str, str]:
     }
 
 
-async def _read_limited_body(receive, max_bytes: int) -> tuple[bytes | None, bool]:
+async def _read_limited_body(receive, max_bytes: int) -> tuple[bytes | None, str]:
     """在上限内读取完整请求体；累计超过上限立即停止读取。
 
     Args:
         receive: ASGI 接收请求事件的协程。
         max_bytes: 请求体允许的最大字节数（来自共享配置）。
     Returns:
-        ``(请求体字节, 是否超限)``；超限时请求体为 None 且不再缓存后续数据。
+        ``(请求体字节, 状态)``；状态为 ``ok`` / ``too_large`` / ``disconnected``。
+        超限或客户端在完整请求体到达前断开时请求体为 None，且不再缓存后续数据。
     """
     chunks: list[bytes] = []
     total = 0
     while True:
         message = await receive()
         if message["type"] == "http.disconnect":
-            break
+            return None, _BODY_DISCONNECTED
         if message["type"] != "http.request":
             continue
         chunk = message.get("body", b"") or b""
         total += len(chunk)
         if total > max_bytes:
-            return None, True
+            return None, _BODY_TOO_LARGE
         chunks.append(chunk)
         if not message.get("more_body", False):
             break
-    return b"".join(chunks), False
+    return b"".join(chunks), _BODY_OK
 
 
 class RequestContextMiddleware:
@@ -143,13 +149,25 @@ class RequestContextMiddleware:
             except ValueError:
                 declared_length = 0
             if declared_length > max_body_bytes:
-                body, body_too_large = None, True
+                body, body_state = None, _BODY_TOO_LARGE
             else:
-                body, body_too_large = await _read_limited_body(receive, max_body_bytes)
-            #   2. 超限直接返回 413 信封，不调用下游；否则缓存重放给下游应用。
-            if body_too_large:
+                body, body_state = await _read_limited_body(receive, max_body_bytes)
+            #   2. 超限返回 413、中途断开返回 400，均不调用下游；否则缓存重放。
+            if body_state == _BODY_TOO_LARGE:
                 response = error(413, "请求体过大")
                 await response(scope, receive, send_with_request_id)
+            elif body_state == _BODY_DISCONNECTED:
+                status_holder["status"] = 400
+                logger.warning(
+                    "====请求体读取中断==: 客户端在完整请求体到达前断开 method=%s path=%s",
+                    scope.get("method", "-"),
+                    scope.get("path", "-"),
+                )
+                try:
+                    response = error(400, "客户端在请求体发送完成前断开")
+                    await response(scope, receive, send_with_request_id)
+                except Exception as exc:
+                    logger.warning("====断开请求响应发送失败==: %s", exc)
             else:
                 replayed = False
 

@@ -111,7 +111,7 @@ rag-servers/
 | 平台重试 / 令牌告警阈值 / 删除批大小 | `config.ini` → `[ontology] platform_max_retries / platform_retry_backoff_seconds / token_expiry_warn_seconds / delete_batch_size` | 默认 2 次（指数退避 1.0 秒）/ 7200 秒 / 500；清理旧元素时按批 `id in [...]` 删除，避免超长表达式 |
 | 字符串长度上限 | `vector_store/schemas.py` → `*_MAX_LENGTH` 常量 | 按 UTF-8 字节计（Milvus VARCHAR 口径）；结构性常量，不开放配置 |
 
-> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model`（需要重建时账本状态先写 `syncing`，中途崩溃后下次不会误跳过）。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测（命中后还会用强一致读 `count(*)` 核对集合实际元素数与账本 `element_count`，不一致或集合缺失则强制重建）→ 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再按批清理差集旧行）→ 写账本。账本读操作统一传 `Strong` 一致性。单项目失败只在该项目账本标记失败并继续其它项目。同步期间该项目在进程内登记为 active，检索/列举/详情会明确返回「正在同步」错误而不暴露新旧混合行；进程崩溃后启动会从账本 `syncing` 行恢复 active 状态，直到下一次完整同步释放。
+> **同步**：`POST /api/ontology/sync`（可选请求体 `{"force": true}` 跳过变更检测）后台执行并立即返回，执行中重复触发 409，进度轮询 `GET /api/ontology/model` 与日志 `====本体同步进度==`（需要重建时账本状态先写 `syncing`，中途崩溃后下次不会误跳过）。本体同步只能手动触发，没有定时轮询。逐项目执行：拉取 → 快照哈希变更检测（命中后还会用强一致读 `count(*)` 核对集合实际元素数与账本 `element_count`，不一致或集合缺失则强制重建）→ 引用完整性校验 → 单元化 → 分批编码 → 写该项目的元素集合（先 upsert 新行覆盖同主键，再按批清理差集旧行）→ 写账本。账本读操作统一传 `Strong` 一致性。单项目失败只在该项目账本标记失败并继续其它项目。同步期间该项目在进程内登记为 active；若失败发生在已进入 Milvus 写入之后，会保持 `blocked`（不暴露新旧混合行），启动时对账本 `syncing`/`failed` 行恢复 blocked，直到下一次完整同步成功才解除；检索/列举/详情在 active 状态下明确返回「正在同步/上次同步失败待重建」错误。
 >
 > **新项目注册**：`POST /api/ontology/projects`（管理鉴权，请求体 `{"project_id": "<新项目ID>", "force": false}`）：校验项目 ID（仅允许字母、数字、下划线、连字符；长度 ≤64 字节；规范化集合名不得与已有项目冲突）→ 追加写入 `config.ini [ontology] project_ids` → 刷新进程内共享配置 → 后台同步该项目（复用现有同步锁、账本与集合自动创建）并立即返回注册回执；无需重启，新项目即可被 `/v1/knowledge-bases` 列出、经 `ontology:<新项目ID>` 检索并可通过管理端点查询。重复项目 409；已有同步在执行 409（不写配置）；同步失败项目保留在配置内并在账本标 failed。`config.ini [app] api_keys`（或环境变量 `RAG_API_KEYS`）中带 `knowledge_ids` 白名单的 Key 更新白名单后由配置热加载生效（无需重启）。容器部署需保证 `config.ini` 以可写方式挂载。
 
@@ -134,7 +134,8 @@ rag-servers/
 | `dense_weight` / `sparse_weight` / `rrf_k` | 仅对应策略生效；默认 1.0 / 0.7 / 60 |
 | `max_top_k` | `/v1/retrieval/search` 的 `top_k` 上限（同时约束接口校验与编排钳制）；默认 `20` |
 | `max_query_chars` / `max_knowledge_ids` | 单次查询文本最大字符数（默认 2000）与 `knowledge_ids` 数量上限（默认 20），超限请求 422/400 |
-| `max_concurrent_projects` | 多项目检索并发度上限（默认 4；1 = 串行）；结果顺序与同分排序仍按请求中的 `knowledge_ids` 顺序 |
+| `max_concurrent_projects` | 单次请求内多项目检索并发度上限（默认 4；1 = 串行）；结果顺序与同分排序仍按请求中的 `knowledge_ids` 顺序 |
+| `max_concurrent_search_tasks` | 进程级全局检索任务并发槽位上限（默认 16）；跨请求共享，热加载配置变更时替换信号量，已进入任务释放原实例 |
 | `trace_file` | 检索过程 trace JSONL 的基文件（相对项目根；实际按日写入其目录下 `YYYY-MM-DD/<文件名>`）；留空只写应用日志摘要 |
 | `trace_path_details` | 是否采集分路（稠密/稀疏/BM25）召回明细写入 trace；默认 `true`（每路一次单路检索，约 +10~20ms） |
 | `bm25_enabled` | 是否在混合检索里追加 BM25 第三路；代码缺省 `false`、当前配置已设为 `true`（配合 `collection_prefix = elements_bm25`）。开启要求元素集合已按新 schema 建好（`search_text` 分词器 + `bm25_sparse` 函数字段），否则启动校验或检索会失败；迁移见 `scripts/migrate_bm25_collections.py` |
@@ -149,7 +150,7 @@ rag-servers/
 | 调用方 API Key | `config.ini` → `[app] api_keys`（环境变量 `RAG_API_KEYS` 可覆盖） | JSON 数组，服务端只存 SHA-256 哈希；每把 Key 可限定可访问的项目与每分钟请求上限，格式见 `config.example.ini` |
 | 限流缺省值 | `config.ini` → `[app] search_rate_limit_per_minute` | 每个 Key 每分钟请求上限；0 = 关闭 |
 | 限流窗口 / 桶上限 | `config.ini` → `[app] rate_limit_window_seconds / rate_limit_max_keys` | 默认 60 秒 / 2048 个桶（单进程滑动窗口） |
-| 就绪探测超时 | `config.ini` → `[app] readiness_timeout_seconds` | `/readyz` 检查 Milvus TCP 可达性、目标本体 database/ledger 集合可加载与向量密钥配置的超时（秒），默认 1.5 |
+| 就绪探测超时 | `config.ini` → `[app] readiness_timeout_seconds` | `/readyz` 检查 Milvus TCP 可达性、目标本体 database 下 ledger 与全部配置项目元素集合可加载、向量密钥配置的超时（秒），默认 1.5 |
 | 令牌周期巡检 | `config.ini` → `[app] token_check_interval_seconds` | lifespan 后台任务按间隔复查 JWT 有效期（默认 300 秒）；单次失败只告警不终止服务 |
 | 请求体上限 | `config.ini` → `[app] max_request_body_bytes` | ASGI 中间件按实际接收字节限制请求体（默认 1MB），超限返回 413 统一信封且不调用下游 |
 | 元素列举 limit | `config.ini` → `[app] elements_list_default_limit / elements_list_max_limit` | `GET /api/ontology/elements` 的默认条数与防御上限，默认 50 / 200；关键字/条数/精简字段过滤下推到账本，避免拉取大 payload |
@@ -230,7 +231,7 @@ trace 只记录阶段统计、主键与分数，不记录载荷与向量。Milvu
 
 > 历史迭代明细见 [CHANGELOG.md](CHANGELOG.md)。
 
-- 测试：`uv run pytest -q` 当前 618 项通过、5 项真实 Milvus 集成回归默认跳过（`RAG_RUN_MILVUS_INTEGRATION=1` 开启；本轮在真实 192.168.1.150 上 5 项通过且无临时集合残留）；覆盖率门槛 75%（当前约 91%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 27 项指标/数据集/工具单测，见 `../eval/README.md`。
+- 测试：`uv run pytest -q` 当前 663 项通过、7 项真实 Milvus 集成回归默认跳过（`RAG_RUN_MILVUS_INTEGRATION=1` 开启；本轮在真实 192.168.1.150 上 7 项通过且无临时集合残留）；覆盖率门槛 75%（当前约 91%）。独立评估模块（仓库根 `../eval/`，不进入服务运行时）另有 27 项指标/数据集/工具单测，见 `../eval/README.md`。
 - BM25 第三路：已实现并在生产启用（2026-12-22 迁移：`scripts/migrate_bm25_collections.py` 复制行到 14 字段新集合 `elements_bm25_*`、删除旧 `elements_*`；`config.ini` 的 `collection_prefix = elements_bm25`、`bm25_enabled = true`）。代码缺省 `bm25_enabled=false` 时仍按 13 字段旧规格工作。评估集 v2 实测（生产三路）：Hit@1 0.832→0.924、Hit@5 0.933→0.992，refcode Hit@5 0.615→1.000、code Hit@1 0.538→0.923；报告 `eval/reports/report-20261222-113850.json`。
 - 工程质量：ruff 静态检查、pytest 覆盖率门禁、pip-audit 阻塞门禁、pre-commit、Dockerfile / compose（含 CPU/内存资源上限），CI 见 `.github/workflows/ci.yml`。
 - 可观测性：`GET /healthz`（存活）、`GET /readyz`（Milvus TCP + 目标本体 database/ledger RPC + 向量密钥）、`GET /metrics`（Prometheus，管理鉴权）、`X-Request-ID` 贯穿访问 / 审计日志（access/audit 行含 `caller`）；检索阶段耗时 `rag_retrieval_stage_duration_seconds` / `rag_retrieval_requests_total`、向量请求与缓存事件 `rag_embedding_*`、本体同步 `rag_ontology_sync_*`、平台令牌 `rag_metadata_token_*`。
@@ -294,6 +295,7 @@ uv run cyclonedx-py requirements .tmp-req.txt -o sbom.json
 
 - **项目增减**：新增项目可调 `POST /api/ontology/projects`（写 `[ontology] project_ids` + 刷新进程内共享配置 + 后台同步该项目，无需重启）；也可手动把 ID 追加到 `[ontology] project_ids`（配置热加载生效）后触发同步。项目下线时先从 `project_ids` 移除（热加载生效），再用 `DELETE /api/ontology/projects/{project_id}` 清理它的元素集合与账本行。
 - **容器化**：`rag-servers/Dockerfile` 以非 root 用户运行，`docker-compose.yml` 提供单机部署示例并为容器设置 CPU/内存上限；容器固定 `--workers 1`。`config.ini` 需以可写方式挂载（新项目注册接口要写回 `[ontology] project_ids`）。生产环境建议关闭 `[app] docs_enabled`、前置 TLS 反向代理，并将日志目录接入集中采集。
-- **配置改动**：运行期参数与密钥改 `config.ini` 后由请求入口自动热加载（见「配置热加载」）；结构性项变化会被拒绝并要求重启，改维度或 schema 需重建集合并重新同步。同步期间项目检索会明确报「正在同步」，不会返回新旧混合行。
+- **配置改动**：运行期参数与密钥改 `config.ini` 后由请求入口自动热加载（见「配置热加载」）；结构性项变化会被拒绝并要求重启，改维度或 schema 需重建集合并重新同步。同步期间项目检索会明确报「正在同步」，写入阶段失败或重启发现 `failed` 时保持阻断直到下次完整同步成功，不会返回新旧混合行。
+- **请求/连接边界**：请求体超过 `max_request_body_bytes` 返回 413，客户端在完整请求体到达前断开返回 400 且不调用下游；`/readyz` 校验 ledger 与全部配置项目元素集合可加载。
 - **日志/trace 可靠性**：日志与 trace 采用可配置缓冲，进程被强杀时最多丢失一个 flush 周期内的缓冲数据；对审计要求严格的部署可将 `flush_interval_seconds=0` 或调小 `trace_buffer_size`。
 - **存储组件部署**：Milvus 的部署与连接参数见 `../References/RAG存储组件部署记录.md`。

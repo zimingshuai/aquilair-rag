@@ -337,16 +337,22 @@ class OntologyLedger(MilvusLedgerBase):
                 配置项目的集合后合并（管理/运维面的聚合列举）。
             element_type: 可选元素类型过滤；为 None 时不过滤类型。
             include_disabled: 是否包含停用元素；默认仅返回启用元素。
-            keyword: 可选关键字；按名称或引用码不区分大小写包含过滤。
-            limit: 可选返回条数上限（先排序再截断）。
+            keyword: 可选关键字；按名称或引用码不区分大小写包含过滤
+                （作为下推谓词在分页过滤阶段生效，不拉全量后再过滤）。
+            limit: 可选返回条数上限（正整数；每项目最多取 limit 条后合并排序截断）。
             output_fields: 可选返回字段白名单；None 时取 ``ELEMENT_OUTPUT_FIELDS``
                 （管理列表可传精简字段避免拉取大 payload）。
         Returns:
-            元素字段字典列表，按 ``id`` 升序。
+            元素字段字典列表，按 ``id`` 升序、至多 ``limit`` 条。
         Raises:
+            ValueError: limit 非正整数时抛出。
             RuntimeError: 任一目标元素集合不存在时抛出。
             Exception: Milvus 加载或查询失败时透传客户端异常。
         """
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+        ):
+            raise ValueError(f"limit 必须为正整数或 None，当前为 {limit!r}")
         fields = tuple(output_fields) if output_fields else ELEMENT_OUTPUT_FIELDS
         # query_fields：所需输出字段；关键字过滤需 name/ref_code，分页游标需 id。
         query_fields = list(fields)
@@ -356,8 +362,18 @@ class OntologyLedger(MilvusLedgerBase):
                 query_fields.append(required)
         if "id" not in query_fields:
             query_fields.append("id")
+
+        def _matches_keyword(row: dict) -> bool:
+            """判断行名称或引用码是否不区分大小写包含关键字。"""
+            return (
+                needle in str(row.get("name") or "").lower()
+                or needle in str(row.get("ref_code") or "").lower()
+            )
+
+        # predicate：有关键字时下推到分页过滤阶段（达到 limit 立即停止后续分页）。
+        predicate = _matches_keyword if needle else None
         client = self._get_client()
-        # rows：全部目标集合的命中合并（逐集合查询后统一排序）。
+        # rows：全部目标集合的命中合并（逐集合有界查询后统一排序）。
         rows: list[dict] = []
         for pid, collection_name in self._resolve_project_collections(project_id):
             self._ensure_element_collection(client, collection_name)
@@ -368,28 +384,24 @@ class OntologyLedger(MilvusLedgerBase):
             if not include_disabled:
                 clauses.append("enabled == true")
             try:
-                # batch_rows：该项目集合按主键游标强一致分页读取的命中行。
+                # batch_rows：该项目集合按主键游标强一致读取（limit/predicate 有界）。
                 batch_rows = query_all_strong(
                     client,
                     collection_name,
                     expression=" and ".join(clauses),
                     output_fields=query_fields,
                     batch_size=self.config.LEDGER_QUERY_BATCH_SIZE,
+                    limit=limit,
+                    predicate=predicate,
                 )
-                for row in batch_rows:
-                    if needle and not (
-                        needle in str(row.get("name") or "").lower()
-                        or needle in str(row.get("ref_code") or "").lower()
-                    ):
-                        continue
-                    rows.append(row)
+                rows.extend(batch_rows)
             except Exception:
                 self.invalidate_element_collection(collection_name)
                 raise
         projected = [self._project_row(row, fields) for row in rows]
         projected.sort(key=lambda row: row["id"])
         if limit is not None:
-            projected = projected[: max(0, int(limit))]
+            projected = projected[:limit]
         return projected
 
     def get_element(self, project_id: str | None, ref_code: str) -> dict | None:

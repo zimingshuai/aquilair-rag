@@ -26,6 +26,7 @@ from base.config import (
 )
 from base.create_logger import logger
 from base.metrics import render_metrics
+from vector_store.schemas import project_collection_name
 
 
 # config / ontology_config：共享配置实例（就绪检查读取 Milvus 地址、Embedding
@@ -72,16 +73,24 @@ def _tcp_reachable(host: str, port: int) -> bool:
 
 
 def _milvus_rpc_reachable() -> bool:
-    """探测目标本体 database 的账本集合存在且可加载。
+    """探测目标本体 database 的账本与全部项目元素集合存在且可加载。
 
     Returns:
-        目标 database 连接成功、账本集合存在且加载成功返回 True；
-        连接、鉴权、超时、集合缺失或加载异常返回 False。
+        目标 database 连接成功、账本及每个配置项目元素集合均存在且
+        加载成功返回 True；连接、鉴权、超时、任一集合缺失或加载异常
+        返回 False。
     """
     # database_name / ledger_collection：目标本体 database 与共享账本集合名
     # （均来自共享本体配置，不查默认库、不硬编码集合名）。
     database_name = ontology_config.DATABASE_NAME
     ledger_collection = ontology_config.LEDGER_COLLECTION_NAME
+    # collections：账本集合 + 各配置项目经单一事实源派生的元素集合。
+    collections = [ledger_collection] + [
+        project_collection_name(ontology_config.COLLECTION_PREFIX, project_id)
+        for project_id in ontology_config.PROJECT_IDS
+    ]
+    # collection_name：当前探测集合名（异常日志用；初始化为账本集合）。
+    collection_name = ledger_collection
     client = None
     try:
         client = MilvusClient(
@@ -89,20 +98,21 @@ def _milvus_rpc_reachable() -> bool:
             db_name=database_name,
             timeout=READINESS_TIMEOUT_SECONDS,
         )
-        if not client.has_collection(ledger_collection):
-            logger.warning(
-                "====就绪检查失败==: Milvus 目标库 %s 缺少账本集合 %s",
-                database_name,
-                ledger_collection,
-            )
-            return False
-        client.load_collection(ledger_collection)
+        for collection_name in collections:
+            if not client.has_collection(collection_name):
+                logger.warning(
+                    "====就绪检查失败==: Milvus 目标库 %s 缺少集合 %s",
+                    database_name,
+                    collection_name,
+                )
+                return False
+            client.load_collection(collection_name)
         return True
     except Exception as exc:
         logger.warning(
-            "====就绪检查失败==: Milvus 目标库 %s 账本集合 %s RPC 异常（%s: %s）",
+            "====就绪检查失败==: Milvus 目标库 %s 集合 %s 探测异常（%s: %s）",
             database_name,
-            ledger_collection,
+            collection_name,
             type(exc).__name__,
             str(exc)[:200],
         )

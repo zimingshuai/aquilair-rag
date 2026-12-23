@@ -52,10 +52,14 @@ from api.v1 import create_v1_router
 from base.config import register_reload_callback, shared_config, shared_ontology_config
 from base.create_logger import logger
 from base.token_expiry import check_token_expiry
-from ingestion.ontology.sync_state import mark_started as mark_sync_started
+from ingestion.ontology.sync_state import mark_blocked as mark_sync_blocked
 from retrieval.trace import close_trace_writer
 from vector_store.embedding_client import close_embedding_runtime
-from vector_store.ontology_ledger import ONTOLOGY_STATUS_SYNCING, OntologyLedger
+from vector_store.ontology_ledger import (
+    ONTOLOGY_STATUS_FAILED,
+    ONTOLOGY_STATUS_SYNCING,
+    OntologyLedger,
+)
 from vector_store.ontology_store import OntologyStore
 
 
@@ -119,6 +123,24 @@ def _require_admin(
         raise AdminAuthError(failure)
 
 
+def _require_admin_with_caller(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """FastAPI 依赖：管理鉴权成功后把调用方身份写入请求状态。
+
+    Args:
+        request: 当前 HTTP 请求（用于写入 ``request.state.caller``）。
+        authorization: 请求的 Authorization 头原文。
+    Returns:
+        None（放行）。
+    Raises:
+        AdminAuthError: 鉴权失败时抛出（由 ``_require_admin`` 判定）。
+    """
+    _require_admin(authorization)
+    request.state.caller = "admin"
+
+
 # ===========三、应用装配==========
 def _validation_error_handler(
     request: Request, exc: RequestValidationError
@@ -173,11 +195,12 @@ def _prepare_runtime() -> None:
     # ledger：确保共享账本集合存在（项目元素集合逐项目就绪）。
     ledger = OntologyLedger()
     ledger.ensure_collection()
-    # 崩溃恢复：上一进程留下的 syncing 账本行表示同步被中断，重新注册为
-    # active 让检索侧拒绝该项目，直到下次同步完整跑完释放。
+    # 崩溃/失败恢复：syncing 行表示同步被中断，failed 行可能留下半写数据；
+    # 均注册为 blocked，直到下一次完整同步成功才解除。
+    blocked_statuses = (ONTOLOGY_STATUS_SYNCING, ONTOLOGY_STATUS_FAILED)
     for model_row in ledger.list_models():
-        if model_row.get("status") == ONTOLOGY_STATUS_SYNCING:
-            mark_sync_started(str(model_row.get("id")))
+        if model_row.get("status") in blocked_statuses:
+            mark_sync_blocked(str(model_row.get("id")))
     # store：本体存储层（按本体配置连接本体 database，缺失的项目集合自动创建）。
     store = OntologyStore.from_config(ontology_config)
     for project_id in ontology_config.PROJECT_IDS:
@@ -263,11 +286,11 @@ def create_admin_app() -> FastAPI:
     )
     application.add_middleware(RequestContextMiddleware)
     application.add_middleware(GZipMiddleware, minimum_size=config.GZIP_MIN_SIZE)
-    application.include_router(create_health_router(_require_admin))
+    application.include_router(create_health_router(_require_admin_with_caller))
     # 本体路由：依赖方向 admin → ontology → envelope（无环），共用鉴权依赖。
-    application.include_router(create_ontology_router(_require_admin))
+    application.include_router(create_ontology_router(_require_admin_with_caller))
     # 系统总览路由：与本体路由并列，共用同一管理鉴权依赖。
-    application.include_router(create_system_router(_require_admin))
+    application.include_router(create_system_router(_require_admin_with_caller))
     # v1 查询路由：按调用方 API Key 鉴权（见 api/v1_auth.py），与管理鉴权分开。
     application.include_router(create_v1_router())
     application.add_exception_handler(AdminAuthError, admin_auth_error_handler)

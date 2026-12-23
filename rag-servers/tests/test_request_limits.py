@@ -148,7 +148,92 @@ def test_chunked_or_unknown_length_body_over_limit_rejects_and_stops_reading(
     assert len(receive_calls) == 2
 
 
-def test_body_within_limit_is_cached_and_replayed_to_downstream(monkeypatch) -> None:
+def test_forged_small_content_length_still_rejects_oversized_body(monkeypatch) -> None:
+    """Content-Length 伪造为上限内但实际 body 超限时仍按实际字节返回 413。"""
+    monkeypatch.setattr(shared_config(), "MAX_REQUEST_BODY_BYTES", 8)
+    calls: list[bytes] = []
+    app = RequestContextMiddleware(_downstream(calls))
+    scope = _scope(headers=[(b"content-length", b"5")])
+    sent, _ = asyncio.run(
+        _run(
+            app,
+            scope,
+            [{"type": "http.request", "body": b"123456789", "more_body": False}],
+        )
+    )
+    status, _, payload = _parse_response(sent)
+    assert status == 413
+    assert payload == {"code": 413, "message": "请求体过大", "data": None}
+    assert calls == []
+
+
+def test_disconnect_mid_body_returns_400_without_calling_downstream(
+    monkeypatch, caplog
+) -> None:
+    """客户端在完整 body 到达前断开时返回 400 信封、不调用下游且记录警告。"""
+    monkeypatch.setattr(shared_config(), "MAX_REQUEST_BODY_BYTES", 64)
+    calls: list[bytes] = []
+    app = RequestContextMiddleware(_downstream(calls))
+    scope = _scope(headers=[(b"x-request-id", b"req-disconnect")])
+    messages = [
+        {"type": "http.request", "body": b"partial", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+    caplog.set_level("WARNING", logger="rag-servers")
+    sent, _ = asyncio.run(_run(app, scope, messages))
+    status, headers, payload = _parse_response(sent)
+    assert status == 400
+    assert payload == {
+        "code": 400,
+        "message": "客户端在请求体发送完成前断开",
+        "data": None,
+    }
+    assert headers["x-request-id"] == "req-disconnect"
+    assert calls == []
+    assert "====请求体读取中断==" in caplog.text
+
+
+def test_disconnect_mid_body_does_not_crash_when_send_fails(
+    monkeypatch, caplog
+) -> None:
+    """断开后响应发送失败不抛错，访问日志仍记录 400 且下游未调用。"""
+    monkeypatch.setattr(shared_config(), "MAX_REQUEST_BODY_BYTES", 64)
+    calls: list[bytes] = []
+    app = RequestContextMiddleware(_downstream(calls))
+    scope = _scope(headers=[(b"x-request-id", b"req-disconnect-send-fail")])
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"partial", "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive():
+        return next(messages)
+
+    async def failing_send(message):
+        raise RuntimeError("connection already closed")
+
+    caplog.set_level("INFO", logger="rag-servers")
+    asyncio.run(app(scope, receive, failing_send))
+    assert calls == []
+    access_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("access ")
+    ]
+    assert any("status=400" in message for message in access_messages)
+    assert "====断开请求响应发送失败==" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [[], [(b"transfer-encoding", b"chunked")]],
+    ids=["no-content-length", "chunked"],
+)
+def test_body_within_limit_is_cached_and_replayed_to_downstream(
+    monkeypatch, headers
+) -> None:
     """上限内分块请求体被缓存重放，下游收到完整请求体。"""
     monkeypatch.setattr(shared_config(), "MAX_REQUEST_BODY_BYTES", 64)
     calls: list[bytes] = []
@@ -157,7 +242,7 @@ def test_body_within_limit_is_cached_and_replayed_to_downstream(monkeypatch) -> 
         {"type": "http.request", "body": b"hello ", "more_body": True},
         {"type": "http.request", "body": b"world", "more_body": False},
     ]
-    sent, _ = asyncio.run(_run(app, _scope(), messages))
+    sent, _ = asyncio.run(_run(app, _scope(headers=headers), messages))
     status, headers, payload = _parse_response(sent)
     assert status == 200
     assert payload == {"body": "hello world"}

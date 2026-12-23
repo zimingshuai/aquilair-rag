@@ -32,14 +32,12 @@ from vector_store.embedding_client import EmbeddingClient, embedding_client
 from base.config import OntologyConfig
 from ingestion.ontology.element_contract import validate_elements
 from ingestion.ontology.elements import build_elements
-from vector_store.ontology_ledger import (
-    ONTOLOGY_STATUS_INGESTED,
-    OntologyLedger,
-)
+from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
 from ingestion.ontology.metadata_client import MetadataClient
 from ingestion.ontology.model import ModelIndex
 from ingestion.ontology.snapshot_hash import compute_snapshot_hash
-from ingestion.ontology.sync_state import mark_finished, mark_started
+from ingestion.ontology.sync_state import mark_failed, mark_finished, mark_started
+from ingestion.ontology.sync_state import mark_write_started
 from vector_store.ontology_store import OntologyStore
 from ingestion.ontology.validate import validate_model
 
@@ -121,9 +119,7 @@ class OntologyIndexer:
         self._project_ids_override = tuple(project_ids) if project_ids else None
         # _indexed_element_types_override：构造注入的入库类型覆盖（None 表示跟随配置）。
         self._indexed_element_types_override = (
-            tuple(indexed_element_types)
-            if indexed_element_types is not None
-            else None
+            tuple(indexed_element_types) if indexed_element_types is not None else None
         )
         # 协作组件：平台拉取、Milvus 存储、Milvus 账本与双向量编码。
         self.client = client or MetadataClient(config)
@@ -189,9 +185,7 @@ class OntologyIndexer:
         """
         #   1. 并发保护：非阻塞获取锁，拿不到说明已有一轮同步在执行。
         if not self._sync_lock.acquire(blocking=False):
-            raise OntologySyncBusyError(
-                "已有一轮本体同步在执行，请等待当前同步完成后再触发"
-            )
+            raise OntologySyncBusyError("已有一轮本体同步在执行，请等待当前同步完成后再触发")
         try:
             # targets：本轮目标项目（显式非空入参优先，其次构造覆盖 / 配置）。
             targets = tuple(project_ids) if project_ids else self.project_ids
@@ -218,21 +212,20 @@ class OntologyIndexer:
         failures: dict[str, Exception] = {}
         for project_id in targets:
             sync_started = time.perf_counter()
-            # 同步状态注册：整个 _sync_one（含跳过分支）期间注册为 active，
-            # 任何异常/取消路径都在 finally 释放，检索侧据此拒绝混合数据。
+            # 同步状态注册：整个 _sync_one（含跳过分支）期间注册为 active；
+            # 成功/跳过才释放，异常按阶段标记失败（写入阶段失败转 blocked）。
             mark_started(project_id)
             try:
                 projects[project_id] = self._sync_one(project_id, force)
-                observe_ontology_sync(
-                    "success", time.perf_counter() - sync_started
-                )
+                observe_ontology_sync("success", time.perf_counter() - sync_started)
             except Exception as exc:
                 observe_ontology_sync("error", time.perf_counter() - sync_started)
                 failures[project_id] = exc
+                mark_failed(project_id)
                 self.logger.error(
                     "====本体同步项目失败==: 项目 %s，原因 %s", project_id, exc
                 )
-            finally:
+            else:
                 mark_finished(project_id)
         #   1. 单目标保持既有语义：失败原样抛出（调用方按异常处置）。
         if failures and len(targets) == 1:
@@ -245,9 +238,7 @@ class OntologyIndexer:
             "skipped": skipped,
             "projects": projects,
             "results": results,
-            "failures": {
-                pid: f"{type(exc).__name__}: {exc}" for pid, exc in failures.items()
-            },
+            "failures": {pid: f"{type(exc).__name__}: {exc}" for pid, exc in failures.items()},
         }
 
     def _sync_one(self, project_id: str, force: bool) -> dict:
@@ -268,6 +259,7 @@ class OntologyIndexer:
         except Exception as exc:
             self._mark_failed(project_id, f"拉取工作区模型失败：{exc}")
             raise
+        self._log_progress(project_id, "拉取完成", 1, 6)
         #   3. 快照哈希：剔除画布坐标后作为变更检测基准。
         content_hash = compute_snapshot_hash(data)
         #   4. 变更检测：非强制、账本行已入库、哈希一致且集合实际元素数与账本一致时跳过。
@@ -297,6 +289,7 @@ class OntologyIndexer:
             raise
         if not result.ok:
             raise self._validation_failure(project_id, result)
+        self._log_progress(project_id, "校验完成", 2, 6)
         #   6. 单元化（只构建入库类型）→ 契约校验：单元化缺陷不能写坏库。
         try:
             elements = self.builder(model, self.indexed_element_types)
@@ -312,13 +305,18 @@ class OntologyIndexer:
             raise
         #   8. 分批编码：按配置批大小切批，逐批编码并校验返回数量。
         dense_vectors, sparse_vectors = self._encode_batches(elements, project_id)
+        self._log_progress(project_id, "编码完成", 3, 6)
         #   10. 写 Milvus：先 upsert 新行（同主键覆盖，不堆积物理重复版本），
         #      再按批删除不在新主键内的旧行——避免「先删后写」窗口内检索为空
         #      或半成品；清理失败标记后重试。
         rows = self._build_rows(elements, dense_vectors, sparse_vectors)
+        # 进入写入阶段：此后任何失败都转 blocked，禁止检索暴露新旧混合行。
+        mark_write_started(project_id)
         try:
             self.store.upsert(project_id, rows)
+            self._log_progress(project_id, "写入完成", 4, 6)
             self.store.delete_stale(project_id, [row["id"] for row in rows])
+            self._log_progress(project_id, "清理完成", 5, 6)
         except Exception as exc:
             self._mark_failed(project_id, f"本体元素写入/清理 Milvus 失败：{exc}")
             raise
@@ -333,6 +331,7 @@ class OntologyIndexer:
         }
         try:
             self.ledger.replace_model(model_row)
+            self._log_progress(project_id, "账本完成", 6, 6)
         except Exception as exc:
             self._mark_failed(project_id, f"本体账本写入失败：{exc}")
             raise
@@ -477,7 +476,10 @@ class OntologyIndexer:
         sparse_vectors: list = []
         # batch_size：每批送编码的元素条数（取自 [ontology] encode_batch_size）。
         batch_size = self.config.ENCODE_BATCH_SIZE
-        for start in range(0, len(search_texts), batch_size):
+        total_batches = (len(search_texts) + batch_size - 1) // batch_size
+        for batch_index, start in enumerate(
+            range(0, len(search_texts), batch_size), start=1
+        ):
             batch_texts = search_texts[start:start + batch_size]
             try:
                 batch_dense, batch_sparse = self.embedder.encode(batch_texts)
@@ -497,12 +499,24 @@ class OntologyIndexer:
                 raise RuntimeError(message)
             dense_vectors.extend(batch_dense)
             sparse_vectors.extend(batch_sparse)
+            self._log_progress(project_id, "编码批次", batch_index, total_batches)
         return dense_vectors, sparse_vectors
 
+    def _log_progress(self, project_id: str, stage: str, step: int, total: int) -> None:
+        """记录同步阶段进度日志（事件名定界，含项目、阶段与序号/总数）。
+
+        Args:
+            project_id: 当前同步的本体项目 ID。
+            stage: 中文阶段名（如拉取完成、编码批次）。
+            step: 当前阶段序号（从 1 起）。
+            total: 阶段总数。
+        Returns:
+            None。
+        """
+        self.logger.info("====本体同步进度==: 项目 %s，阶段 %s（%s/%s）", project_id, stage, step, total)
+
     @staticmethod
-    def _build_rows(
-        elements: list[dict], dense_vectors: list, sparse_vectors: list
-    ) -> list[dict]:
+    def _build_rows(elements: list[dict], dense_vectors: list, sparse_vectors: list) -> list[dict]:
         """组装 Milvus 行：元素字典 + 双向量 + 写入时间戳。
 
         Args:
@@ -514,15 +528,15 @@ class OntologyIndexer:
         """
         # timestamp：本轮全部行共用的写入时间戳（Unix 秒，整数）。
         timestamp = int(time.time())
-        return [
-            {
+        rows = []
+        for index, element in enumerate(elements):
+            rows.append({
                 **element,
                 "dense_vector": dense_vectors[index],    # 检索文本稠密向量
                 "sparse_vector": sparse_vectors[index],  # 检索文本稀疏向量
                 "timestamp": timestamp,                  # 写入时间戳
-            }
-            for index, element in enumerate(elements)
-        ]
+            })
+        return rows
 
     def _mark_failed(self, project_id: str, message: str) -> None:
         """把失败原因写入账本失败标记（自身失败只记日志，不覆盖原异常）。

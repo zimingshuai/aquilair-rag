@@ -78,6 +78,10 @@ def validate_config(config) -> None:
         ("[retrieval] max_query_chars", config.MAX_QUERY_CHARS),
         ("[retrieval] max_knowledge_ids", config.MAX_KNOWLEDGE_IDS),
         ("[retrieval] max_concurrent_projects", config.MAX_CONCURRENT_PROJECTS),
+        (
+            "[retrieval] max_concurrent_search_tasks",
+            config.MAX_CONCURRENT_SEARCH_TASKS,
+        ),
         ("[logger] query_preview_chars", config.QUERY_PREVIEW_CHARS),
         ("[logger] trace_query_max_chars", config.TRACE_QUERY_MAX_CHARS),
         ("[embedding] timeout_seconds", config.EMBEDDING_TIMEOUT_SECONDS),
@@ -139,5 +143,6 @@ def validate_config(config) -> None:
         violations.append("dense_weight 与 sparse_weight 不可同时为 0")
     if violations:
         raise ValueError(
-            "config.ini 配置非法，请修正后重启：\n- " + "\n- ".join(violations)
+            "config.ini 配置非法，请在修正后重试（结构性配置需重启）：\n- "
+            + "\n- ".join(violations)
         )

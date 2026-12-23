@@ -44,6 +44,7 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
     """未配置时取默认值；显式配置后按值生效。"""
     defaults = Config(_write(tmp_path, "[retrieval]\n"))
     assert defaults.MAX_TOP_K == 20
+    assert defaults.MAX_CONCURRENT_SEARCH_TASKS == 16
     assert defaults.QUERY_PREVIEW_CHARS == 30
     assert defaults.TRACE_QUERY_MAX_CHARS == 200
     assert defaults.RATE_LIMIT_WINDOW_SECONDS == 60.0
@@ -61,7 +62,7 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
             tmp_path,
             "[logger]\nquery_preview_chars = 10\ntrace_query_max_chars = 80\n"
             "flush_interval_seconds = 0\ntrace_buffer_size = 8\n"
-            "[retrieval]\nmax_top_k = 5\n"
+            "[retrieval]\nmax_top_k = 5\nmax_concurrent_search_tasks = 8\n"
             "[app]\nrate_limit_window_seconds = 30\nrate_limit_max_keys = 100\n"
             "readiness_timeout_seconds = 0.5\nelements_list_default_limit = 10\n"
             "elements_list_max_limit = 20\ntoken_check_interval_seconds = 30\n"
@@ -69,6 +70,7 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
         )
     )
     assert custom.MAX_TOP_K == 5
+    assert custom.MAX_CONCURRENT_SEARCH_TASKS == 8
     assert custom.QUERY_PREVIEW_CHARS == 10
     assert custom.TRACE_QUERY_MAX_CHARS == 80
     assert custom.RATE_LIMIT_WINDOW_SECONDS == 30.0
@@ -86,6 +88,16 @@ def test_runtime_tunables_defaults_and_custom_values(tmp_path) -> None:
     ("section", "lines", "field"),
     [
         ("retrieval", "max_top_k = 0", "max_top_k"),
+        (
+            "retrieval",
+            "max_concurrent_search_tasks = 0",
+            "max_concurrent_search_tasks",
+        ),
+        (
+            "retrieval",
+            "max_concurrent_search_tasks = -2",
+            "max_concurrent_search_tasks",
+        ),
         ("logger", "query_preview_chars = 0", "query_preview_chars"),
         ("logger", "trace_query_max_chars = -1", "trace_query_max_chars"),
         ("logger", "flush_interval_seconds = -1", "flush_interval_seconds"),
@@ -108,6 +120,12 @@ def test_runtime_tunables_invalid_values_raise(tmp_path, section, lines, field) 
     """新增运行期调参项非法（非正数或默认超过上限）时初始化即抛错并点名字段。"""
     with pytest.raises(ValueError, match=field):
         Config(_write(tmp_path, f"[{section}]\n{lines}\n"))
+
+
+def test_invalid_config_message_mentions_retry_and_restart_for_structural(tmp_path) -> None:
+    """非法配置报错文案提示可修正后重试，并说明结构性配置需重启。"""
+    with pytest.raises(ValueError, match="修正后重试（结构性配置需重启）"):
+        Config(_write(tmp_path, "[retrieval]\nmax_top_k = 0\n"))
 
 
 def test_ontology_new_tunables_parse_and_validate(tmp_path) -> None:

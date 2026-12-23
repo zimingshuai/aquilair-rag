@@ -276,3 +276,66 @@ def test_sync_reconciliation_and_immediate_retrieval_visibility() -> None:
     finally:
         drop_collections_quietly(raw, collection_name, ledger_name)
         close_quietly(raw)
+
+
+def test_list_elements_limit_and_keyword_bounded_on_real_milvus() -> None:
+    """真实 Milvus 上验证 list_elements 的 keyword/limit 有界游标路径与清理。
+
+    Returns:
+        None；断言失败说明过滤顺序、条数截断、Strong 读或临时集合清理不符。
+    """
+    app_config, ontology_config = load_configs()
+    raw = connect_milvus(app_config, ontology_config)
+    client = RecordingMilvusClient(raw)
+    prefix = temp_collection_name()
+    project_id = temp_project_id()
+    ledger_name = temp_ledger_name()
+    ledger_config = copy.copy(ontology_config)
+    ledger_config.LEDGER_COLLECTION_NAME = ledger_name
+    ledger_config.COLLECTION_PREFIX = prefix
+    ledger_config.LEDGER_QUERY_BATCH_SIZE = 2
+    store = OntologyStore(
+        collection_prefix=prefix,
+        database_name=ontology_config.DATABASE_NAME,
+        metric_type=ontology_config.METRIC_TYPE,
+        client=client,
+        bm25_enabled=False,
+        delete_batch_size=10,
+    )
+    ledger = OntologyLedger(config=ledger_config, client=client)
+    collection_name = store.collection_name_for(project_id)
+    residue = True
+    try:
+        store.ensure_collection(project_id)
+        store.upsert(
+            project_id,
+            [
+                ontology_element_row(project_id, "k1", 0, 1, "Alpha 1"),
+                ontology_element_row(project_id, "k4", 3, 4, "Alpha 4"),
+                ontology_element_row(project_id, "k2", 1, 2, "beta 2"),
+                ontology_element_row(project_id, "k3", 2, 3, "alpha 3"),
+            ],
+        )
+        rows = ledger.list_elements(
+            project_id,
+            keyword="ALPHA",
+            limit=2,
+            output_fields=("id", "name"),
+        )
+        assert [row["name"] for row in rows] == ["Alpha 1", "alpha 3"]
+        assert [row["id"] for row in rows] == sorted(row["id"] for row in rows)
+        page_calls = [
+            call
+            for call in client.calls_named("query")
+            if call.get("collection_name") == collection_name and call.get("order_by")
+        ]
+        # 4 行按 2 条分页：第 1 页命中 k1，第 2 页命中 k3 达到 limit 后停止。
+        assert len(page_calls) == 2
+        assert all(call["limit"] == 2 for call in page_calls)
+        assert all(call["order_by"] == ["id:asc"] for call in page_calls)
+        assert all(call["consistency_level"] == "Strong" for call in page_calls)
+    finally:
+        drop_collections_quietly(raw, collection_name, ledger_name)
+        residue = raw.has_collection(collection_name) or raw.has_collection(ledger_name)
+        close_quietly(raw)
+    assert residue is False

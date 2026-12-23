@@ -15,7 +15,12 @@ import pytest
 
 import api.admin as admin_mod
 from ingestion.ontology.snapshot_hash import compute_snapshot_hash
-from ingestion.ontology.sync_state import is_active, mark_finished, mark_started
+from ingestion.ontology.sync_state import (
+    is_active,
+    mark_blocked,
+    mark_finished,
+    mark_started,
+)
 from ontology_fixtures import sample_model
 from ontology_indexer_fakes import MOCK_PROJECT_ID, FakeStack, _make
 from test_ontology_retriever import (
@@ -241,8 +246,8 @@ class _StartupStoreFake:
         self.ensured.append(project_id)
 
 
-def test_startup_restores_syncing_projects_as_active(monkeypatch) -> None:
-    """启动期读取账本：仅 syncing 行标记 active，ingested/failed 不阻断。"""
+def test_startup_restores_syncing_and_failed_projects_as_active(monkeypatch) -> None:
+    """启动期读取账本：syncing 与 failed 行都标记 blocked，ingested 不阻断。"""
     rows = [
         {"id": "project-syncing", "status": ONTOLOGY_STATUS_SYNCING},
         {"id": "project-ingested", "status": ONTOLOGY_STATUS_INGESTED},
@@ -260,7 +265,88 @@ def test_startup_restores_syncing_projects_as_active(monkeypatch) -> None:
         admin_mod._prepare_runtime()
         assert is_active("project-syncing") is True
         assert is_active("project-ingested") is False
-        assert is_active("project-failed") is False
+        assert is_active("project-failed") is True
     finally:
         mark_finished("project-syncing")
+        mark_finished("project-failed")
     assert is_active("project-syncing") is False
+    assert is_active("project-failed") is False
+
+
+# ===========四、写入阶段失败阻断与恢复==========
+@pytest.mark.parametrize(
+    "stack",
+    [
+        FakeStack(upsert_error=RuntimeError("写入失败")),
+        FakeStack(delete_error=RuntimeError("清理失败")),
+        FakeStack(replace_error=RuntimeError("账本失败")),
+    ],
+    ids=["upsert", "delete_stale", "replace_model"],
+)
+def test_write_phase_failure_blocks_retrieval_until_success(tmp_path, stack) -> None:
+    """写入/清理/账本任一阶段失败后项目保持 blocked，检索明确拒绝。"""
+    _, indexer = _make(tmp_path, stack)
+    try:
+        with pytest.raises(RuntimeError):
+            indexer.sync()
+        assert is_active(MOCK_PROJECT_ID) is True
+        retriever = _retriever(tmp_path)
+        with pytest.raises(RuntimeError, match="上次同步失败待重建") as excinfo:
+            retriever.search("查询", project_id=MOCK_PROJECT_ID)
+        assert MOCK_PROJECT_ID in str(excinfo.value)
+    finally:
+        mark_finished(MOCK_PROJECT_ID)
+    assert is_active(MOCK_PROJECT_ID) is False
+
+
+@pytest.mark.parametrize(
+    "stack",
+    [
+        FakeStack(client_error=RuntimeError("拉取失败")),
+        FakeStack(ensure_error=RuntimeError("集合失败")),
+        FakeStack(encode_error=RuntimeError("编码失败")),
+    ],
+    ids=["fetch", "ensure_collection", "encode"],
+)
+def test_pre_write_failure_does_not_block_retrieval(tmp_path, stack) -> None:
+    """拉取/集合准备/编码失败时未写数据，不进入 blocked 状态。"""
+    _, indexer = _make(tmp_path, stack)
+    with pytest.raises(RuntimeError):
+        indexer.sync()
+    assert is_active(MOCK_PROJECT_ID) is False
+
+
+def test_validation_failure_does_not_block_retrieval(tmp_path) -> None:
+    """校验失败发生在写入前，不阻断后续检索。"""
+    from ontology_indexer_fakes import _broken_model
+
+    _, indexer = _make(tmp_path, FakeStack(data=_broken_model()))
+    with pytest.raises(ValueError):
+        indexer.sync()
+    assert is_active(MOCK_PROJECT_ID) is False
+
+
+def test_successful_sync_clears_blocked_state(tmp_path) -> None:
+    """启动恢复/失败留下的 blocked 在下一次成功同步后解除。"""
+    mark_blocked(MOCK_PROJECT_ID)
+    assert is_active(MOCK_PROJECT_ID) is True
+    _, indexer = _make(tmp_path)
+    try:
+        result = indexer.sync()
+        assert result["skipped"] is False
+        assert is_active(MOCK_PROJECT_ID) is False
+    finally:
+        mark_finished(MOCK_PROJECT_ID)
+
+
+def test_sync_emits_progress_logs(tmp_path, caplog) -> None:
+    """同步关键阶段输出定界中文进度日志（含项目、阶段与序号/总数）。"""
+    caplog.set_level("INFO", logger="rag-servers")
+    _, indexer = _make(tmp_path)
+    indexer.sync()
+    text = caplog.text
+    assert "====本体同步进度==" in text
+    assert f"项目 {MOCK_PROJECT_ID}" in text
+    for stage in ("拉取完成（1/6）", "校验完成（2/6）", "编码批次（1/1）",
+                  "写入完成（4/6）", "清理完成（5/6）", "账本完成（6/6）"):
+        assert stage in text

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import retrieval.ontology as ontology_mod
 import retrieval.service as service_mod
 import retrieval.trace as trace_mod
+from base.create_logger import bind_request_id, reset_request_id
 from retrieval.service import RetrievalService, RetrievalTarget
 from retrieval.trace import (
     close_trace_writer,
@@ -238,6 +239,39 @@ def test_search_ontology_wraps_trace_and_restores_context(
     assert current_trace() is None
     trace_mod.flush_trace()
     assert _read_last(path)["filters"]["project_id"] == project_id
+
+
+def test_direct_search_ontology_trace_readable_without_explicit_flush(
+    tmp_path, monkeypatch
+) -> None:
+    """直接调用 search_ontology（非 HTTP）后不调用 flush 即可读取 trace 文件。"""
+    path = _trace_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(trace_mod.config, "TRACE_BUFFER_SIZE", 32)
+    monkeypatch.setattr(trace_mod.config, "LOG_FLUSH_INTERVAL_SECONDS", 60)
+
+    def fake_search(query, **kwargs):
+        """返回空结果的本体检索替身。"""
+        return []
+
+    monkeypatch.setattr(
+        ontology_mod,
+        "_get_ontology_retriever",
+        lambda: SimpleNamespace(search=fake_search),
+    )
+    project_id = ontology_mod.ontology_config.PROJECT_ID
+    # 显式绑定非 HTTP 默认上下文，避免其它用例残留的请求标识影响判定。
+    token = bind_request_id("-")
+    try:
+        close_trace_writer()
+        assert not Path(path).exists()
+        ontology_mod.search_ontology("直接调用查询", project_id=project_id)
+        payload = _read_last(path)
+        assert payload["trace_id"] == get_last_trace_id()
+        assert payload["request_id"] == "-"
+        assert payload["filters"]["project_id"] == project_id
+    finally:
+        reset_request_id(token)
+        close_trace_writer()
 
 
 # ===========五、HTTP 响应后独立消费者读取 trace==========

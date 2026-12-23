@@ -14,6 +14,7 @@ top_k。单项目失败不阻断其它项目，结果的 ``errors`` 列出失败
 
 import contextvars
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -37,6 +38,32 @@ from retrieval.trace import get_last_trace_id
 
 # _config：共享配置实例（多项目并发度与参数上限动态读取）。
 _config = shared_config()
+# _search_semaphore / _search_semaphore_limit：进程级全局并发检索任务信号量及其
+# 容量快照（按配置创建；配置热加载变更容量时替换，已进入任务仍释放原先获取的信号量）。
+_search_semaphore: threading.BoundedSemaphore | None = None
+_search_semaphore_limit: int | None = None
+# _search_semaphore_lock：信号量惰性创建与容量替换的互斥锁。
+_search_semaphore_lock = threading.Lock()
+
+
+def _acquire_search_slot() -> threading.BoundedSemaphore:
+    """获取与当前配置容量匹配的全局检索信号量并占用一个槽位。
+
+    Returns:
+        已占用的信号量实例（调用方必须在 finally 中释放同一实例）。
+    Raises:
+        Exception: 信号量等待过程中的异常原样向上传播。
+    """
+    global _search_semaphore, _search_semaphore_limit
+    # limit：本次获取时读取的并发上限（热加载后的新值在下一次获取即生效）。
+    limit = _config.MAX_CONCURRENT_SEARCH_TASKS
+    with _search_semaphore_lock:
+        if _search_semaphore is None or _search_semaphore_limit != limit:
+            _search_semaphore = threading.BoundedSemaphore(limit)
+            _search_semaphore_limit = limit
+        semaphore = _search_semaphore
+    semaphore.acquire()
+    return semaphore
 
 
 def _coerce_payload(value):
@@ -90,15 +117,29 @@ def _run_ontology_search(
     query: str,
     request: RetrievalSearchRequest,
 ) -> tuple[dict, str]:
-    """执行单项目本体检索并返回结果与 trace_id（可在工作线程中运行）。"""
-    payload = ontology_service.search_ontology(
-        query,
-        top_k=request.top_k,
-        element_type=request.filters.element_types,
-        score_threshold=request.score_threshold,
-        include_disabled=request.filters.include_disabled,
-        project_id=project_id,
-    )
+    """执行单项目本体检索并返回结果与 trace_id（可在工作线程中运行）。
+
+    Args:
+        project_id: 目标本体项目 ID。
+        query: 查询文本。
+        request: 已校验的检索请求（top_k / 过滤条件来源）。
+    Returns:
+        二元组（检索载荷字典，最近一次 trace_id）。
+    Raises:
+        Exception: 全局信号量获取失败或底层检索失败时原样抛出。
+    """
+    semaphore = _acquire_search_slot()
+    try:
+        payload = ontology_service.search_ontology(
+            query,
+            top_k=request.top_k,
+            element_type=request.filters.element_types,
+            score_threshold=request.score_threshold,
+            include_disabled=request.filters.include_disabled,
+            project_id=project_id,
+        )
+    finally:
+        semaphore.release()
     return payload, get_last_trace_id()
 
 

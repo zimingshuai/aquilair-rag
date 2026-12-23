@@ -237,6 +237,9 @@ class Config:
         self.MAX_CONCURRENT_PROJECTS = self.cf.getint(
             "retrieval", "max_concurrent_projects", fallback=4
         )
+        # MAX_CONCURRENT_SEARCH_TASKS：进程级全局并发检索任务上限
+        # （跨请求共享的信号量容量，限制同时在跑的单项目检索任务数）。
+        self.MAX_CONCURRENT_SEARCH_TASKS = self.cf.getint("retrieval", "max_concurrent_search_tasks", fallback=16)
         # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 基文件（绝对路径）；
         # 实际写入 <其所在目录>/YYYY-MM-DD/<其文件名>；留空时只写应用日志
         # 中的检索摘要行。日志根目录被 RAG_LOG_DIR 覆盖时，trace JSONL 一并

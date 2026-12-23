@@ -11,8 +11,11 @@ import threading
 
 from ingestion.ontology.sync_state import (
     is_active,
+    mark_blocked,
+    mark_failed,
     mark_finished,
     mark_started,
+    mark_write_started,
 )
 
 
@@ -44,7 +47,53 @@ def test_projects_are_isolated() -> None:
         mark_finished(active_project)
 
 
-# ===========二、线程安全==========
+# ===========二、阶段状态机==========
+def test_write_phase_failure_becomes_blocked_and_finish_clears() -> None:
+    """写入阶段失败转为 blocked，重复开始/写入不解除，成功结束才清除。"""
+    project_id = "test-sync-blocked-project"
+    try:
+        mark_started(project_id)
+        assert is_active(project_id) is True
+        mark_write_started(project_id)
+        mark_failed(project_id)
+        assert is_active(project_id) is True  # writing 失败 → blocked
+        # blocked 下再次开始/写入/失败均保持阻断。
+        mark_started(project_id)
+        mark_write_started(project_id)
+        mark_failed(project_id)
+        assert is_active(project_id) is True
+    finally:
+        mark_finished(project_id)
+    assert is_active(project_id) is False
+
+
+def test_failure_before_write_releases_state() -> None:
+    """syncing 阶段失败不阻断检索；未知项目失败同样保持非 active。"""
+    project_id = "test-sync-prewrite-project"
+    mark_started(project_id)
+    mark_failed(project_id)
+    assert is_active(project_id) is False
+    mark_failed("test-sync-unknown-project")
+    assert is_active("test-sync-unknown-project") is False
+
+
+def test_mark_blocked_persists_until_finished() -> None:
+    """启动恢复标记的 blocked 在开始/写入后仍阻断，直到成功结束清除。"""
+    project_id = "test-sync-restart-project"
+    try:
+        mark_blocked(project_id)
+        assert is_active(project_id) is True
+        mark_started(project_id)
+        assert is_active(project_id) is True
+        mark_write_started(project_id)
+        assert is_active(project_id) is True
+        mark_finished(project_id)
+        assert is_active(project_id) is False
+    finally:
+        mark_finished(project_id)
+
+
+# ===========三、线程安全==========
 def test_concurrent_mark_and_check_is_thread_safe() -> None:
     """验证并发标记/检查/释放不产生竞态异常且最终全部释放。"""
     project_id = "test-sync-threaded-project"

@@ -9,7 +9,8 @@
 按配置保留前若干字符（``[logger] trace_query_max_chars``）。写入失败只
 告警，不打断检索主链路。写入经进程内持久写入器缓冲（``trace_buffer_size``
 与 ``flush_interval_seconds``），达到阈值、定时、显式 ``flush_trace()``
-或 HTTP 响应头发出前由中间件 flush 时落盘。
+或 HTTP 响应头发出前由中间件 flush 时落盘；非 HTTP 上下文（request_id 为
+``-``，如直接调用 ``search_ontology``）在 ``finish_trace`` 写入后立即 flush。
 """
 
 import atexit
@@ -301,6 +302,9 @@ def finish_trace(trace: RetrievalTrace) -> None:
         )
         try:
             _append_trace_file(payload)
+            # 非 HTTP 上下文没有中间件响应前 flush，写入后立即落盘供直接调用方读取。
+            if trace.request_id == "-":
+                flush_trace()
         except Exception as exc:
             logger.warning("====检索 trace 落盘失败==: %s", exc)
     finally:

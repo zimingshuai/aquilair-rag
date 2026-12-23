@@ -333,7 +333,8 @@ class OntologyRetriever:
         for target_id in target_ids:
             if is_sync_active(target_id):
                 raise RuntimeError(
-                    f"本体项目 {target_id} 正在同步，暂不可检索，请等待同步完成后重试"
+                    f"本体项目 {target_id} 正在同步/上次同步失败待重建，"
+                    "暂不可检索，请等待同步完成后重试"
                 )
 
     @staticmethod

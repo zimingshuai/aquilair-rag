@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 import api.admin as admin_mod
 import api.health as health_mod
 from api.admin import create_admin_app
+from vector_store.schemas import project_collection_name
 
 
 @pytest.fixture()
@@ -114,19 +115,22 @@ class _FakeHealthConfig:
 
 
 class _FakeOntologyConfig:
-    """本体配置替身（目标 database 与账本集合名为假值）。"""
+    """本体配置替身（目标 database、集合前缀与账本集合名为假值）。"""
 
     DATABASE_NAME = "db-health-test"
     LEDGER_COLLECTION_NAME = "ledger-health-test"
+    COLLECTION_PREFIX = "elements_health_test"
+    PROJECT_IDS = ()
 
 
 class _FakeMilvusClient:
-    """MilvusClient 替身：记录账本探测调用，可模拟集合缺失或 RPC 异常。"""
+    """MilvusClient 替身：记录集合探测/加载调用，可模拟缺失、加载失败或 RPC 异常。"""
 
-    def __init__(self, has_ledger=True, error=None):
-        """保存探测结果与故障异常。"""
-        self.has_ledger = has_ledger
+    def __init__(self, missing=None, error=None, load_errors=None):
+        """保存缺失集合、全局异常与按集合注入的加载异常。"""
+        self.missing = set(missing or ())
         self.error = error
+        self.load_errors = dict(load_errors or {})
         self.has_calls = []
         self.load_calls = []
         self.closed = False
@@ -136,11 +140,13 @@ class _FakeMilvusClient:
         self.has_calls.append(collection_name)
         if self.error is not None:
             raise self.error
-        return self.has_ledger
+        return collection_name not in self.missing
 
     def load_collection(self, collection_name):
-        """记录集合加载调用。"""
+        """记录集合加载调用，命中注入故障时抛出。"""
         self.load_calls.append(collection_name)
+        if collection_name in self.load_errors:
+            raise self.load_errors[collection_name]
 
     def close(self):
         """标记客户端已关闭。"""
@@ -170,7 +176,7 @@ def _install_health_configs(monkeypatch):
 def test_milvus_probe_uses_target_database_and_loads_ledger(monkeypatch) -> None:
     """探测连接目标本体 database，确认账本集合存在并加载后关闭客户端。"""
     _install_health_configs(monkeypatch)
-    stub = _FakeMilvusClient(has_ledger=True)
+    stub = _FakeMilvusClient()
     calls = _install_milvus_client(monkeypatch, stub)
     assert health_mod._check_milvus() == "ok"
     assert calls == [
@@ -189,7 +195,7 @@ def test_milvus_probe_uses_module_readiness_timeout(monkeypatch) -> None:
     """RPC 探测客户端超时统一取自模块 READINESS_TIMEOUT_SECONDS 快照。"""
     _install_health_configs(monkeypatch)
     monkeypatch.setattr(health_mod, "READINESS_TIMEOUT_SECONDS", 2.75)
-    stub = _FakeMilvusClient(has_ledger=True)
+    stub = _FakeMilvusClient()
     calls = _install_milvus_client(monkeypatch, stub)
     assert health_mod._milvus_rpc_reachable() is True
     assert calls[0]["timeout"] == 2.75
@@ -198,7 +204,7 @@ def test_milvus_probe_uses_module_readiness_timeout(monkeypatch) -> None:
 def test_readyz_reports_error_when_target_ledger_missing(monkeypatch) -> None:
     """目标 database 缺少账本集合时未就绪，不触发加载并关闭客户端。"""
     _install_health_configs(monkeypatch)
-    stub = _FakeMilvusClient(has_ledger=False)
+    stub = _FakeMilvusClient(missing={_FakeOntologyConfig.LEDGER_COLLECTION_NAME})
     _install_milvus_client(monkeypatch, stub)
     assert health_mod._check_milvus() == "error"
     assert stub.load_calls == []
@@ -218,7 +224,67 @@ def test_readyz_reports_error_and_logs_when_rpc_raises(monkeypatch, caplog) -> N
     assert stub.closed is True
 
 
+def test_milvus_probe_checks_all_project_element_collections(monkeypatch) -> None:
+    """探测按项目 ID 经 project_collection_name 派生并加载每个元素集合。"""
+    _install_health_configs(monkeypatch)
+    health_mod.ontology_config.PROJECT_IDS = ("proj-a", "proj-b")
+    stub = _FakeMilvusClient()
+    _install_milvus_client(monkeypatch, stub)
+    expected = [_FakeOntologyConfig.LEDGER_COLLECTION_NAME] + [
+        project_collection_name(_FakeOntologyConfig.COLLECTION_PREFIX, pid)
+        for pid in ("proj-a", "proj-b")
+    ]
+    assert health_mod._check_milvus() == "ok"
+    assert stub.has_calls == expected
+    assert stub.load_calls == expected
+    assert stub.closed is True
+
+
+def test_readyz_reports_error_when_project_collection_missing(monkeypatch, caplog) -> None:
+    """任一项目元素集合缺失时未就绪，记录中文 warning 并关闭客户端。"""
+    _install_health_configs(monkeypatch)
+    health_mod.ontology_config.PROJECT_IDS = ("proj-a",)
+    missing = project_collection_name(_FakeOntologyConfig.COLLECTION_PREFIX, "proj-a")
+    stub = _FakeMilvusClient(missing={missing})
+    _install_milvus_client(monkeypatch, stub)
+    caplog.set_level("WARNING")
+    assert health_mod._check_milvus() == "error"
+    assert "====就绪检查失败==" in caplog.text
+    assert missing in caplog.text
+    assert stub.load_calls == [_FakeOntologyConfig.LEDGER_COLLECTION_NAME]
+    assert stub.closed is True
+
+
+def test_readyz_reports_error_when_project_collection_load_fails(monkeypatch, caplog) -> None:
+    """任一项目元素集合加载失败时未就绪，记录中文 warning 并关闭客户端。"""
+    _install_health_configs(monkeypatch)
+    health_mod.ontology_config.PROJECT_IDS = ("proj-a",)
+    target = project_collection_name(_FakeOntologyConfig.COLLECTION_PREFIX, "proj-a")
+    stub = _FakeMilvusClient(load_errors={target: RuntimeError("load timeout")})
+    _install_milvus_client(monkeypatch, stub)
+    caplog.set_level("WARNING")
+    assert health_mod._check_milvus() == "error"
+    assert "====就绪检查失败==" in caplog.text
+    assert target in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert stub.closed is True
+
+
 # ===========四、访问日志调用方与安全/压缩==========
+def test_metrics_access_log_records_admin_caller(client, caplog) -> None:
+    """管理鉴权依赖成功后 /metrics 访问日志 caller 记录为 admin。"""
+    caplog.set_level("INFO", logger="rag-servers")
+    response = client.get("/metrics", headers=_auth())
+    assert response.status_code == 200
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("access ")
+    ]
+    assert any("path=/metrics" in message and "caller=admin" in message
+               for message in messages)
+
+
 def test_v1_access_log_records_caller_name(monkeypatch, caplog) -> None:
     """v1 请求的访问日志记录鉴权得到的调用方名称。"""
     from tests.v1_test_support import build_v1_env, install_api_key

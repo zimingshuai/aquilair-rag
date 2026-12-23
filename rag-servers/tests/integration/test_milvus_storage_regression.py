@@ -18,6 +18,7 @@ from milvus_it_support import (
     RecordingMilvusClient,
     close_quietly,
     connect_milvus,
+    dense_vector,
     drop_collections_quietly,
     integration_enabled,
     load_configs,
@@ -26,7 +27,7 @@ from milvus_it_support import (
     temp_collection_name,
     temp_project_id,
 )
-from vector_store.collection import CollectionSpec, VectorCollection
+from vector_store.collection import CollectionSpec, VectorCollection, query_all_strong
 from vector_store.ontology_store import OntologyStore
 
 
@@ -117,6 +118,68 @@ def test_strong_count_and_query_ids_on_eventually_collection() -> None:
     finally:
         drop_collections_quietly(raw, collection_name)
         close_quietly(raw)
+
+
+def test_query_all_strong_limit_and_predicate_cursor_semantics() -> None:
+    """真实 Milvus 上验证有界游标分页：limit/predicate 语义与达到上限即停止分页。
+
+    Returns:
+        None；断言失败说明 limit 未截断、predicate 顺序错误或临时集合残留。
+    """
+    app_config, ontology_config = load_configs()
+    raw = connect_milvus(app_config, ontology_config)
+    client = RecordingMilvusClient(raw)
+    collection_name = temp_collection_name()
+    collection = VectorCollection(client, collection_name, _strong_collection_spec())
+    residue = True
+    try:
+        collection.ensure()
+        collection.upsert(
+            [
+                {
+                    "id": f"row-{index}",
+                    "dense_vector": dense_vector(index, dim=4),
+                    "sparse_vector": {index + 1: 1.0},
+                    "tag": "keep" if index in (1, 3) else "drop",
+                }
+                for index in reversed(range(5))
+            ]
+        )
+        limited = query_all_strong(
+            client,
+            collection_name,
+            expression='tag in ["keep", "drop"]',
+            output_fields=["id", "tag"],
+            batch_size=1,
+            limit=3,
+        )
+        assert [row["id"] for row in limited] == ["row-0", "row-1", "row-2"]
+        page_calls = [call for call in client.calls_named("query") if call.get("order_by")]
+        # limit=3、batch_size=1：三页各 1 条，达到上限后不再发第 4 次 query。
+        assert len(page_calls) == 3
+        assert all(call["limit"] == 1 for call in page_calls)
+        assert all(call["order_by"] == ["id:asc"] for call in page_calls)
+        assert all(call["consistency_level"] == "Strong" for call in page_calls)
+        before = len(client.calls_named("query"))
+        filtered = query_all_strong(
+            client,
+            collection_name,
+            expression='tag in ["keep", "drop"]',
+            output_fields=["id", "tag"],
+            batch_size=2,
+            limit=1,
+            predicate=lambda row: row.get("tag") == "keep",
+        )
+        assert [row["id"] for row in filtered] == ["row-1"]
+        # batch=2 首屏含 row-0、row-1，命中 row-1 达到 limit=1 即停止（仅 1 次 query）。
+        assert len(client.calls_named("query")) - before == 1
+        with pytest.raises(ValueError, match="limit"):
+            query_all_strong(client, collection_name, batch_size=2, limit=0)
+    finally:
+        drop_collections_quietly(raw, collection_name)
+        residue = raw.has_collection(collection_name)
+        close_quietly(raw)
+    assert residue is False
 
 
 # ===========二、delete_stale 分批差集删除==========
