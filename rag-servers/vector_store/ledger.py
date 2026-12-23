@@ -10,8 +10,10 @@ timeout）、可选注入客户端与日志记录器；子类提供的字段定�
 ``[0.0, 0.0]`` 并建 FLAT + IP 索引（稠密向量维度服务端要求 2~32768）。
 """
 
+import threading
 from typing import Any
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import CollectionSchema, DataType, FieldSchema, MilvusClient
 from pymilvus.milvus_client.index import IndexParams
 
@@ -27,6 +29,8 @@ PLACEHOLDER_INDEX_TYPE = "FLAT"
 PLACEHOLDER_METRIC_TYPE = "IP"
 # PLACEHOLDER_COLLECTION_DESCRIPTION：账本集合说明文本（建集合时写入）。
 PLACEHOLDER_COLLECTION_DESCRIPTION = "ledger (placeholder vector only)"
+# LEDGER_READ_CONSISTENCY_LEVEL：账本读操作一致性级别（写后立即可读，避免轮询/对账读旧值）。
+LEDGER_READ_CONSISTENCY_LEVEL = "Strong"
 
 
 # ===========二、占位向量字段构造==========
@@ -92,6 +96,8 @@ class MilvusLedgerBase:
         self._timeout = timeout
         # _client：注入的 Milvus 客户端或测试替身；None 表示尚未创建。
         self._client = client
+        # _client_lock：并发首次使用时惰性创建客户端的互斥锁。
+        self._client_lock = threading.Lock()
         # logger：日志记录器（默认取项目统一日志器）。
         self.logger = logger if logger is not None else default_logger
 
@@ -104,14 +110,16 @@ class MilvusLedgerBase:
             Exception: 客户端创建失败时透传客户端异常。
         """
         if self._client is None:
-            # client_kwargs：连接参数（timeout 仅在显式配置时传入）。
-            client_kwargs: dict[str, Any] = {
-                "uri": f"http://{self._host}:{self._port}",
-                "db_name": self._database,
-            }
-            if self._timeout is not None:
-                client_kwargs["timeout"] = self._timeout
-            self._client = MilvusClient(**client_kwargs)
+            with self._client_lock:
+                if self._client is None:
+                    # client_kwargs：连接参数（timeout 仅在显式配置时传入）。
+                    client_kwargs: dict[str, Any] = {
+                        "uri": f"http://{self._host}:{self._port}",
+                        "db_name": self._database,
+                    }
+                    if self._timeout is not None:
+                        client_kwargs["timeout"] = self._timeout
+                    self._client = MilvusClient(**client_kwargs)
         return self._client
 
     def _fields_definition(self) -> list[FieldSchema]:

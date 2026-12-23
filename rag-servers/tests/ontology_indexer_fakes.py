@@ -29,6 +29,7 @@ DEFAULT_INDEXED_TYPES = "rule,action,function"
 EXPECTED_INGEST_SEQUENCE = [
     "fetch",
     "get_model",
+    "mark_syncing",
     "builder",
     "ensure_collection",
     "encode",
@@ -66,6 +67,8 @@ class FakeStack:
         elements_by_project=None,
         model_rows_by_project=None,
         data_by_project=None,
+        count_error=None,
+        count_value=None,
     ) -> None:
         """保存各角色预设数据与故障注入项。
 
@@ -117,6 +120,9 @@ class FakeStack:
         self.wrong_count_batch = wrong_count_batch
         # after_call：fetch 记录日志后、返回前的回调（并发重入用例）。
         self.after_call = after_call
+        # count_error / count_value：store.count 故障注入与预设返回值。
+        self.count_error = count_error
+        self.count_value = count_value
         self.batch_counter = 0  # encode 已执行批次序号
         # 断言状态：单元化入参、账本查询参数、写入与失败标记记录。
         self.received_model = None  # builder 最近收到的 ModelIndex
@@ -206,6 +212,23 @@ class FakeStack:
         self.failed_args.append((model_id, platform_url, error_msg))
         if self.mark_error is not None:
             raise self.mark_error
+
+    def mark_syncing(self, model_id, platform_url):
+        """ledger 角色：记录同步中状态标记调用。"""
+        self.call_log.append("mark_syncing")
+
+    def count(self, project_id):
+        """store 角色：记录计数对账调用并按预设返回实际元素数。"""
+        self.call_log.append("count")
+        if self.count_error is not None:
+            raise self.count_error
+        if self.count_value is not None:
+            return self.count_value
+        if self.model_rows_by_project is not None and project_id in self.model_rows_by_project:
+            row = self.model_rows_by_project[project_id]
+        else:
+            row = self.model_row
+        return int((row or {}).get("element_count") or 0)
 
     def encode(self, texts):
         """embedder 角色：记录批次文本，故障或数量不符时按预设行为返回/抛错。"""

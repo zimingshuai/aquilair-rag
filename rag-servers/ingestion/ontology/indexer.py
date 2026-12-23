@@ -20,8 +20,6 @@
 清理不走本链路（由管理端点 / 人工 drop）。
 """
 
-import hashlib
-import json
 import threading
 import time
 from collections import Counter
@@ -29,13 +27,18 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 
 from base.create_logger import logger
+from base.metrics import observe_ontology_sync
 from vector_store.embedding_client import EmbeddingClient, embedding_client
 from base.config import OntologyConfig
 from ingestion.ontology.element_contract import validate_elements
 from ingestion.ontology.elements import build_elements
-from vector_store.ontology_ledger import ONTOLOGY_STATUS_INGESTED, OntologyLedger
+from vector_store.ontology_ledger import (
+    ONTOLOGY_STATUS_INGESTED,
+    OntologyLedger,
+)
 from ingestion.ontology.metadata_client import MetadataClient
 from ingestion.ontology.model import ModelIndex
+from ingestion.ontology.snapshot_hash import compute_snapshot_hash
 from vector_store.ontology_store import OntologyStore
 from ingestion.ontology.validate import validate_model
 
@@ -65,50 +68,7 @@ class OntologySyncBusyError(RuntimeError):
     """已有一轮同步在执行时抛出（同步串行执行，不允许并发重入）。"""
 
 
-# ===========二、快照哈希==========
-def _strip_position(value: object) -> object:
-    """递归剔除字典中的 ``position`` 键（画布坐标），不修改入参。
-
-    Args:
-        value: 任意嵌套结构（dict / list / 标量）。
-    Returns:
-        剔除 ``position`` 后的新结构；标量原样返回。
-    """
-    if isinstance(value, dict):
-        return {
-            key: _strip_position(item)
-            for key, item in value.items()
-            if key != "position"
-        }
-    if isinstance(value, list):
-        return [_strip_position(item) for item in value]
-    return value
-
-
-def compute_snapshot_hash(data: dict) -> str:
-    """计算工作区模型快照的内容哈希（变更检测依据）。
-
-    先递归剔除所有字典中的 ``position`` 键——画布坐标只反映布局拖动，
-    不应触发重建；再对剩余结构做规范化 JSON（``ensure_ascii=False``、
-    键排序、紧凑分隔符、不可序列化对象取 ``str``）后取 sha256。
-
-    Args:
-        data: 工作区模型原始 dict（纯函数，不做修改）。
-    Returns:
-        sha256 十六进制摘要文本。
-    """
-    # normalized：剔除坐标后的规范化 JSON 文本；default=str 容忍不可序列化对象。
-    normalized = json.dumps(
-        _strip_position(data),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
-# ===========三、同步编排==========
+# ===========二、同步编排==========
 class OntologyIndexer:
     """本体元数据同步编排器：把各配置项目的工作区模型全量写入 Milvus 与账本。
 
@@ -158,14 +118,11 @@ class OntologyIndexer:
         self.config = config
         # _project_ids_override：构造注入的项目列表覆盖（None 表示动态跟随配置）。
         self._project_ids_override = tuple(project_ids) if project_ids else None
-        # platform_url：平台地址（账本行写入使用）。
-        self.platform_url = config.PLATFORM_BASE_URL
-        # indexed_element_types：入库并参与检索的元素类型（构造时固化；
-        # 单元化只构建该集合内的元素）。
-        self.indexed_element_types = (
+        # _indexed_element_types_override：构造注入的入库类型覆盖（None 表示跟随配置）。
+        self._indexed_element_types_override = (
             tuple(indexed_element_types)
             if indexed_element_types is not None
-            else tuple(config.INDEXED_ELEMENT_TYPES)
+            else None
         )
         # 协作组件：平台拉取、Milvus 存储、Milvus 账本与双向量编码。
         self.client = client or MetadataClient(config)
@@ -177,6 +134,18 @@ class OntologyIndexer:
         # _sync_lock：同步互斥锁（非阻塞获取，保证同一实例串行同步）。
         self._sync_lock = threading.Lock()
         self.logger = logger
+
+    @property
+    def platform_url(self) -> str:
+        """平台接口根地址（动态读取配置，热加载后生效）。"""
+        return self.config.PLATFORM_BASE_URL
+
+    @property
+    def indexed_element_types(self) -> tuple[str, ...]:
+        """当前生效的入库元素类型（构造覆盖优先，否则动态读取配置）。"""
+        if self._indexed_element_types_override is not None:
+            return self._indexed_element_types_override
+        return tuple(self.config.INDEXED_ELEMENT_TYPES)
 
     @property
     def project_ids(self) -> tuple[str, ...]:
@@ -247,9 +216,14 @@ class OntologyIndexer:
         projects: dict[str, dict] = {}
         failures: dict[str, Exception] = {}
         for project_id in targets:
+            sync_started = time.perf_counter()
             try:
                 projects[project_id] = self._sync_one(project_id, force)
+                observe_ontology_sync(
+                    "success", time.perf_counter() - sync_started
+                )
             except Exception as exc:
+                observe_ontology_sync("error", time.perf_counter() - sync_started)
                 failures[project_id] = exc
                 self.logger.error(
                     "====本体同步项目失败==: 项目 %s，原因 %s", project_id, exc
@@ -290,12 +264,25 @@ class OntologyIndexer:
             raise
         #   3. 快照哈希：剔除画布坐标后作为变更检测基准。
         content_hash = compute_snapshot_hash(data)
-        #   4. 变更检测：非强制、账本行已入库且哈希一致时跳过。
+        #   4. 变更检测：非强制、账本行已入库、哈希一致且集合实际元素数与账本一致时跳过。
         if not force:
             existing = self._fetch_ledger_model(project_id)
             if self._unchanged(existing, content_hash):
-                return self._skipped_result(project_id, existing)
-        #   5. 建索引并校验模型：校验不通过拒绝入库；步骤意外异常同样先标记再抛出。
+                if self._collection_matches_ledger(project_id, existing):
+                    return self._skipped_result(project_id, existing)
+                self.logger.warning(
+                    "====本体同步跳过前对账失败，改为重建入库==: 项目 %s，"
+                    "账本记录元素 %s 个，但集合实际计数不一致",
+                    project_id,
+                    existing.get("element_count", 0),
+                )
+        #   5. 标记同步中（进程中途崩溃后状态保持 syncing，下次不会误跳过）。
+        try:
+            self.ledger.mark_syncing(project_id, self.platform_url)
+        except Exception as exc:
+            self._mark_failed(project_id, f"更新账本同步中状态失败：{exc}")
+            raise
+        #   6. 建索引并校验模型：校验不通过拒绝入库；步骤意外异常同样先标记再抛出。
         try:
             model = ModelIndex(data, project_id)
             result = validate_model(model)
@@ -319,9 +306,9 @@ class OntologyIndexer:
             raise
         #   8. 分批编码：按配置批大小切批，逐批编码并校验返回数量。
         dense_vectors, sparse_vectors = self._encode_batches(elements, project_id)
-        #   9. 写 Milvus：先 upsert 新行（同主键覆盖，不堆积物理重复版本），
-        #      再删除不在新主键内的旧行——避免「先删后写」窗口内检索为空或
-        #      半成品；清理失败标记后重试。
+        #   10. 写 Milvus：先 upsert 新行（同主键覆盖，不堆积物理重复版本），
+        #      再按批删除不在新主键内的旧行——避免「先删后写」窗口内检索为空
+        #      或半成品；清理失败标记后重试。
         rows = self._build_rows(elements, dense_vectors, sparse_vectors)
         try:
             self.store.upsert(project_id, rows)
@@ -380,6 +367,30 @@ class OntologyIndexer:
             self._mark_failed(project_id, f"查询本体账本模型行失败：{exc}")
             raise
 
+    def _collection_matches_ledger(
+        self, project_id: str, existing: dict
+    ) -> bool:
+        """校验项目元素集合实际元素数是否与账本记录一致（跳过前对账）。
+
+        Args:
+            project_id: 本体项目 ID。
+            existing: 账本模型行（element_count 为上次成功入库数）。
+        Returns:
+            实际计数与账本 element_count 一致返回 True；集合缺失、查询失败
+            或计数不一致返回 False（由调用方改为重建入库）。
+        """
+        expected_count = int(existing.get("element_count") or 0)
+        try:
+            actual_count = int(self.store.count(project_id))
+        except Exception as exc:
+            self.logger.warning(
+                "====本体集合计数校验失败==: 项目 %s，%s",
+                project_id,
+                exc,
+            )
+            return False
+        return actual_count == expected_count
+
     @staticmethod
     def _unchanged(existing: dict | None, content_hash: str) -> bool:
         """判断账本行是否表示「内容未变且已成功入库」。
@@ -416,7 +427,7 @@ class OntologyIndexer:
             "model_id": project_id,
             "revision": skipped_revision,
             "skipped": True,
-            "element_count": 0,
+            "element_count": int(existing.get("element_count") or 0),
             "counts_by_type": {},
             "warnings": [],
             "synced_at": None,

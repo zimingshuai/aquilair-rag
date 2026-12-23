@@ -14,14 +14,22 @@
 """
 
 import configparser
+import hashlib
+import logging
 import os
+import threading
+from collections.abc import Callable
 
 from base.api_keys import parse_api_keys
 from base.config_constants import (
     PROJECT_ROOT,
+    VALID_BOOLEAN_TEXTS as VALID_BOOLEAN_TEXTS,
+    VALID_FUSION_STRATEGIES as VALID_FUSION_STRATEGIES,
+    VALID_LOG_LEVELS as VALID_LOG_LEVELS,
     VALID_METRIC_TYPES as VALID_METRIC_TYPES,
     resolve_config_path,
 )
+from base.config_validation import validate_config
 from base.ontology_config import (
     OntologyConfig as OntologyConfig,
     append_project_id_to_config as append_project_id_to_config,
@@ -29,6 +37,10 @@ from base.ontology_config import (
     parse_project_ids as parse_project_ids,
     shared_ontology_config as shared_ontology_config,
 )
+
+# _config_logger：配置模块专用日志器（不依赖 base.create_logger，避免循环导入；
+# 日志器尚未配置时标准 logging 仍可安全输出到 lastResort）。
+_config_logger = logging.getLogger("rag-servers")
 
 
 # ===========一、环境变量覆盖名==========
@@ -47,16 +59,30 @@ API_KEYS_ENV = "RAG_API_KEYS"
 # JSONL 一并迁到该目录，用于评估/临时服务与生产日志隔离）。
 LOG_DIR_ENV = "RAG_LOG_DIR"
 
-# ===========一 A、枚举合法取值==========
-# VALID_FUSION_STRATEGIES：[retrieval] fusion_strategy 合法取值。
-VALID_FUSION_STRATEGIES = ("weighted", "rrf")
-# VALID_LOG_LEVELS：日志级别合法取值（[logger] console_level / file_level）。
-VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-# VALID_BOOLEAN_TEXTS：布尔配置项合法文本（[retrieval] trace_path_details）。
-VALID_BOOLEAN_TEXTS = ("true", "false", "1", "0", "yes", "no", "on", "off")
-
-
 # ===========二、配置解析==========
+def _file_signature(path: str) -> tuple[int, int, str] | None:
+    """返回配置文件的变化指纹（修改时间纳秒 + 大小 + 内容摘要）。
+
+    内容摘要用于覆盖「同大小且时间戳精度内连续改写」的场景，保证检测不漏变更。
+
+    Args:
+        path: 配置文件路径。
+    Returns:
+        ``(st_mtime_ns, st_size, sha256)`` 三元组；文件不可访问或不存在时为 None。
+    """
+    try:
+        with open(path, "rb") as handle:
+            content = handle.read()
+        stat_result = os.stat(path)
+    except OSError:
+        return None
+    return (
+        stat_result.st_mtime_ns,
+        stat_result.st_size,
+        hashlib.sha256(content).hexdigest(),
+    )
+
+
 class Config:
     """集中管理 RAG 服务配置。
 
@@ -102,6 +128,13 @@ class Config:
         self.RETENTION_DAYS = self.cf.getint(
             "logger", "retention_days", fallback=14
         )
+        # LOG_MAX_FILE_BYTES：单个日志文件大小上限（字节，超过后轮转备份；
+        # 0 = 不按大小轮转）。
+        self.LOG_MAX_FILE_BYTES = self.cf.getint(
+            "logger", "max_file_bytes", fallback=50 * 1024 * 1024
+        )
+        # LOG_BACKUP_COUNT：按大小轮转保留的历史备份文件数量（至少 1）。
+        self.LOG_BACKUP_COUNT = self.cf.getint("logger", "backup_count", fallback=3)
         # QUERY_PREVIEW_CHARS：检索完成日志中查询预览的最大字符数。
         self.QUERY_PREVIEW_CHARS = self.cf.getint(
             "logger", "query_preview_chars", fallback=30
@@ -141,6 +174,15 @@ class Config:
         self.EMBEDDING_QUERY_CACHE_SIZE = self.cf.getint(
             "embedding", "query_cache_size", fallback=256
         )
+        # EMBEDDING_MAX_RETRIES：向量接口可重试失败（连接错误/超时/429/5xx）
+        # 后的额外重试次数（0 = 不重试）。
+        self.EMBEDDING_MAX_RETRIES = self.cf.getint(
+            "embedding", "max_retries", fallback=2
+        )
+        # EMBEDDING_RETRY_BACKOFF_SECONDS：向量接口重试基础退避秒数（指数退避）。
+        self.EMBEDDING_RETRY_BACKOFF_SECONDS = self.cf.getfloat(
+            "embedding", "retry_backoff_seconds", fallback=1.0
+        )
         # EMBEDDING_API_KEY：向量模型鉴权 Key；环境变量 RAG_EMBEDDING_API_KEY
         # 优先，其次 config.ini [embedding] api_key；两者皆空时回退火山方舟
         # 账号级密钥（环境变量 RAG_ARK_API_KEY，其次 [embedding] ark_api_key）。
@@ -168,6 +210,18 @@ class Config:
         )
         # MAX_TOP_K：单次检索返回条数上限（/v1/retrieval/search 的 top_k 约束）。
         self.MAX_TOP_K = self.cf.getint("retrieval", "max_top_k", fallback=20)
+        # MAX_QUERY_CHARS：单次查询文本最大字符数（防御超长查询拖垮编码/检索）。
+        self.MAX_QUERY_CHARS = self.cf.getint(
+            "retrieval", "max_query_chars", fallback=2000
+        )
+        # MAX_KNOWLEDGE_IDS：单次检索请求最多可指定的知识库数量。
+        self.MAX_KNOWLEDGE_IDS = self.cf.getint(
+            "retrieval", "max_knowledge_ids", fallback=20
+        )
+        # MAX_CONCURRENT_PROJECTS：多项目检索时的并发项目数上限。
+        self.MAX_CONCURRENT_PROJECTS = self.cf.getint(
+            "retrieval", "max_concurrent_projects", fallback=4
+        )
         # RETRIEVAL_TRACE_FILE：检索过程 trace 的 JSONL 基文件（绝对路径）；
         # 实际写入 <其所在目录>/YYYY-MM-DD/<其文件名>；留空时只写应用日志
         # 中的检索摘要行。日志根目录被 RAG_LOG_DIR 覆盖时，trace JSONL 一并
@@ -237,6 +291,18 @@ class Config:
         self.ELEMENTS_LIST_MAX_LIMIT = self.cf.getint(
             "app", "elements_list_max_limit", fallback=200
         )
+        # DOCS_ENABLED：是否公开 /docs、/redoc 与 /openapi.json（生产可关）。
+        raw_docs_enabled = (
+            self.cf.get("app", "docs_enabled", fallback="true").strip().lower()
+        )
+        self.DOCS_ENABLED = raw_docs_enabled in ("true", "1", "yes", "on")
+        self._raw_docs_enabled = raw_docs_enabled
+        # GZIP_MIN_SIZE：HTTP 响应启用 GZip 压缩的最小字节数（0 表示全部压缩）。
+        self.GZIP_MIN_SIZE = self.cf.getint("app", "gzip_min_size", fallback=1024)
+        # CATALOG_CACHE_TTL_SECONDS：知识库目录缓存 TTL 秒数（0 = 禁用缓存）。
+        self.CATALOG_CACHE_TTL_SECONDS = self.cf.getfloat(
+            "app", "catalog_cache_ttl_seconds", fallback=5.0
+        )
         # API_KEYS：按调用方 API Key 配置（环境变量 RAG_API_KEYS 优先，其次
         # config.ini [app] api_keys 的 JSON；配置期 fail-fast）。
         self.API_KEYS = parse_api_keys(
@@ -245,95 +311,133 @@ class Config:
         )
 
         #   6. 调参项合法性校验（非法值直接抛错，不静默回退）
-        self._validate()
+        validate_config(self)
+        # _stat_signature：本次加载时的配置文件指纹（热加载变更检测依据）。
+        self._stat_signature = _file_signature(self.CONFIG_FILE)
 
-    # ===========二 A、配置校验==========
-    def _validate(self) -> None:
-        """校验枚举型与数值型调参项，非法即抛错。
+    # ===========二 A、热加载方法==========
+    def has_changed(self) -> bool:
+        """判断配置文件自本实例加载后是否发生变化。
+
+        Returns:
+            文件指纹与加载时不同返回 True；文件不可访问时按未变化处理。
+        """
+        return _file_signature(self.CONFIG_FILE) != self._stat_signature
+
+    def reload(self) -> None:
+        """原地重新读取同一配置文件并刷新全部属性。
+
+        共享配置对象身份保持不变，所有持有引用的模块同步可见新值；
+        新配置校验失败时抛出异常且本实例保持旧值不变。
 
         Returns:
             None。
         Raises:
-            ValueError: 任一调参项取值非法时抛出，消息含字段名与合法范围。
+            ValueError: 新配置校验失败时抛出。
         """
-        # violations：全部不合法项，一次性报出便于批量修正。
-        violations: list[str] = []
-        if self.CONSOLE_LEVEL not in VALID_LOG_LEVELS:
-            violations.append(
-                f"[logger] console_level={self.CONSOLE_LEVEL!r} 非法，"
-                f"可选：{VALID_LOG_LEVELS}"
-            )
-        if self.FILE_LEVEL not in VALID_LOG_LEVELS:
-            violations.append(
-                f"[logger] file_level={self.FILE_LEVEL!r} 非法，"
-                f"可选：{VALID_LOG_LEVELS}"
-            )
-        if self.RETENTION_DAYS < 0:
-            violations.append(
-                f"[logger] retention_days={self.RETENTION_DAYS} 不可为负"
-            )
-        if self._raw_trace_path_details not in VALID_BOOLEAN_TEXTS:
-            violations.append(
-                f"[retrieval] trace_path_details={self._raw_trace_path_details!r} 非法，"
-                f"可选：{VALID_BOOLEAN_TEXTS}"
-            )
-        if self._raw_bm25_enabled not in VALID_BOOLEAN_TEXTS:
-            violations.append(
-                f"[retrieval] bm25_enabled={self._raw_bm25_enabled!r} 非法，"
-                f"可选：{VALID_BOOLEAN_TEXTS}"
-            )
-        if self.BM25_WEIGHT < 0:
-            violations.append(
-                f"[retrieval] bm25_weight={self.BM25_WEIGHT} 不可为负"
-            )
-        if self.FUSION_STRATEGY not in VALID_FUSION_STRATEGIES:
-            violations.append(
-                f"[retrieval] fusion_strategy={self.FUSION_STRATEGY!r} 非法，"
-                f"可选：{VALID_FUSION_STRATEGIES}"
-            )
-        # positive_items：必须为正数的数值项（含新增运行期调参项）。
-        positive_items = (
-            ("[retrieval] rrf_k", self.RRF_K),
-            ("[retrieval] max_top_k", self.MAX_TOP_K),
-            ("[logger] query_preview_chars", self.QUERY_PREVIEW_CHARS),
-            ("[logger] trace_query_max_chars", self.TRACE_QUERY_MAX_CHARS),
-            ("[embedding] timeout_seconds", self.EMBEDDING_TIMEOUT_SECONDS),
-            ("[embedding] max_workers", self.EMBEDDING_MAX_WORKERS),
-            ("[app] rate_limit_window_seconds", self.RATE_LIMIT_WINDOW_SECONDS),
-            ("[app] rate_limit_max_keys", self.RATE_LIMIT_MAX_KEYS),
-            ("[app] readiness_timeout_seconds", self.READINESS_TIMEOUT_SECONDS),
-            ("[app] elements_list_default_limit", self.ELEMENTS_LIST_DEFAULT_LIMIT),
-            ("[app] elements_list_max_limit", self.ELEMENTS_LIST_MAX_LIMIT),
+        fresh = Config(self.CONFIG_FILE)
+        self.__dict__.update(fresh.__dict__)
+
+    # ===========二 B、热加载与共享配置==========
+# _SHARED_CONFIG：进程内共享配置实例（首次调用构造并缓存；热加载原地刷新）。
+_SHARED_CONFIG: Config | None = None
+# _RELOAD_CALLBACKS：配置热加载成功后的回调列表（各模块据此刷新运行期快照）。
+_RELOAD_CALLBACKS: list[Callable[[Config], None]] = []
+# _RELOAD_LOCK：共享配置构造与热加载的互斥锁（可重入，回调内可再取共享配置）。
+_RELOAD_LOCK = threading.RLock()
+# _FAILED_RELOAD_SIGNATURE：最近一次热加载失败的配置文件指纹（避免每请求重复报错）。
+_FAILED_RELOAD_SIGNATURE: tuple[int, int, str] | None = None
+
+
+def shared_config(config_file: str | None = None) -> Config:
+    """获取进程内共享配置实例（首次调用构造并缓存）。
+
+    Args:
+        config_file: INI 配置文件路径，仅首次调用创建实例时使用；None 时
+            按默认规则解析（环境变量 RAG_CONFIG_FILE > 项目根 config.ini）。
+    Returns:
+        进程内唯一共享的 ``Config`` 实例；热加载后原地更新，所有持有者可见。
+    Raises:
+        ValueError: 配置文件校验不通过时抛出。
+    """
+    global _SHARED_CONFIG
+    if _SHARED_CONFIG is None:
+        with _RELOAD_LOCK:
+            if _SHARED_CONFIG is None:
+                _SHARED_CONFIG = Config(config_file)
+    return _SHARED_CONFIG
+
+
+def register_reload_callback(callback: Callable[[Config], None]) -> None:
+    """注册配置热加载成功后的刷新回调。
+
+    Args:
+        callback: 接收刷新后的共享 ``Config`` 实例的回调函数。
+    Returns:
+        None。
+    """
+    with _RELOAD_LOCK:
+        _RELOAD_CALLBACKS.append(callback)
+
+
+def reload_shared_config() -> Config:
+    """强制重新读取共享配置文件并刷新共享服务配置与本体配置。
+
+    任一配置校验失败时保留旧值并记错误日志，不会让运行中的服务半更新。
+
+    Returns:
+        刷新后的共享 ``Config`` 实例。
+    Raises:
+        ValueError: 新配置校验失败时抛出（旧配置保持不变）。
+    """
+    global _SHARED_CONFIG
+    with _RELOAD_LOCK:
+        conf = shared_config()
+        fresh = Config(conf.CONFIG_FILE)
+        ont = shared_ontology_config()
+        fresh_ont = None
+        if os.path.abspath(ont.CONFIG_FILE) == os.path.abspath(conf.CONFIG_FILE):
+            fresh_ont = OntologyConfig(conf.CONFIG_FILE)
+        conf.__dict__.update(fresh.__dict__)
+        if fresh_ont is not None:
+            ont.__dict__.update(fresh_ont.__dict__)
+        for callback in list(_RELOAD_CALLBACKS):
+            try:
+                callback(conf)
+            except Exception:
+                _config_logger.exception("====配置热加载回调失败==")
+        _config_logger.info(
+            "====配置热加载完成==: 配置文件 %s", conf.CONFIG_FILE
         )
-        for field, value in positive_items:
-            if value <= 0:
-                violations.append(f"{field}={value} 必须为正数")
-        if self.ELEMENTS_LIST_DEFAULT_LIMIT > self.ELEMENTS_LIST_MAX_LIMIT:
-            violations.append(
-                "[app] elements_list_default_limit 不可大于 elements_list_max_limit"
+        return conf
+
+
+def reload_shared_config_if_changed() -> bool:
+    """检测共享配置文件是否变化，变化时原地热加载并触发回调。
+
+    配置文件校验失败时保留旧配置并记错误日志，返回 False。
+
+    Returns:
+        True 表示已成功热加载新配置；False 表示文件未变或新配置非法被忽略。
+    """
+    global _FAILED_RELOAD_SIGNATURE
+    with _RELOAD_LOCK:
+        conf = shared_config()
+        if not conf.has_changed():
+            return False
+        signature = _file_signature(conf.CONFIG_FILE)
+        if signature == _FAILED_RELOAD_SIGNATURE:
+            return False
+        try:
+            reload_shared_config()
+        except Exception:
+            _FAILED_RELOAD_SIGNATURE = signature
+            _config_logger.exception(
+                "====配置热加载失败，保留旧配置==: 配置文件 %s", conf.CONFIG_FILE
             )
-        if self.SEARCH_RATE_LIMIT_PER_MINUTE < 0:
-            violations.append(
-                "app search_rate_limit_per_minute="
-                f"{self.SEARCH_RATE_LIMIT_PER_MINUTE} 不可为负"
-            )
-        # query_cache_size 允许 0（禁用缓存），仅拒绝负数。
-        if self.EMBEDDING_QUERY_CACHE_SIZE < 0:
-            violations.append(
-                f"embedding query_cache_size={self.EMBEDDING_QUERY_CACHE_SIZE} 不可为负"
-            )
-        if self.EMBEDDING_DIMENSIONS < 0:
-            violations.append(
-                f"embedding dimensions={self.EMBEDDING_DIMENSIONS} 必须为正数"
-            )
-        if self.DENSE_WEIGHT < 0 or self.SPARSE_WEIGHT < 0:
-            violations.append("dense_weight / sparse_weight 不可为负")
-        if self.DENSE_WEIGHT + self.SPARSE_WEIGHT <= 0:
-            violations.append("dense_weight 与 sparse_weight 不可同时为 0")
-        if violations:
-            raise ValueError(
-                "config.ini 配置非法，请修正后重启：\n- " + "\n- ".join(violations)
-            )
+            return False
+        _FAILED_RELOAD_SIGNATURE = None
+        return True
 
 
 # ===========三、模块调试入口==========

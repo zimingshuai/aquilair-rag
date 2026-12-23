@@ -190,6 +190,24 @@ class OntologyConfig:
         self.LEDGER_QUERY_BATCH_SIZE = self.cf.getint(
             "ontology", "ledger_query_batch_size", fallback=1000
         )
+        # PLATFORM_MAX_RETRIES：平台接口可重试失败（连接错误/超时/429/5xx）
+        # 后的额外重试次数（0 = 不重试）。
+        self.PLATFORM_MAX_RETRIES = self.cf.getint(
+            "ontology", "platform_max_retries", fallback=2
+        )
+        # PLATFORM_RETRY_BACKOFF_SECONDS：平台接口重试基础退避秒数（指数退避）。
+        self.PLATFORM_RETRY_BACKOFF_SECONDS = self.cf.getfloat(
+            "ontology", "platform_retry_backoff_seconds", fallback=1.0
+        )
+        # TOKEN_EXPIRY_WARN_SECONDS：平台令牌剩余有效期低于该秒数时记录
+        # 即将过期告警（0 = 关闭即将过期告警，仍检测已过期）。
+        self.TOKEN_EXPIRY_WARN_SECONDS = self.cf.getint(
+            "ontology", "token_expiry_warn_seconds", fallback=7200
+        )
+        # DELETE_BATCH_SIZE：同步清理旧元素行时单次 id in [...] 删除的批大小。
+        self.DELETE_BATCH_SIZE = self.cf.getint(
+            "ontology", "delete_batch_size", fallback=500
+        )
 
         #   4. 调参项合法性校验（非法值直接抛错，不静默回退）
         self._validate()
@@ -269,10 +287,20 @@ class OntologyConfig:
             ("timeout_seconds", self.TIMEOUT_SECONDS),
             ("validation_error_preview_count", self.VALIDATION_ERROR_PREVIEW_COUNT),
             ("ledger_query_batch_size", self.LEDGER_QUERY_BATCH_SIZE),
+            ("delete_batch_size", self.DELETE_BATCH_SIZE),
         )
         for field, value in positive_items:
             if value <= 0:
                 violations.append(f"[ontology] {field}={value} 必须为正数")
+        # 非负项：重试次数 / 退避秒数 / 令牌过期告警阈值允许为 0。
+        non_negative_items = (
+            ("platform_max_retries", self.PLATFORM_MAX_RETRIES),
+            ("platform_retry_backoff_seconds", self.PLATFORM_RETRY_BACKOFF_SECONDS),
+            ("token_expiry_warn_seconds", self.TOKEN_EXPIRY_WARN_SECONDS),
+        )
+        for field, value in non_negative_items:
+            if value < 0:
+                violations.append(f"[ontology] {field}={value} 不可为负")
 
         if violations:
             raise ValueError(

@@ -15,6 +15,7 @@
 ``metric_type=BM25``），RRF 天然支持 N 路，加权融合按三路权重构造。
 """
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import AnnSearchRequest, RRFRanker, WeightedRanker
 
 from vector_store.collection import BM25_METRIC_TYPE, SPARSE_METRIC_TYPE

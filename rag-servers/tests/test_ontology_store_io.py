@@ -51,14 +51,14 @@ def test_delete_by_model_builds_escaped_expression() -> None:
 
 
 def test_delete_stale_keeps_new_ids_and_escapes_project() -> None:
-    """验证清理旧行表达式保留新主键、无新主键时删除项目全部旧行。"""
+    """验证清理旧行按差集分批删除、无新主键时删除项目全部旧行。"""
     store, fake_client = _patch_env(
         exists=True, index_details=_consistent_index_details()
     )
+    fake_client.query_rows = [{"id": "id-a"}, {"id": "id-old"}]
     store.delete_stale("proj-1", ["id-a", "id-b"])
-    assert fake_client.deleted[-1] == (
-        'model_id == "proj-1" and id not in ["id-a", "id-b"]'
-    )
+    assert fake_client.deleted[-1] == 'model_id == "proj-1" and id in ["id-old"]'
+    assert fake_client.query_iterator_calls[-1]["kwargs"].get("consistency_level") == "Strong"
     store.delete_stale('proj"quote', [])
     assert fake_client.deleted[-1] == 'model_id == "proj\\"quote"'
 

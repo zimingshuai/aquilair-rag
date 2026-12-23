@@ -168,6 +168,7 @@ class FakeMilvusClient:
         self.dropped: list[str] = []
         self.query_rows = list(query_rows or [])
         self.queried: dict | None = None
+        self.query_iterator_calls: list[dict] = []
 
     def has_collection(self, collection_name: str) -> bool:
         """返回集合存在性。
@@ -346,6 +347,42 @@ class FakeMilvusClient:
             "output_fields": output_fields,
         }
         return list(self.query_rows)
+
+    def query_iterator(
+        self,
+        collection_name: str,
+        batch_size: int = 1000,
+        filter: str = "",
+        output_fields=None,
+        **kwargs,
+    ):
+        """返回按预设 query_rows 分批产出的查询迭代器替身。"""
+        self.query_iterator_calls.append(
+            {
+                "collection_name": collection_name,
+                "batch_size": batch_size,
+                "filter": filter,
+                "output_fields": output_fields,
+                "kwargs": kwargs,
+            }
+        )
+
+        class _Iterator:
+            def __init__(self, rows, size):
+                self._rows = list(rows)
+                self._size = size
+                self._offset = 0
+                self.closed = False
+
+            def next(self):
+                batch = self._rows[self._offset:self._offset + self._size]
+                self._offset += len(batch)
+                return batch
+
+            def close(self):
+                self.closed = True
+
+        return _Iterator(self.query_rows, batch_size)
 
 
 # ===========三、索引详情装配==========

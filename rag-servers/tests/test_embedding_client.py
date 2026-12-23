@@ -495,5 +495,45 @@ def test_lazy_http_client_created_once_with_expected_params(monkeypatch) -> None
     client.encode(["hello"])
 
     assert created == [
-        {"base_url": FAKE_BASE_URL, "api_key": FAKE_API_KEY, "timeout": 7}
+        {
+            "base_url": FAKE_BASE_URL,
+            "api_key": FAKE_API_KEY,
+            "timeout": 7,
+            "max_retries": 2,
+            "retry_backoff_seconds": 1.0,
+        }
     ]
+
+
+# ===========六、并发单飞==========
+def test_concurrent_same_query_is_single_flight() -> None:
+    """多个线程并发编码同一文本时只调用一次上游 SDK，且结果各自隔离。"""
+    import threading
+
+    text = "same-concurrent-query"
+    fake = FakeArk(
+        vectors={text: _one_hot(0)},
+        sparse={text: [(1, 0.5)]},
+        delays={text: 0.1},
+    )
+    client = _client(fake, max_workers=4)
+    barrier = threading.Barrier(4)
+    results: list = []
+    errors: list = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=2)
+            results.append(client.encode([text]))
+        except Exception as exc:  # pragma: no cover - 失败时由断言暴露
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert not errors
+    assert len(results) == 4
+    assert len(fake.requests) == 1
+    assert all(dense == results[0][0] and sparse == results[0][1] for dense, sparse in results)

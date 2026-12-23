@@ -11,11 +11,13 @@ upsert/delete/count/drop 的唯一实现。本体连接 ``[ontology]`` 独立
 database，不与其它库复用客户端。
 """
 
+import threading
+
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import MilvusClient
 
-from base.config import VALID_METRIC_TYPES, Config
+from base.config import VALID_METRIC_TYPES, OntologyConfig, shared_config
 from base.create_logger import logger
-from base.config import OntologyConfig
 from vector_store.collection import (
     CollectionIndexMismatchError,
     CollectionSchemaMismatchError,
@@ -66,6 +68,7 @@ class OntologyStore:
         metric_type: str,
         client: MilvusClient | None = None,
         bm25_enabled: bool | None = None,
+        delete_batch_size: int = 500,
     ) -> None:
         """校验并保存 database、集合前缀与度量配置（fail-fast，不触碰 Milvus）。
 
@@ -76,27 +79,34 @@ class OntologyStore:
             client: 可选注入的 ``MilvusClient``（测试替身用）。
             bm25_enabled: 是否按含 BM25 的规格建集合；None 时取全局配置
                 ``[retrieval] bm25_enabled``（未迁移的旧集合须保持 False）。
+            delete_batch_size: 清理旧元素时单次 ``id in [...]`` 删除批大小。
         Returns:
             None。
         Raises:
-            ValueError: 度量方式非法时抛出。
+            ValueError: 度量方式非法或删除批大小非正时抛出。
         """
         #   1. 启动即校验度量枚举：非法配置在触碰 Milvus 之前就报错。
         if metric_type not in VALID_METRIC_TYPES:
             raise ValueError(
                 f"metric_type={metric_type!r} 非法，可选：{VALID_METRIC_TYPES}"
             )
+        if delete_batch_size <= 0:
+            raise ValueError(f"delete_batch_size={delete_batch_size} 必须为正数")
         #   2. 保存配置为同名大写属性（全部来自调用方注入，无业务默认值）。
         self.COLLECTION_PREFIX = collection_prefix
         self.DATABASE_NAME = database_name
         self.METRIC_TYPE = metric_type
+        self.DELETE_BATCH_SIZE = delete_batch_size
         # BM25_ENABLED：集合规格是否含 BM25 字段/函数/索引（与检索侧开关同源）。
         self.BM25_ENABLED = (
-            bm25_enabled if bm25_enabled is not None else Config().BM25_ENABLED
+            bm25_enabled if bm25_enabled is not None else shared_config().BM25_ENABLED
         )
         # _client：注入的 MilvusClient（测试替身或显式客户端）；None 表示惰性创建。
         self._client = client
         self.logger = logger
+        # _client_lock / _collections_lock：惰性客户端与集合缓存构造的互斥锁。
+        self._client_lock = threading.Lock()
+        self._collections_lock = threading.Lock()
         # _collections：项目 ID → 复用的 VectorCollection 实例缓存。
         self._collections: dict[str, VectorCollection] = {}
 
@@ -115,6 +125,7 @@ class OntologyStore:
             collection_prefix=config.COLLECTION_PREFIX,
             database_name=config.DATABASE_NAME,
             metric_type=config.METRIC_TYPE,
+            delete_batch_size=getattr(config, "DELETE_BATCH_SIZE", 500),
         )
 
     def collection_name_for(self, project_id: str) -> str:
@@ -145,12 +156,14 @@ class OntologyStore:
             构造时注入的 ``MilvusClient`` 或按本体 database 名惰性创建的客户端。
         """
         if self._client is None:
-            # conf：全局连接配置（仅取 Milvus 地址与端口；database 用本体段值）。
-            conf = Config()
-            self._client = MilvusClient(
-                uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
-                db_name=self.DATABASE_NAME,
-            )
+            with self._client_lock:
+                if self._client is None:
+                    # conf：共享连接配置（仅取 Milvus 地址与端口；database 用本体段值）。
+                    conf = shared_config()
+                    self._client = MilvusClient(
+                        uri=f"http://{conf.MILVUS_HOST}:{conf.MILVUS_PORT}",
+                        db_name=self.DATABASE_NAME,
+                    )
         return self._client
 
     def _spec(self) -> CollectionSpec:
@@ -180,13 +193,16 @@ class OntologyStore:
         """
         collection = self._collections.get(project_id)
         if collection is None:
-            collection = VectorCollection(
-                self._get_client(),
-                self.collection_name_for(project_id),
-                self._spec(),
-                logger=self.logger,
-            )
-            self._collections[project_id] = collection
+            with self._collections_lock:
+                collection = self._collections.get(project_id)
+                if collection is None:
+                    collection = VectorCollection(
+                        self._get_client(),
+                        self.collection_name_for(project_id),
+                        self._spec(),
+                        logger=self.logger,
+                    )
+                    self._collections[project_id] = collection
         return collection
 
     def ensure_collection(self, project_id: str) -> None:
@@ -284,23 +300,36 @@ class OntologyStore:
         Returns:
             None。
         Raises:
-            Exception: Milvus 删除失败时透传客户端异常。
-        Notes:
-            以 ``id not in [...]`` 表达式一次性删除旧行，适用于当前数百
-            元素规模；元素规模上万时表达式长度会增大，需改用分批查询主键
-            后按 id in 删除。
+            Exception: Milvus 查询或删除失败时透传客户端异常。
         """
         collection = self._collection_for(project_id)
-        # expression：model_id 值做表达式转义，防注入破坏过滤语义。
-        expression = f'model_id == "{escape_expr(project_id)}"'
-        if keep_ids:
-            expression += f" and id not in {json_list(keep_ids)}"
-        collection.delete(expression)
+        # project_expr：model_id 值做表达式转义，防注入破坏过滤语义。
+        project_expr = f'model_id == "{escape_expr(project_id)}"'
+        if not keep_ids:
+            collection.delete(project_expr)
+            self.logger.info(
+                "====本体元素清理旧行完成==: 项目 %s（集合 %s，删除全部旧行）",
+                project_id,
+                collection.collection_name,
+            )
+            return
+        #   1. 强一致读取现有主键并计算差集（避免超长 not in 表达式）。
+        existing_ids = collection.query_ids(
+            project_expr, batch_size=self.DELETE_BATCH_SIZE
+        )
+        keep_set = set(keep_ids)
+        stale_ids = [row_id for row_id in existing_ids if row_id not in keep_set]
+        #   2. 按批执行 id in [...] 删除，控制单条表达式长度。
+        batch_size = self.DELETE_BATCH_SIZE
+        for start in range(0, len(stale_ids), batch_size):
+            batch = stale_ids[start:start + batch_size]
+            collection.delete(f"{project_expr} and id in {json_list(batch)}")
         self.logger.info(
-            "====本体元素清理旧行完成==: 项目 %s（集合 %s，保留 %s 个新主键）",
+            "====本体元素清理旧行完成==: 项目 %s（集合 %s，保留 %s 个，清理 %s 个）",
             project_id,
             collection.collection_name,
             len(keep_ids),
+            len(stale_ids),
         )
 
     def count(self, project_id: str) -> int:

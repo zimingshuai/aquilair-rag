@@ -35,3 +35,9 @@ def resolve_config_path(config_file: str | None = None) -> str:
 # ===========三、枚举合法取值==========
 # VALID_METRIC_TYPES：[retrieval]/[ontology] metric_type 合法取值（稠密向量度量）。
 VALID_METRIC_TYPES = ("IP", "COSINE", "L2")
+# VALID_FUSION_STRATEGIES：[retrieval] fusion_strategy 合法取值。
+VALID_FUSION_STRATEGIES = ("weighted", "rrf")
+# VALID_LOG_LEVELS：日志级别合法取值（[logger] console_level / file_level）。
+VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# VALID_BOOLEAN_TEXTS：布尔配置项合法文本（如 trace_path_details/docs_enabled）。
+VALID_BOOLEAN_TEXTS = ("true", "false", "1", "0", "yes", "no", "on", "off")

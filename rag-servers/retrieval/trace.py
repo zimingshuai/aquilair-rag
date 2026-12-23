@@ -18,15 +18,31 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from base.config import Config
+from base.config import register_reload_callback, shared_config
 from base.create_logger import get_request_id, logger
+from base.metrics import observe_retrieval
 
 
-# config：项目配置单例（TRACE_FILE 控制是否追加 JSONL 文件，查询截断长度取配置）。
-config = Config()
+# config：项目共享配置（TRACE_FILE 控制是否追加 JSONL 文件，查询截断长度取配置）。
+config = shared_config()
 # TRACE_QUERY_MAX_CHARS：trace 中查询文本的最大保留字符数（来自 config.ini
-# [logger] trace_query_max_chars，配置非法时的校验由 Config 负责）。
+# [logger] trace_query_max_chars，热加载时同步刷新）。
 TRACE_QUERY_MAX_CHARS = config.TRACE_QUERY_MAX_CHARS
+
+
+def _apply_trace_config(conf) -> None:
+    """配置热加载后刷新 trace 查询截断长度快照。
+
+    Args:
+        conf: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    global TRACE_QUERY_MAX_CHARS
+    TRACE_QUERY_MAX_CHARS = conf.TRACE_QUERY_MAX_CHARS
+
+
+register_reload_callback(_apply_trace_config)
 # _file_lock：多线程追加 JSONL 时的互斥锁。
 _file_lock = threading.Lock()
 # _current_trace：当前检索上下文的 trace；search_knowledge/search_ontology 入口设置。
@@ -47,7 +63,7 @@ class RetrievalTrace:
         self.trace_id = uuid.uuid4().hex[:16]
         self.request_id = get_request_id()
         self.kind = kind
-        self.query = str(query)[:TRACE_QUERY_MAX_CHARS]
+        self.query = str(query)[: config.TRACE_QUERY_MAX_CHARS]
         self.filters = filters
         self.stages: dict[str, dict] = {}
         self.error: str | None = None
@@ -134,6 +150,11 @@ def finish_trace(trace: RetrievalTrace) -> None:
     payload = trace.to_dict()
     _last_trace_id.set(trace.trace_id)
     try:
+        observe_retrieval(
+            trace.kind,
+            "error" if payload["error"] else "success",
+            payload["total_ms"] / 1000.0,
+        )
         error_text = f"，错误 {payload['error']}" if payload["error"] else ""
         logger.info(
             "====检索完成==: trace_id=%s，kind=%s，耗时 %s ms%s",

@@ -19,7 +19,7 @@ import re
 import shutil
 from datetime import datetime, timedelta
 
-from base.config import Config
+from base.config import register_reload_callback, shared_config
 
 
 # ===========一、日志常量与上下文==========
@@ -113,9 +113,11 @@ class _DailyDirectoryFileHandler(logging.Handler):
     Input:
         log_dir: 日志根目录（绝对路径）；filename: 日期目录内文件名；
         level: 处理器最低级别；retention_days: 日期目录保留天数（0=不清理）；
-        encoding: 文件编码。
+        encoding: 文件编码；max_file_bytes: 单文件大小轮转上限（0=不轮转）；
+        backup_count: 轮转保留的历史备份文件数（至少 1）。
     Return:
-        作为 ``logging.Handler`` 挂到记录器；``emit`` 时按当日日期切换文件。
+        作为 ``logging.Handler`` 挂到记录器；``emit`` 时按当日日期切换文件，
+        超过大小上限时轮转为 ``<filename>.1`` 等备份文件。
     """
 
     def __init__(
@@ -125,6 +127,8 @@ class _DailyDirectoryFileHandler(logging.Handler):
         level: int = logging.NOTSET,
         retention_days: int = 0,
         encoding: str = "utf-8",
+        max_file_bytes: int = 0,
+        backup_count: int = 3,
     ) -> None:
         """保存日志目录、文件名与保留天数，并立即清理一次过期日期目录。
 
@@ -134,6 +138,8 @@ class _DailyDirectoryFileHandler(logging.Handler):
             level: 处理器最低级别（logging 数值）。
             retention_days: 日期目录保留天数（0 = 不清理）。
             encoding: 文件编码。
+            max_file_bytes: 单文件大小上限（字节；0 = 不按大小轮转）。
+            backup_count: 轮转备份文件数（至少 1）。
         Returns:
             None。
         """
@@ -142,11 +148,48 @@ class _DailyDirectoryFileHandler(logging.Handler):
         self.filename = filename
         self.retention_days = retention_days
         self.encoding = encoding
-        # _current_date / _stream：当前写入的日期目录名与已打开的追加流。
+        # max_file_bytes / backup_count：单文件大小轮转配置（0 表示关闭轮转）。
+        self.max_file_bytes = max_file_bytes
+        self.backup_count = backup_count
+        # _current_date / _stream / _stream_size：当前日期、追加流与当前文件字节数。
         self._current_date: str | None = None
         self._stream = None
+        self._stream_size = 0
         os.makedirs(log_dir, exist_ok=True)
         self._prune_old_directories()
+
+    def reconfigure(
+        self,
+        log_dir: str,
+        retention_days: int,
+        max_file_bytes: int,
+        backup_count: int,
+    ) -> None:
+        """热加载时更新日志目录、保留天数与轮转参数（关闭旧流，下次写入重开）。
+
+        Args:
+            log_dir: 新的日志根目录。
+            retention_days: 新的日期目录保留天数（0 = 不清理）。
+            max_file_bytes: 新的单文件大小上限（0 = 不轮转）。
+            backup_count: 新的轮转备份文件数。
+        Returns:
+            None。
+        """
+        self.acquire()
+        try:
+            self.log_dir = log_dir
+            self.retention_days = retention_days
+            self.max_file_bytes = max_file_bytes
+            self.backup_count = backup_count
+            if self._stream is not None:
+                self._stream.close()
+                self._stream = None
+            self._current_date = None
+            self._stream_size = 0
+            os.makedirs(log_dir, exist_ok=True)
+            self._prune_old_directories()
+        finally:
+            self.release()
 
     @staticmethod
     def _today() -> str:
@@ -169,6 +212,22 @@ class _DailyDirectoryFileHandler(logging.Handler):
                 continue
             shutil.rmtree(os.path.join(self.log_dir, name), ignore_errors=True)
 
+    def _open_stream(self, date_text: str) -> None:
+        """打开指定日期目录的日志追加流并记录当前文件大小。
+
+        Args:
+            date_text: 目标日期字符串（YYYY-MM-DD）。
+        Returns:
+            None。
+        """
+        directory = os.path.join(self.log_dir, date_text)
+        os.makedirs(directory, exist_ok=True)
+        self._stream = open(
+            os.path.join(directory, self.filename), "a", encoding=self.encoding
+        )
+        self._stream_size = os.fstat(self._stream.fileno()).st_size
+        self._current_date = date_text
+
     def _switch_date(self, date_text: str) -> None:
         """切换到指定日期文件（关闭旧流、清理过期目录、打开新追加流）。
 
@@ -181,15 +240,33 @@ class _DailyDirectoryFileHandler(logging.Handler):
             self._stream.close()
             self._stream = None
         self._prune_old_directories()
+        self._open_stream(date_text)
+
+    def _rotate(self, date_text: str) -> None:
+        """把当前日期日志文件轮转为编号备份并重新打开空文件。
+
+        Args:
+            date_text: 当前日期字符串（YYYY-MM-DD）。
+        Returns:
+            None。
+        """
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
         directory = os.path.join(self.log_dir, date_text)
-        os.makedirs(directory, exist_ok=True)
-        self._stream = open(
-            os.path.join(directory, self.filename), "a", encoding=self.encoding
-        )
-        self._current_date = date_text
+        base_path = os.path.join(directory, self.filename)
+        # 备份编号从旧到新依次后移，丢弃超过 backup_count 的最旧备份。
+        for backup_index in range(self.backup_count - 1, 0, -1):
+            source = f"{base_path}.{backup_index}"
+            target = f"{base_path}.{backup_index + 1}"
+            if os.path.exists(source):
+                os.replace(source, target)
+        if self.backup_count >= 1 and os.path.exists(base_path):
+            os.replace(base_path, f"{base_path}.1")
+        self._open_stream(date_text)
 
     def emit(self, record: logging.LogRecord) -> None:
-        """把一条日志记录写入当日文件（写入异常交 logging.handleError 处置）。
+        """把一条日志记录写入当日文件（必要时轮转，异常交 logging.handleError）。
 
         Args:
             record: 待写入的日志记录。
@@ -200,7 +277,18 @@ class _DailyDirectoryFileHandler(logging.Handler):
             date_text = self._today()
             if date_text != self._current_date or self._stream is None:
                 self._switch_date(date_text)
-            self._stream.write(self.format(record) + "\n")
+            # line：格式化后的完整日志行（含换行）。
+            line = self.format(record) + "\n"
+            # line_size：按 UTF-8 字节计的日志行大小（与 max_file_bytes 同口径）。
+            line_size = len(line.encode(self.encoding))
+            if (
+                self.max_file_bytes > 0
+                and self._stream_size > 0
+                and self._stream_size + line_size > self.max_file_bytes
+            ):
+                self._rotate(date_text)
+            self._stream.write(line)
+            self._stream_size += line_size
             self._stream.flush()
         except Exception:
             self.handleError(record)
@@ -241,6 +329,8 @@ def _build_handlers(
     console_level: str,
     file_level: str,
     retention_days: int,
+    max_file_bytes: int = 0,
+    backup_count: int = 3,
 ) -> list[logging.Handler]:
     """构造控制台与分类文件处理器（全部共享格式与请求标识过滤器）。
 
@@ -249,6 +339,8 @@ def _build_handlers(
         console_level: 终端输出级别名。
         file_level: 文件输出级别名。
         retention_days: 日期目录保留天数。
+        max_file_bytes: 单文件大小轮转上限（0 = 不轮转）。
+        backup_count: 轮转备份文件数。
     Returns:
         处理器列表：终端（app + audit）、app.log、access.log、audit.log。
     """
@@ -279,6 +371,8 @@ def _build_handlers(
             filename,
             level=file_level_number,
             retention_days=retention_days,
+            max_file_bytes=max_file_bytes,
+            backup_count=backup_count,
         )
         file_handler.setFormatter(formatter)
         file_handler.addFilter(_RequestIdFilter())
@@ -293,6 +387,8 @@ def setup_logger(
     console_level: str = "INFO",
     file_level: str = "DEBUG",
     retention_days: int = 14,
+    max_file_bytes: int = 0,
+    backup_count: int = 3,
 ) -> logging.Logger:
     """创建控制台与按日期分文件日志记录器。
 
@@ -302,6 +398,8 @@ def setup_logger(
         console_level: 终端输出级别名。
         file_level: 文件输出级别名。
         retention_days: 日期目录保留天数（0 = 不清理）。
+        max_file_bytes: 单文件大小轮转上限（0 = 不轮转）。
+        backup_count: 轮转备份文件数。
     Returns:
         已设置级别与处理器的记录器（已有处理器时不重复挂载）。
     Raises:
@@ -313,18 +411,50 @@ def setup_logger(
     # 处理器列表：仅在首次初始化时挂载，避免重复输出。
     if not app_logger.handlers:
         for handler in _build_handlers(
-            log_dir, console_level, file_level, retention_days
+            log_dir,
+            console_level,
+            file_level,
+            retention_days,
+            max_file_bytes=max_file_bytes,
+            backup_count=backup_count,
         ):
             app_logger.addHandler(handler)
     return app_logger
 
 
+def _apply_logger_config(config) -> None:
+    """配置热加载后刷新全局日志器级别、目录与轮转参数。
+
+    Args:
+        config: 刷新后的共享配置实例。
+    Returns:
+        None。
+    """
+    console_level = _resolve_level(config.CONSOLE_LEVEL)
+    file_level = _resolve_level(config.FILE_LEVEL)
+    for handler in logger.handlers:
+        if isinstance(handler, _DailyDirectoryFileHandler):
+            handler.setLevel(file_level)
+            handler.reconfigure(
+                log_dir=config.LOG_DIR,
+                retention_days=config.RETENTION_DAYS,
+                max_file_bytes=config.LOG_MAX_FILE_BYTES,
+                backup_count=config.LOG_BACKUP_COUNT,
+            )
+        else:
+            handler.setLevel(console_level)
+
+
 # ===========四、模块导出==========
-_config = Config()
+# _config：共享配置实例（日志目录、级别、保留天数与轮转参数来源）。
+_config = shared_config()
 logger = setup_logger(
     "rag-servers",
     log_dir=_config.LOG_DIR,
     console_level=_config.CONSOLE_LEVEL,
     file_level=_config.FILE_LEVEL,
     retention_days=_config.RETENTION_DAYS,
+    max_file_bytes=_config.LOG_MAX_FILE_BYTES,
+    backup_count=_config.LOG_BACKUP_COUNT,
 )
+register_reload_callback(_apply_logger_config)

@@ -10,11 +10,15 @@
 失败路径全部记中文 error 日志，绝不记录令牌或请求头。
 """
 
+import threading
+import time
+
 import requests
 
 # base.create_logger：包级日志记录器（导入时完成配置加载与日志器装配）。
 from base.create_logger import logger
 from base.config import OntologyConfig, shared_ontology_config
+from base.token_expiry import check_token_expiry
 
 
 # ===========一、协议常量与异常==========
@@ -23,6 +27,23 @@ from base.config import OntologyConfig, shared_ontology_config
 WORKSPACE_MODEL_PATH = (
     "/v1/api/ontology/metadata/projects/{project_id}/agent/workspace-model"
 )
+# RETRYABLE_HTTP_STATUS：可重试的 HTTP 状态码（限流与服务端临时错误）。
+RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+# _session_local：线程本地 requests.Session（复用连接，线程内串行复用）。
+_session_local = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    """获取当前线程的 requests.Session（测试替换本函数注入替身）。
+
+    Returns:
+        当前线程复用的 ``requests.Session`` 实例。
+    """
+    session = getattr(_session_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _session_local.session = session
+    return session
 
 
 class MetadataClientError(Exception):
@@ -92,21 +113,65 @@ class MetadataClient:
                 "未配置平台接口令牌（config.ini [ontology] api_token 或"
                 "环境变量 RAG_METADATA_API_TOKEN），无法同步本体模型"
             )
+        # 令牌有效期预检：已过期直接失败（避免无效请求）；临近过期记告警。
+        expiry_status = check_token_expiry(
+            token,
+            int(getattr(self.config, "TOKEN_EXPIRY_WARN_SECONDS", 0)),
+            logger=self.logger,
+        )
+        if expiry_status["expired"]:
+            raise MetadataAuthError(
+                "平台接口令牌已过期（到期时间 "
+                f"{expiry_status['expires_at']}），请更新 config.ini "
+                "[ontology] api_token（或环境变量 RAG_METADATA_API_TOKEN）"
+            )
         #   2. 构造请求：base_url 已去除尾斜杠，直接拼接协议路径模板；
         #      Authorization 头只在内存构造，绝不进日志。
         url = (
             f"{self.config.PLATFORM_BASE_URL}"
             f"{WORKSPACE_MODEL_PATH.format(project_id=target_project)}"
         )
-        try:
-            response = requests.get(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=self.config.TIMEOUT_SECONDS,
-            )
-        except requests.RequestException as exc:
-            self.logger.error("====本体平台请求失败==: %s（%s）", url, exc)
-            raise MetadataRequestError(f"本体平台请求失败（{url}）：{exc}") from exc
+        max_retries = max(0, int(getattr(self.config, "PLATFORM_MAX_RETRIES", 0)))
+        base_backoff = max(
+            0.0, float(getattr(self.config, "PLATFORM_RETRY_BACKOFF_SECONDS", 0.0))
+        )
+        # response：最终一次请求的响应；可重试失败在循环内重试。
+        response = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = _get_http_session().get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=self.config.TIMEOUT_SECONDS,
+                )
+            except requests.RequestException as exc:
+                if attempt < max_retries:
+                    self.logger.warning(
+                        "====本体平台请求失败，准备重试==: %s（第 %s/%s 次）：%s",
+                        url,
+                        attempt + 1,
+                        max_retries,
+                        exc,
+                    )
+                    time.sleep(base_backoff * (2 ** attempt))
+                    continue
+                self.logger.error("====本体平台请求失败==: %s（%s）", url, exc)
+                raise MetadataRequestError(f"本体平台请求失败（{url}）：{exc}") from exc
+            if (
+                response.status_code in RETRYABLE_HTTP_STATUS
+                and attempt < max_retries
+            ):
+                self.logger.warning(
+                    "====本体平台响应可重试状态码，准备重试==: HTTP %s，"
+                    "第 %s/%s 次",
+                    response.status_code,
+                    attempt + 1,
+                    max_retries,
+                )
+                time.sleep(base_backoff * (2 ** attempt))
+                continue
+            break
+        assert response is not None  # 循环至少执行一次（max_retries >= 0）
         #   3. HTTP 状态分流：401/403 是令牌问题，其余非 2xx 归请求失败。
         if response.status_code in (401, 403):
             self.logger.error(

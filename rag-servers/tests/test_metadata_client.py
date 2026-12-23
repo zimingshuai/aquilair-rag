@@ -90,7 +90,7 @@ class _FakeResponse:
 
 
 def _stub_get(monkeypatch, response=None, error=None) -> dict:
-    """替换 ``requests.get`` 并捕获调用参数。
+    """替换平台 HTTP Session 并捕获调用参数。
 
     Args:
         monkeypatch: pytest 属性替换工具。
@@ -108,11 +108,24 @@ def _stub_get(monkeypatch, response=None, error=None) -> dict:
             raise error
         return response
 
-    monkeypatch.setattr(metadata_client.requests, "get", fake_get)
+    class _StubSession:
+        """requests.Session 替身：把 get 调用转发给 fake_get。"""
+
+        def get(self, url, headers=None, timeout=None):
+            """转发请求参数到 fake_get 并返回其响应。"""
+            return fake_get(url, headers=headers, timeout=timeout)
+
+    monkeypatch.setattr(metadata_client, "_get_http_session", lambda: _StubSession())
     return captured
 
 
-def _make_config(tmp_path, monkeypatch, with_token: bool = True) -> OntologyConfig:
+def _make_config(
+    tmp_path,
+    monkeypatch,
+    with_token: bool = True,
+    platform_max_retries: int = 0,
+    platform_retry_backoff_seconds: float = 0.0,
+) -> OntologyConfig:
     """构造指向假值平台地址的临时本体配置。
 
     Args:
@@ -132,7 +145,9 @@ def _make_config(tmp_path, monkeypatch, with_token: bool = True) -> OntologyConf
         "database_name = ontology_db_test\n"
         f"platform_base_url = {TEST_BASE_URL}\n"
         f"project_id = {TEST_PROJECT_ID}\n"
-        "indexed_element_types = rule,action,function\n",
+        "indexed_element_types = rule,action,function\n"
+        f"platform_max_retries = {platform_max_retries}\n"
+        f"platform_retry_backoff_seconds = {platform_retry_backoff_seconds}\n",
         encoding="utf-8",
     )
     return OntologyConfig(str(path))
@@ -332,3 +347,36 @@ def test_fetch_with_explicit_project_id_overrides_url(tmp_path, monkeypatch) -> 
     )
     assert captured["url"] == expected_url
     assert result == SUCCESS_PAYLOAD["data"]
+
+
+# ===========六、失败重试==========
+def test_retryable_http_status_is_retried_then_succeeds(tmp_path, monkeypatch) -> None:
+    """503 等可重试状态码按配置重试，后续成功时正常返回 data。"""
+    config = _make_config(
+        tmp_path,
+        monkeypatch,
+        platform_max_retries=2,
+        platform_retry_backoff_seconds=0.5,
+    )
+    responses = iter(
+        [
+            _FakeResponse(503, {}, text="busy"),
+            _FakeResponse(200, SUCCESS_PAYLOAD),
+        ]
+    )
+    calls: list[dict] = []
+    sleeps: list[float] = []
+
+    class _RetrySession:
+        def get(self, url, headers=None, timeout=None):
+            calls.append({"url": url, "headers": headers, "timeout": timeout})
+            return next(responses)
+
+    monkeypatch.setattr(
+        metadata_client, "_get_http_session", lambda: _RetrySession()
+    )
+    monkeypatch.setattr(metadata_client.time, "sleep", lambda value: sleeps.append(value))
+    result = MetadataClient(config).fetch_workspace_model()
+    assert result == SUCCESS_PAYLOAD["data"]
+    assert len(calls) == 2
+    assert sleeps == [0.5]

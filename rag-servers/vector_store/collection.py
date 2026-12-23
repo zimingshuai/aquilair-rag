@@ -13,6 +13,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from base.dotenv_guard import block_dotenv_autoload as _block_dotenv_autoload  # noqa: F401
 from pymilvus import CollectionSchema, DataType
 from pymilvus.milvus_client.index import IndexParams
 
@@ -416,8 +417,37 @@ class VectorCollection:
             collection_name=self.collection_name, filter=expression
         )
 
+    def query_ids(self, expression: str, batch_size: int = 1000) -> list[str]:
+        """按过滤表达式拉取全部主键（强一致读，游标分批避免单次结果过大）。
+
+        Args:
+            expression: Milvus 标量过滤表达式。
+            batch_size: 查询迭代器单批条数。
+        Returns:
+            命中的主键字符串列表。
+        Raises:
+            Exception: Milvus 查询迭代器创建或拉取失败时透传客户端异常。
+        """
+        iterator = self._client.query_iterator(
+            collection_name=self.collection_name,
+            batch_size=batch_size,
+            filter=expression,
+            output_fields=["id"],
+            consistency_level="Strong",
+        )
+        rows: list[dict] = []
+        try:
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                rows.extend(batch)
+        finally:
+            iterator.close()
+        return [str(row.get("id")) for row in rows]
+
     def count(self) -> int:
-        """统计集合实体数量（服务端 count(*)）。
+        """统计集合实体数量（服务端 count(*)，强一致读）。
 
         Returns:
             集合实体总数。
@@ -426,6 +456,7 @@ class VectorCollection:
             collection_name=self.collection_name,
             filter="",
             output_fields=["count(*)"],
+            consistency_level="Strong",
         )
         return int(rows[0].get("count(*)") or 0) if rows else 0
 

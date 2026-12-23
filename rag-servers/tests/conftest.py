@@ -25,3 +25,5 @@ for _secret_env in (
     "RAG_METADATA_API_TOKEN",
 ):
     os.environ.pop(_secret_env, None)
+# 阻断 pymilvus 导入时 load_dotenv() 把旧 .env 重新注入进程环境。
+import base.dotenv_guard as _dotenv_guard  # noqa: E402, F401
