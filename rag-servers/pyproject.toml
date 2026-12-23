@@ -10,7 +10,7 @@
 name = "rag-servers"
 version = "0.1.0"
 description = "本体知识库检索服务（规则 / 动作 / 函数的语义检索，FastAPI HTTP 接口，供任意智能体接入）"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.13,<3.14"
 dependencies = [
     # ---- Web 框架 ----
     "fastapi>=0.110",
@@ -43,10 +43,12 @@ dev = [
 package = false
 # 缓存（C:）与项目盘（D:）跨文件系统，硬链接不可用，固定走复制消除告警
 link-mode = "copy"
+# 公司 CI/Docker 构建使用阿里云 PyPI 镜像，锁文件同源锁定（与 data-fabric 一致）
+index-url = "https://mirrors.aliyun.com/pypi/simple/"
 
 # ---- 代码质量与覆盖率门禁 ----
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 line-length = 100
 extend-exclude = [".venv"]
 
