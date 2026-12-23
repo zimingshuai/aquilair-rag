@@ -20,8 +20,10 @@ service:
 application:
   # 容器时区：日志时间戳跟随本地时区
   TZ: "Asia/Shanghai"
-  # 网关按路径前缀转发（如 /zay-9609/*）时填该前缀；直连或根路径填 "/"
-  app_root_path: "/"
+  # 网关按路径前缀转发时填该前缀（当前 dev 网关挂在 /repository-engine）：
+  # 决定 uvicorn --root-path，Swagger 据此生成 /repository-engine/openapi.json；
+  # 直连或根路径部署时覆盖为 "/"（配错时 /docs 会去根路径取 openapi.json 导致无法渲染）
+  app_root_path: "/repository-engine"
   # 容器监听地址必须为 0.0.0.0（127.0.0.1 时 Service 无法访问 Pod）
   app_host: "0.0.0.0"
   app_port: "9601"
