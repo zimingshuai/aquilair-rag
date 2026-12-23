@@ -1,7 +1,8 @@
 """读取并解析 RAG 服务配置（统一配置文件 ``config.ini``）。
 
 主要 Input：INI 配置文件路径（默认 ``rag-servers/config.ini``，可用环境变量
-``RAG_CONFIG_FILE`` 覆盖）；同一文件同时承载非敏感参数与密钥字段。
+``RAG_CONFIG_FILE`` 覆盖）与环境变量覆盖项（``RAG_<段>_<键>`` 及既有专用
+变量）；配置文件可不存在，仅靠环境变量即可提供全部配置。
 主要 Output：包含日志、Milvus 连接、向量模型、检索融合参数、应用参数与
 密钥解析值的 ``Config`` 实例。
 
@@ -13,13 +14,13 @@
 ``metric_type`` 的合法取值（IP/COSINE/L2）在本体配置 ``OntologyConfig`` 内校验。
 """
 
-import configparser
 import hashlib
 import logging
 import os
 from collections.abc import Callable
 
 from base.api_keys import parse_api_keys
+from base.config_env import load_config_parser
 from base.config_constants import (
     PROJECT_ROOT,
     VALID_BOOLEAN_TEXTS as VALID_BOOLEAN_TEXTS,
@@ -110,9 +111,8 @@ class Config:
         """
         # CONFIG_FILE：本次读取的配置文件路径（便于排障与测试）。
         self.CONFIG_FILE = resolve_config_path(config_file)
-        # cf：配置解析器；关闭插值，允许 api_keys 等 JSON 值原样读取。
-        self.cf = configparser.ConfigParser(interpolation=None)
-        self.cf.read(self.CONFIG_FILE, encoding="utf-8")
+        # cf：配置解析器（读取 INI 并叠加 RAG_* 环境变量覆盖，关闭插值）。
+        self.cf = load_config_parser(self.CONFIG_FILE)
 
         #   1. 日志与可观测配置
         # LOG_DIR：日志根目录的绝对路径；运行期按本地日期在其下建

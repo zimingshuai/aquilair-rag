@@ -1,6 +1,7 @@
 """读取并校验本体元数据检索配置（config.ini ``[ontology]`` 段）。
 
-主要 Input：INI 配置文件路径与环境变量 ``RAG_METADATA_API_TOKEN``。
+主要 Input：INI 配置文件路径、通用环境变量覆盖项（``RAG_ONTOLOGY_<键>``）
+与专用令牌环境变量 ``RAG_METADATA_API_TOKEN``。
 主要 Output：包含平台地址、项目标识列表（支持多个本体项目）、主项目标识
 （``PROJECT_ID``）、入库元素类型集合（``INDEXED_ELEMENT_TYPES``）、
 Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
@@ -20,12 +21,12 @@ Milvus database 名（``DATABASE_NAME``，本体知识库独立的 database）
 在使用时检查。
 """
 
-import configparser
 import logging
 import os
 import re
 import tempfile
 
+from base.config_env import env_name_for, load_config_parser, sync_project_ids_env
 # VALID_METRIC_TYPES：度量枚举，本段 metric_type 与全局 [retrieval] 复用同一份
 # 合法取值；resolve_config_path：配置文件路径解析（显式 > RAG_CONFIG_FILE > 默认）。
 from base.config_constants import VALID_METRIC_TYPES, resolve_config_path
@@ -126,10 +127,9 @@ class OntologyConfig:
         """
         # CONFIG_FILE：本实例绑定的配置文件路径（reload / 写配置时复用）。
         self.CONFIG_FILE = resolve_config_path(config_file)
-        # cf：配置解析器（关闭插值，允许 JSON 等原样值）；[ontology] 段缺失
+        # cf：配置解析器（关闭插值并叠加环境变量覆盖）；[ontology] 段缺失
         # 时 get 带 fallback 不抛错。
-        self.cf = configparser.ConfigParser(interpolation=None)
-        self.cf.read(self.CONFIG_FILE, encoding="utf-8")
+        self.cf = load_config_parser(self.CONFIG_FILE)
 
         #   1. 本体平台接口配置（必填业务值：只进 config.ini，代码不内置默认）
         # PLATFORM_BASE_URL：接口根地址（网关前缀，不含 /v1/...），去除尾部所有 /。
@@ -434,7 +434,15 @@ def append_project_id_to_config(
     match = key_pattern.match(body)
     leading, old_key, separator, raw_value = match.groups()
     value_part, comment_part = _split_inline_comment(raw_value)
-    existing_ids = parse_project_ids(value_part)
+    # 容器环境变量提供 project_ids 时，以运行时（环境变量）列表为基准追加，
+    # 避免与文件中的模板项目列表混用。
+    env_ids_raw = ""
+    for env_key in ("project_ids", "project_id"):
+        env_value = os.getenv(env_name_for("ontology", env_key), "").strip()
+        if env_value:
+            env_ids_raw = env_value
+            break
+    existing_ids = parse_project_ids(env_ids_raw or value_part)
     if project_id in existing_ids:
         raise ValueError(f"项目 {project_id!r} 已在配置 project_ids 内")
     appended_ids = existing_ids + (project_id,)
@@ -464,6 +472,8 @@ def append_project_id_to_config(
                 os.remove(temp_path)
             except OSError:
                 pass
+    # 容器环境变量提供 project_ids 时同步内存值，避免重载后被旧环境变量覆盖。
+    sync_project_ids_env(appended_ids)
     return appended_ids
 
 
