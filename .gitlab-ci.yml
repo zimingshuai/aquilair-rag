@@ -1,0 +1,152 @@
+# 本体知识库检索服务 GitLab CI（公司 Choerodon 规范）
+# 基础镜像（预先 push 到 Harbor）：registry.elitescloud.com/library/python:3.13-slim
+# 发版镜像：docker/Dockerfile（FastAPI 服务入口 api.admin:admin_app，端口 9601）
+
+image: registry.elitescloud.com/library/python:3.13-slim
+
+stages:
+  - build
+  - chart-build
+
+variables:
+  PIP_INDEX_URL: "https://mirrors.aliyun.com/pypi/simple/"
+  UV_DEFAULT_INDEX: "https://mirrors.aliyun.com/pypi/simple/"
+  UV_INDEX_URL: "https://mirrors.aliyun.com/pypi/simple/"
+  DOCKER_API_VERSION: "1.41"
+  PYTHON_BASE_IMAGE: "registry.elitescloud.com/library/python:3.13-slim"
+  HARBOR_USER: "admin"
+  HARBOR_PASSWORD: "Password123"
+  HELM_VERSION: "v3.16.4"
+
+# Harbor cache 标签跨机复用依赖层：runner 池多机轮询且出网带宽差，
+# uv.lock/依赖层不变时构建可命中缓存。分支/标签共用同一套构建命令。
+.build_script: &build_script |
+  export CACHE_IMAGE="${DOCKER_REGISTRY}/${GROUP_NAME}/${PROJECT_NAME}:cache"
+  echo "${HARBOR_PASSWORD}" | docker login "${DOCKER_REGISTRY}" -u "${HARBOR_USER}" --password-stdin
+  docker pull "${CACHE_IMAGE}" || true
+  docker build --pull \
+    --build-arg "PYTHON_BASE_IMAGE=${PYTHON_BASE_IMAGE}" \
+    --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}" \
+    --cache-from "${CACHE_IMAGE}" \
+    -f docker/Dockerfile \
+    -t "${DOCKER_REGISTRY}/${GROUP_NAME}/${PROJECT_NAME}:${CI_COMMIT_TAG}" \
+    -t "${CACHE_IMAGE}" .
+  docker push "${DOCKER_REGISTRY}/${GROUP_NAME}/${PROJECT_NAME}:${CI_COMMIT_TAG}"
+  docker push "${CACHE_IMAGE}"
+
+# 分支：手动构建镜像并推送 Harbor
+build:
+  when: manual
+  stage: build
+  script:
+    - export CI_COMMIT_TAG="${CI_COMMIT_TAG}-${CI_PIPELINE_ID}"
+    - echo "${CI_COMMIT_TAG}"
+    - *build_script
+  allow_failure: false
+  only:
+    - branches
+  except:
+    - schedules
+    - tags
+
+# 分支：镜像构建成功后打包 Helm chart（Choerodon chart_build）
+chart-build:
+  when: on_success
+  stage: chart-build
+  script:
+    - export CI_COMMIT_TAG="${CI_COMMIT_TAG}-${CI_PIPELINE_ID}"
+    - echo "${CI_COMMIT_TAG}"
+    - ensure_helm
+    - printf 'GitLab project code=%s\n' "${CI_PROJECT_NAME}"
+    - printf 'Choerodon application code=%s\n' "${PROJECT_NAME}"
+    - |
+      if [ "${CI_PROJECT_NAME}" != "${PROJECT_NAME}" ]; then
+        echo "Choerodon application code must match the GitLab project code. Update the project Token, then start a new pipeline."
+        exit 1
+      fi
+    - chart_build
+  except:
+    - schedules
+    - tags
+
+# Git Tag：自动构建镜像
+build-tag:
+  when: on_success
+  stage: build
+  script:
+    - export CI_COMMIT_TAG="${CI_COMMIT_TAG}"
+    - echo "${CI_COMMIT_TAG}"
+    - *build_script
+  allow_failure: false
+  only:
+    - tags
+  except:
+    - schedules
+
+# Git Tag：打包 Helm chart
+chart-build-tag:
+  when: on_success
+  stage: chart-build
+  script:
+    - export CI_COMMIT_TAG="${CI_COMMIT_TAG}"
+    - echo "${CI_COMMIT_TAG}"
+    - ensure_helm
+    - printf 'GitLab project code=%s\n' "${CI_PROJECT_NAME}"
+    - printf 'Choerodon application code=%s\n' "${PROJECT_NAME}"
+    - |
+      if [ "${CI_PROJECT_NAME}" != "${PROJECT_NAME}" ]; then
+        echo "Choerodon application code must match the GitLab project code. Update the project Token, then start a new pipeline."
+        exit 1
+      fi
+    - chart_build
+  only:
+    - tags
+  except:
+    - schedules
+
+.ensure_helm: &ensure_helm |
+  # 基础镜像应已内置 helm；若缺失则从华为云镜像安装（避免 get.helm.sh）
+  ensure_helm() {
+    if command -v helm >/dev/null 2>&1; then
+      helm version --short
+      return 0
+    fi
+    echo "helm not found, installing ${HELM_VERSION} from Huawei mirror..."
+    curl -fsSL "https://mirrors.huaweicloud.com/helm/${HELM_VERSION}/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+      | tar -xz -C /tmp
+    mv /tmp/linux-amd64/helm /usr/local/bin/helm
+    rm -rf /tmp/linux-amd64
+    helm version --short
+  }
+
+.auto_devops: &auto_devops |
+  auto_devops_attempt=1
+  auto_devops_max_attempts=4
+  while [ "${auto_devops_attempt}" -le "${auto_devops_max_attempts}" ]; do
+    http_status_code=$(curl -o .auto_devops.sh -sS -m 15 --connect-timeout 10 -w %{http_code} "${CHOERODON_URL}/devops/ci?token=${Token}&type=microservice") || http_status_code=000
+    if [ "${http_status_code}" = "200" ]; then
+      break
+    fi
+    echo "Choerodon CI template request ${auto_devops_attempt}/${auto_devops_max_attempts} failed with HTTP ${http_status_code}."
+    if [ "${auto_devops_attempt}" -lt "${auto_devops_max_attempts}" ]; then
+      sleep $((auto_devops_attempt * 3))
+    fi
+    auto_devops_attempt=$((auto_devops_attempt + 1))
+  done
+  if [ "$http_status_code" != "200" ]; then
+    cat .auto_devops.sh
+    exit 1
+  fi
+  test -s .auto_devops.sh
+  source .auto_devops.sh
+
+before_script:
+  - |
+    if [ -f /etc/profile ]; then
+      set +e
+      . /etc/profile
+      set -e
+    fi
+  - export CHOERODON_URL=https://api.elitescloud.com
+  - *auto_devops
+  - *ensure_helm

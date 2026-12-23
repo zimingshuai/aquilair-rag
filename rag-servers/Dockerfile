@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # rag-servers 运行镜像：本体知识库检索服务（API + 检索 + 存储）。
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
 ENV UV_COMPILE_BYTECODE=1     UV_LINK_MODE=copy     PYTHONDONTWRITEBYTECODE=1     PYTHONUNBUFFERED=1
 

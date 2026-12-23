@@ -1,6 +1,6 @@
 # eval — 本体知识库检索评估模块
 
-独立于 `rag-servers` 运行时的离线评估目录（只依赖 Python 3.12 标准库，不向服务引入任何依赖，也不进入服务进程）。通过 HTTP 黑盒调用 `POST /v1/retrieval/search`，并用服务端按日写入的 trace JSONL 补齐分路召回明细。
+独立于 `rag-servers` 运行时的离线评估目录（只依赖 Python 3.13 标准库，不向服务引入任何依赖，也不进入服务进程）。通过 HTTP 黑盒调用 `POST /v1/retrieval/search`，并用服务端按日写入的 trace JSONL 补齐分路召回明细。
 
 - 指标逐个含义、算法与判读方法见 [METRICS.md](METRICS.md)
 - 单次检索「到底发生了什么」怎么看见 [可观测性：怎么看、怎么用](#可观测性怎么看怎么用)
