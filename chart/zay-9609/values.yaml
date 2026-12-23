@@ -1,0 +1,143 @@
+# zay-9609 本体知识库检索服务默认部署配置
+# Choerodon 部署实例可在界面覆盖 values（仅本次实例生效）；仓库 values 固化默认值。
+# 服务进程为单实例模型（同步互斥锁/限流均为进程内状态），不要直接调大 replicaCount。
+
+replicaCount: 1
+
+image:
+  repository: registry.elitescloud.com/el-aquilair/zay-9609
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  # 容器监听端口，与 Dockerfile EXPOSE / CMD 的默认 9601 一致
+  port: 9601
+
+## 运行时配置：展平为大写环境变量注入容器（见 templates/_buildrun.tpl，
+## key 小写下划线 -> 大写下划线，例如 rag_milvus_host -> RAG_MILVUS_HOST）。
+## 容器内不含本地 config.ini 密钥；以下 application 段为全套运行期配置，
+## 敏感项默认留空，部署实例必须在 Choerodon 界面覆盖为真实值（禁止提交真实密钥）。
+application:
+  # 容器时区：日志时间戳跟随本地时区
+  TZ: "Asia/Shanghai"
+  # 网关按路径前缀转发（如 /zay-9609/*）时填该前缀；直连或根路径填 "/"
+  app_root_path: "/"
+  # 容器监听地址必须为 0.0.0.0（127.0.0.1 时 Service 无法访问 Pod）
+  app_host: "0.0.0.0"
+  app_port: "9601"
+
+  # ---- 日志与 trace（[logger] / [retrieval] trace）----
+  rag_logger_log_dir: "logs"
+  rag_logger_console_level: "INFO"
+  rag_logger_file_level: "DEBUG"
+  rag_logger_retention_days: "14"
+  rag_logger_query_preview_chars: "30"
+  rag_logger_trace_query_max_chars: "200"
+  rag_logger_max_file_bytes: "52428800"
+  rag_logger_backup_count: "3"
+  rag_logger_flush_interval_seconds: "1.0"
+  rag_logger_trace_buffer_size: "32"
+
+  # ---- Milvus 连接（[milvus]）----
+  rag_milvus_host: "192.168.1.150"
+  rag_milvus_port: "19530"
+
+  # ---- 向量模型（[embedding]）----
+  rag_embedding_model: "doubao-embedding-vision-251215"
+  rag_embedding_base_url: "https://ark.cn-beijing.volces.com/api/v3"
+  rag_embedding_dimensions: "1024"
+  rag_embedding_timeout_seconds: "60"
+  rag_embedding_max_workers: "8"
+  rag_embedding_query_cache_size: "256"
+  rag_embedding_max_retries: "2"
+  rag_embedding_retry_backoff_seconds: "1.0"
+  # 向量模型鉴权密钥（必填，部署时在 Choerodon 覆盖；留空则 /readyz 不就绪）
+  rag_embedding_api_key: ""
+  # 方舟账号级密钥（rag_embedding_api_key 留空时回退使用）
+  rag_ark_api_key: ""
+
+  # ---- 检索融合与 BM25 第三路（[retrieval]）----
+  rag_retrieval_fusion_strategy: "rrf"
+  rag_retrieval_dense_weight: "1.0"
+  rag_retrieval_sparse_weight: "0.7"
+  rag_retrieval_rrf_k: "60"
+  rag_retrieval_max_top_k: "20"
+  rag_retrieval_max_query_chars: "2000"
+  rag_retrieval_max_knowledge_ids: "20"
+  rag_retrieval_max_concurrent_projects: "4"
+  rag_retrieval_max_concurrent_search_tasks: "16"
+  rag_retrieval_trace_file: "logs/retrieval_trace.jsonl"
+  rag_retrieval_trace_path_details: "true"
+  rag_retrieval_bm25_enabled: "true"
+  rag_retrieval_bm25_weight: "1.0"
+
+  # ---- 应用与鉴权（[app]；host/admin_port 取上面的 app_host/app_port）----
+  # 管理接口 Bearer 密钥（必填，部署时在 Choerodon 覆盖；留空时 /api/* fail-closed）
+  rag_admin_api_key: ""
+  # /v1 调用方 API Key 配置（JSON 数组，只存 SHA-256 哈希；留空时仅管理密钥可访问）
+  rag_api_keys: ""
+  rag_app_search_rate_limit_per_minute: "0"
+  rag_app_rate_limit_window_seconds: "60"
+  rag_app_rate_limit_max_keys: "2048"
+  rag_app_readiness_timeout_seconds: "1.5"
+  rag_app_elements_list_default_limit: "50"
+  rag_app_elements_list_max_limit: "200"
+  # 是否公开 /docs、/redoc、/openapi.json；生产默认关闭，需要 Swagger 时覆盖为 true
+  rag_app_docs_enabled: "false"
+  rag_app_gzip_min_size: "1024"
+  rag_app_max_request_body_bytes: "1048576"
+  rag_app_catalog_cache_ttl_seconds: "5"
+  rag_app_token_check_interval_seconds: "300"
+
+  # ---- 本体平台与 Milvus 本体库（[ontology]）----
+  # 默认指向开发环境，部署实例按环境在 Choerodon 覆盖
+  rag_ontology_platform_base_url: "https://aquilair-dev.idcs.elitescloud.com/metadata"
+  rag_ontology_project_ids: "01a19ac6-4c5f-7000-8c2d-4cfe7158ca8f,01a1b05c-36ee-7000-b1a9-1a44242f854e"
+  # 本体平台接口令牌（登录态 JWT，约 12 小时过期；必填，部署时在 Choerodon 覆盖）
+  rag_metadata_api_token: ""
+  rag_ontology_database_name: "aquilair_data_rag"
+  rag_ontology_indexed_element_types: "rule,action,function"
+  rag_ontology_collection_prefix: "elements_bm25"
+  rag_ontology_ledger_collection_name: "ledger"
+  rag_ontology_metric_type: "IP"
+  rag_ontology_retrieval_k: "5"
+  rag_ontology_recall_ratio: "3"
+  rag_ontology_encode_batch_size: "64"
+  rag_ontology_timeout_seconds: "30"
+  rag_ontology_validation_error_preview_count: "5"
+  rag_ontology_ledger_query_batch_size: "1000"
+  rag_ontology_platform_max_retries: "2"
+  rag_ontology_platform_retry_backoff_seconds: "1.0"
+  rag_ontology_token_expiry_warn_seconds: "7200"
+  rag_ontology_delete_batch_size: "500"
+
+metrics:
+  # /metrics 需要管理鉴权，默认不交给平台自动抓取
+  enabled: false
+  path: /metrics
+  group: python-fastapi
+
+logs:
+  parser: python
+
+resources:
+  limits:
+    cpu: "2"
+    memory: 2Gi
+  requests:
+    cpu: 250m
+    memory: 512Mi
+
+readinessProbe:
+  initialDelaySeconds: 15
+  periodSeconds: 5
+  timeoutSeconds: 3
+  successThreshold: 1
+  failureThreshold: 3
+
+livenessProbe:
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 3
+  successThreshold: 1
+  failureThreshold: 3

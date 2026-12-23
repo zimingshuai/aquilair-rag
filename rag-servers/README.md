@@ -25,15 +25,16 @@
 
 ```
 rag-servers/
-├── config.ini                  # 配置（Milvus 连接 / 豆包向量模型 / 融合参数 / 本体项目）
+├── config.example.ini          # 统一配置模板（config.ini 本地生成、含密钥不入库）
 ├── pyproject.toml              # 依赖定义（事实源，uv 管理）
 ├── uv.lock                     # 依赖锁定（uv sync 按此复现）
-├── .python-version             # 解释器版本锚（3.12）
-├── Dockerfile                  # 运行镜像
+├── .python-version             # 解释器版本锚（3.13）
+├── Dockerfile                  # 本地运行镜像（公司流水线使用仓库根 docker/Dockerfile）
 ├── docker-compose.yml          # 单机部署示例
 ├── CHANGELOG.md                # 变更记录
 ├── base/                       # 基础层：配置、日志、指标、调用方密钥
 │   ├── config.py               # 通用配置（日志 / Milvus 连接 / 向量模型 / 融合 / 应用）
+│   ├── config_env.py           # 环境变量覆盖（RAG_<段>_<键> 叠加到配置解析器）
 │   ├── config_constants.py     # 路径与度量枚举常量
 │   ├── ontology_config.py      # [ontology] 段配置实现
 │   ├── api_keys.py             # 按调用方 API Key 配置解析与鉴权上下文
@@ -87,7 +88,7 @@ rag-servers/
 
 > **唯一配置文件**：服务全部运行参数与密钥都放在 `rag-servers/config.ini`（本地文件，已写入 `.gitignore`，禁止提交版本库）。首次使用复制 `config.example.ini` 为 `config.ini` 并填入密钥；模板中有全部字段与注释。历史遗留 `.env` 不再被服务读取；`base/dotenv_guard.py` 会阻断 pymilvus 导入时内置的 `load_dotenv()`，避免旧 `.env` 中的密钥被重新注入环境覆盖 `config.ini`。
 >
-> **环境变量覆盖**（可选，优先级高于配置文件）：`RAG_CONFIG_FILE`（指定配置文件路径）、`RAG_LOG_DIR`（日志根目录）、`RAG_ADMIN_API_KEY`、`RAG_API_KEYS`、`RAG_EMBEDDING_API_KEY`、`RAG_ARK_API_KEY`、`RAG_METADATA_API_TOKEN`。测试运行通过 `tests/conftest.py` 指向 `tests/config.test.ini` 与临时日志目录，不依赖本地 `config.ini`。
+> **环境变量覆盖**（可选，优先级高于配置文件）：全部字段支持 `RAG_<段>_<键>` 形式（如 `RAG_MILVUS_HOST`、`RAG_EMBEDDING_MODEL`、`RAG_RETRIEVAL_MAX_TOP_K`、`RAG_ONTOLOGY_PROJECT_IDS`），空白值视为未设置；`[app] host/admin_port` 另兼容容器约定的 `APP_HOST`/`APP_PORT`。既有专用变量同样有效且优先：`RAG_CONFIG_FILE`（指定配置文件路径）、`RAG_LOG_DIR`（日志根目录）、`RAG_ADMIN_API_KEY`、`RAG_API_KEYS`、`RAG_EMBEDDING_API_KEY`、`RAG_ARK_API_KEY`、`RAG_METADATA_API_TOKEN`。仅靠环境变量即可启动（配置文件不存在时按空配置继续，`base/config_env.py` 负责叠加覆盖）。测试运行通过 `tests/conftest.py` 指向 `tests/config.test.ini` 与临时日志目录，不依赖本地 `config.ini`。
 >
 > **配置热加载**：HTTP 请求入口按配置文件内容指纹（修改时间 + 大小 + sha256）检测变化，发现变化后先做结构性字段守卫与全部预校验，再原子提交共享配置与本体配置并触发各模块回调，**无需重启**。回调失败会回滚共享配置与模块快照；新配置校验失败时**保留旧配置**并对同一无效文件只记一次错误日志，不会半更新。热加载覆盖：`[app] admin_api_key` / `api_keys` / 限流参数与请求上限、`[embedding]` 运行期字段（含密钥与重试）、`[retrieval]` 融合/trace/条数与查询上限、`[ontology]` 令牌/平台地址/重试/项目列表/告警阈值、`[logger]` 级别/目录/保留天数/大小轮转/flush 间隔，以及元素列举上限与就绪超时。结构性配置变化会被拒绝并要求重启：Milvus 地址/端口、向量维度、`[app] host/admin_port/docs_enabled/gzip_min_size`、`[retrieval] bm25_enabled`、`[ontology] database_name/collection_prefix/ledger_collection_name/metric_type/indexed_element_types/timeout_seconds/delete_batch_size`；改维度或集合结构还需重建集合并重新同步。环境变量覆盖在热加载时重新读取当前进程环境。
 
@@ -295,6 +296,7 @@ uv run cyclonedx-py requirements .tmp-req.txt -o sbom.json
 
 - **项目增减**：新增项目可调 `POST /api/ontology/projects`（写 `[ontology] project_ids` + 刷新进程内共享配置 + 后台同步该项目，无需重启）；也可手动把 ID 追加到 `[ontology] project_ids`（配置热加载生效）后触发同步。项目下线时先从 `project_ids` 移除（热加载生效），再用 `DELETE /api/ontology/projects/{project_id}` 清理它的元素集合与账本行。
 - **容器化**：`rag-servers/Dockerfile` 以非 root 用户运行，`docker-compose.yml` 提供单机部署示例并为容器设置 CPU/内存上限；容器固定 `--workers 1`。`config.ini` 需以可写方式挂载（新项目注册接口要写回 `[ontology] project_ids`）。生产环境建议关闭 `[app] docs_enabled`、前置 TLS 反向代理，并将日志目录接入集中采集。
+- **公司 GitLab / Choerodon CI/CD**：仓库根 `.gitlab-ci.yml`（`build`/`chart-build` 两阶段，分支手动、标签自动，Harbor cache 标签复用依赖层，Python 3.13 基础镜像）、`docker/Dockerfile`（构建上下文为仓库根，依赖层前置，运行时配置全部走环境变量）、`chart/zay-9609/`（应用名与 GitLab 项目名 `zay-9609` 一致；Pod 探针 readiness `/readyz`、liveness `/healthz`，资源限制与日志解析标签已配）。Chart `values.application` 内置全套 `RAG_*` 运行配置，敏感项默认留空：部署实例须在 Choerodon values 覆盖 `rag_embedding_api_key`（或 `rag_ark_api_key`）、`rag_admin_api_key`、`rag_api_keys`、`rag_metadata_api_token`；Milvus/平台地址/项目 ID 等非敏感值按环境覆盖。平台前置：Choerodon 应用编码 `zay-9609`，GitLab CI Variables `DOCKER_REGISTRY`、`GROUP_NAME`、`PROJECT_NAME` 与平台注入的 `Token`。K8s 环境变量变更需重启 Pod；`replicaCount` 保持 1（同步锁/限流为进程内状态）。
 - **配置改动**：运行期参数与密钥改 `config.ini` 后由请求入口自动热加载（见「配置热加载」）；结构性项变化会被拒绝并要求重启，改维度或 schema 需重建集合并重新同步。同步期间项目检索会明确报「正在同步」，写入阶段失败或重启发现 `failed` 时保持阻断直到下次完整同步成功，不会返回新旧混合行。
 - **请求/连接边界**：请求体超过 `max_request_body_bytes` 返回 413，客户端在完整请求体到达前断开返回 400 且不调用下游；`/readyz` 校验 ledger 与全部配置项目元素集合可加载。
 - **日志/trace 可靠性**：日志与 trace 采用可配置缓冲，进程被强杀时最多丢失一个 flush 周期内的缓冲数据；对审计要求严格的部署可将 `flush_interval_seconds=0` 或调小 `trace_buffer_size`。

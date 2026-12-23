@@ -1,0 +1,37 @@
+# 容器构建上下文排除项（公司 docker/Dockerfile 的构建上下文为仓库根）
+.git
+.gitignore
+.github
+.pre-commit-config.yaml
+.vscode
+.venv
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.coverage
+**/.coverage.*
+**/htmlcov
+
+# 本地配置与敏感凭据绝不进入镜像构建上下文
+rag-servers/.env
+rag-servers/config.ini
+eval/.env
+eval/config.ini
+
+# 日志、报告与本地临时脚本
+rag-servers/logs
+eval/reports
+rag-servers/_smoke_*.py
+rag-servers/_e2e_*.py
+rag-servers/_e2e_*.txt
+
+# 非运行时资源
+rag-servers/tests
+rag-servers/Dockerfile
+rag-servers/docker-compose.yml
+rag-servers/scripts
+eval
+References
+AGENTS.md
